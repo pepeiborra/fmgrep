@@ -40,17 +40,33 @@ tell some reasons, such as an edited file. Then the build fails before
 it reads a file. Use it when every client must be able to search its own
 changes.
 
-## Search from a checkout
+## Set up the clients
 
-Each developer sets `FMGREP_SERVER` and searches from their own
-checkout, with no index of their own. A `.fmgrep` index found above the
-cwd still wins, with a warning. The checkout must hold the served commit:
-`git fetch` brings it.
+A client finds the server in this order, first match wins:
+
+1. `--server HOST:PORT`.
+2. The nearest `.fmgrep` at or above the cwd. A directory is a local index. A
+   file is a witness file: it holds one `HOST:PORT` (blank lines and lines
+   starting with `#` are skipped), and the search goes to that server.
+3. `FMGREP_SERVER=HOST:PORT`.
+
+Commit a witness file so nobody has to set the variable:
 
 ```console
-dev$ export FMGREP_SERVER=server:7777
-dev$ cd ~/src/repo/compiler && fmgrep -l initHscEnv
+client$ cat ~/src/repo/.fmgrep
+server:7777
+client$ cd ~/src/repo/compiler && fmgrep -l initHscEnv
 ```
+
+With `--server`, a witness file, or `FMGREP_SERVER`, a client outside a git
+checkout searches the whole index; inside one it must hold the served commit
+(`git fetch` brings it).
+
+To index a directory that holds a witness file, pass `--output PATH`: `fmgrep
+index DIR` refuses it otherwise. If `.gitignore` hides `.fmgrep`, add the file
+with `git add -f .fmgrep`.
+
+## Client search output
 
 The output is what a local index of the checkout would print. To print
 it, the client asks git where the checkout differs from the served

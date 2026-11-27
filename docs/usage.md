@@ -216,7 +216,8 @@ file list ([fields](index-format.md#manifestbin)).
 index found by walking up wins over `FMGREP_SERVER`. If a search here
 would warn `Using local index DIR` with a note, status gives that note on
 its first line. Where a server answers, status prints its reply, as one
-JSON line with `--json`.
+JSON line with `--json`. When a witness file gave the server, the first
+line says so: `a search here uses the server at HOST:PORT (witness FILE)`.
 `fmgrep status --server ADDR` takes `--server` as a search does.
 
 ## A server
@@ -226,9 +227,12 @@ console example is in the [README](../README.md#usage). `--server` takes
 every search flag but `--index`, and prints what the local search would.
 The server runs the search ([details](protocol.md#--server)). With
 `FMGREP_SERVER=127.0.0.1:7777` set, every search that finds no `.fmgrep`
-index by walking up from the cwd goes to that server. An index found
-wins, and the search says so on stderr with a line that starts
-`warning: Using local index`.
+by walking up from the cwd goes to that server. The nearest `.fmgrep`
+wins. If it is an index, the search says so on stderr with a line that
+starts `warning: Using local index`. If it is a file that holds
+`HOST:PORT`, the search goes to that server instead
+([witness file](shared-server.md#set-up-the-clients)). The order is
+`--server`, then the nearest `.fmgrep`, then `FMGREP_SERVER`.
 
 Before each query the server asks [watchman](watchman.md) what changed
 in the tree, so it needs watchman installed. When no daemon runs,
