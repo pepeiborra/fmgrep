@@ -19,11 +19,12 @@ rg. -e gives the PATTERNs instead, and then every argument is a PATH. Put
 -- first to search for a PATTERN named index, serve or status. With --expr
 every argument is a PATH, a word is a literal and /x/ is a regex.
 Without a PATH only the cwd's subtree is searched, as in rg; from outside the
-indexed tree, all of it.
+indexed tree, all of it. A .fmgrep file that holds HOST:PORT sends the search
+to that server.
 
 Environment:
-  FMGREP_SERVER=HOST:PORT  with no --server, --index or enclosing .fmgrep,
-                           search through that server";
+  FMGREP_SERVER=HOST:PORT  with no --server, --index or enclosing .fmgrep
+                           (index or witness file), search through that server";
 
 /// Why an index cannot honour rg's `flag`, which asks for what it does not
 /// hold, as the error of that flag; None for any other flag.

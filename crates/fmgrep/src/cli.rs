@@ -20,12 +20,12 @@ use crate::index::{INDEX_DIR, IndexRequest, run_index};
 use crate::manifest::{BLOBS_SHARD, MANIFEST_FORMAT, Manifest, read_manifest};
 use crate::output::{MatchWriter, WRITE_FAILED};
 use crate::query::{answer as answer_local, load};
-use crate::remote::{Conn, Server};
+use crate::remote::{Conn, Server, Source};
 use crate::sink::{Discard, MatchSink};
 use crate::wire::{IndexSummary, OutputReport, ServeStatus};
 use crate::{baseline, checkout, merge};
 use args::{Cli, Command, Search, ServeArgs, StatusArgs};
-use locate::{Located, locate};
+use locate::{Located, Near, locate, near};
 use params::{Mode, QueryParams};
 use serve::{ServeRequest, run_serve};
 
@@ -62,12 +62,13 @@ fn status(a: &StatusArgs, env: Env, out: &mut dyn Write) -> Result<Outcome, Stri
         Some(path) => format!("in {}", path.display()),
         None => "here".to_owned(),
     };
-    let note = match choose(None, a.server.as_deref(), env, start)? {
+    let note = match choose(None, a.server.as_deref(), env, start).map_err(String::from)? {
         Choice::Index { note, .. } => note,
-        Choice::Server(server) => match reach(&server, Some(start))? {
+        Choice::Server(server, note) => match reach(&server, Some(start))? {
             Reached::Conn(mut conn) => {
                 let reply = serve::status_on(&mut conn)?;
-                let first = format!("a search {here} uses {server}");
+                let note = note.unwrap_or_default();
+                let first = format!("a search {here} uses {server}{note}");
                 serve::report(out, a.json, &first, &reply)?;
                 return Ok(Outcome::Done);
             }
@@ -272,38 +273,71 @@ enum Choice {
         found: Located,
         note: Option<String>,
     },
-    Server(Server),
+    /// The server, and what a search warns of the server it passed over,
+    /// if any.
+    Server(Server, Option<String>),
 }
 
-/// `--server`; else `--index`; else the index found by walking up from
-/// `start`, which wins over the server that `env` (`FMGREP_SERVER`)
-/// gives; else that server. `env` is called only when neither flag is
+/// Why [`choose`] picks nothing.
+enum Unchosen {
+    /// A witness that cannot be used: never a silent fallback.
+    Bad(String),
+    /// No index and no server.
+    Missing(String),
+}
+
+impl From<Unchosen> for String {
+    fn from(u: Unchosen) -> String {
+        match u {
+            Unchosen::Bad(e) | Unchosen::Missing(e) => e,
+        }
+    }
+}
+
+/// `--server`; else `--index`; else the index or witness file found by
+/// walking up from `start`, which wins over the server that `env`
+/// (`FMGREP_SERVER`) gives; else that server. `env` is called only when neither flag is
 /// given, and a value that is not UTF-8 fails only a choice that needs it.
 fn choose(
     index: Option<&Path>,
     server: Option<&str>,
     env: Env,
     start: &Path,
-) -> Result<Choice, String> {
+) -> Result<Choice, Unchosen> {
     if let Some(addr) = server {
         let addr = addr.to_owned();
-        return Ok(Choice::Server(Server { addr, env: false }));
+        let from = Source::Flag;
+        return Ok(Choice::Server(Server { addr, from }, None));
     }
     if let Some(index) = index {
-        let found = locate(index)?;
+        let found = locate(index).map_err(Unchosen::Missing)?;
         return Ok(Choice::Index { found, note: None });
     }
-    Ok(match (locate(start), env()) {
-        (Ok(found), Ok(Some(addr))) => {
-            let note = format!(", not {}", Server { addr, env: true });
+    let from_env = |addr| Server {
+        addr,
+        from: Source::Env,
+    };
+    Ok(match (near(start).map_err(Unchosen::Bad)?, env()) {
+        (Near::Index(found), Ok(Some(addr))) => {
+            let note = format!(", not {}", from_env(addr));
             Choice::Index {
                 found,
                 note: Some(note),
             }
         }
-        (Ok(found), _) => Choice::Index { found, note: None },
-        (Err(_), Ok(Some(addr))) => Choice::Server(Server { addr, env: true }),
-        (Err(_), Err(e)) | (Err(e), Ok(None)) => return Err(e),
+        (Near::Index(found), _) => Choice::Index { found, note: None },
+        (Near::Witness(w), env) => {
+            let note = match env {
+                Ok(Some(addr)) if addr != w.addr => Some(format!(", not {}", from_env(addr))),
+                _ => None,
+            };
+            let from = Source::Witness(w.file);
+            Choice::Server(Server { addr: w.addr, from }, note)
+        }
+        (Near::Missing(_), Ok(Some(addr))) => Choice::Server(from_env(addr), None),
+        (Near::Missing(e), Ok(None)) | (Near::Missing(_), Err(e)) => {
+            return Err(Unchosen::Missing(e));
+        }
     })
 }
 
@@ -315,13 +349,14 @@ enum Reached {
 
 /// Connect to `server`. When `--server` gave it and it cannot be reached,
 /// an index found by walking up from `start`, if given, answers instead;
-/// with `FMGREP_SERVER`, such an index has already won.
+/// with `FMGREP_SERVER` or a witness file, the nearest `.fmgrep` has
+/// already won.
 fn reach(server: &Server, start: Option<&Path>) -> Result<Reached, String> {
     let e = match Conn::connect(&server.addr) {
         Ok(conn) => return Ok(Reached::Conn(conn)),
         Err(e) => e,
     };
-    if !server.env
+    if matches!(server.from, Source::Flag)
         && let Some(Ok(found)) = start.map(locate)
     {
         let note = format!(": cannot reach {server} ({e})");
@@ -513,7 +548,8 @@ fn find(
     let cwd = Path::new(".");
     let choice = match choose(s.index.as_deref(), s.server.as_deref(), env, cwd) {
         Ok(choice) => choice,
-        Err(e) if s.index.is_none() && env().is_err() => return Err(e),
+        Err(Unchosen::Bad(e)) => return Err(e),
+        Err(Unchosen::Missing(e)) if s.index.is_none() && env().is_err() => return Err(e),
         Err(_) if ignore => return Err(NEEDS_SERVER.to_owned()),
         // No index: `local` fails to find it again, inside its spans.
         Err(_) => return local(s.index.as_deref(), p, typed, s.json, out),
@@ -522,8 +558,13 @@ fn find(
     let fallback = (!ignore).then_some(cwd);
     let (found, note) = match choice {
         Choice::Index { found, note } => (found, note),
-        Choice::Server(server) => match reach(&server, fallback)? {
-            Reached::Conn(conn) => return client(&server, conn, ignore, p, typed, s.json, out),
+        Choice::Server(server, note) => match reach(&server, fallback)? {
+            Reached::Conn(conn) => {
+                if let Some(note) = note {
+                    eprintln!("warning: Using {server}{note}");
+                }
+                return client(&server, conn, ignore, p, typed, s.json, out);
+            }
             Reached::Index { found, note } => (found, Some(note)),
         },
     };

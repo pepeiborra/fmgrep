@@ -1018,3 +1018,119 @@ fn log_queries_notes_a_client_that_hung_up() {
     assert_eq!(hung_up["outcome"], "error", "{err}");
     assert!(hung_up["error"].get("code").is_none(), "{err}");
 }
+
+/// A `.fmgrep` file holds the server's address: it is read as
+/// `FMGREP_SERVER` would be, but wins over it, and `--server` wins over it.
+#[test]
+fn a_witness_file_names_the_server() {
+    let (tmp, docs) = stage();
+    let index = do_index(&docs, false).display().to_string();
+    let mut server = Server::spawn(&["serve", &index, "--no-watch"]);
+    let addr = server.addr();
+    let repo = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+    let deep = repo.join("a/b");
+    std::fs::create_dir_all(&deep).unwrap();
+    let witness = repo.join(".fmgrep");
+    std::fs::write(&witness, format!("# the team server\n\n{addr}\n")).unwrap();
+    let words = ["-l", "printk"];
+
+    // Two levels up, it gives what `--server` gives, with nothing on stderr.
+    let flag = run_in(&deep, &[&["--server", &addr][..], &words].concat());
+    let got = run_in(&deep, &words);
+    assert_eq!((got.status.code(), &got.stdout), (Some(0), &flag.stdout));
+    assert_eq!(stderr(&got), "");
+
+    // It wins over a different FMGREP_SERVER, and says so; an equal one is quiet.
+    let closed = closed_port();
+    let got = run_env(&deep, &closed, &words);
+    assert_eq!((got.status.code(), &got.stdout), (Some(0), &flag.stdout));
+    let want = format!(
+        "warning: Using the server at {addr} (witness {}), not the server at {closed} (FMGREP_SERVER)\n",
+        witness.display()
+    );
+    assert_eq!(stderr(&got), want);
+    assert_eq!(stderr(&run_env(&deep, &addr, &words)), "");
+
+    // `--server` wins over it.
+    std::fs::write(&witness, format!("{closed}\n")).unwrap();
+    let got = run_in(&deep, &[&["--server", &addr][..], &words].concat());
+    assert_eq!((got.status.code(), &got.stdout), (Some(0), &flag.stdout));
+    let gone = run_in(&deep, &words);
+    let want = format!(
+        "error: cannot reach the server at {closed} (witness {}): ",
+        witness.display()
+    );
+    assert_eq!(gone.status.code(), Some(2));
+    assert!(stderr(&gone).starts_with(&want), "{}", stderr(&gone));
+
+    // `status` says where the server came from.
+    std::fs::write(&witness, format!("{addr}\n")).unwrap();
+    let status = run_in(&deep, &["status"]);
+    let first = String::from_utf8_lossy(&status.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    let want = format!(
+        "a search here uses the server at {addr} (witness {})",
+        witness.display()
+    );
+    assert_eq!(first, want, "{}", stderr(&status));
+    shutdown(&mut server, &addr);
+
+    // A bad witness is an error, not a fallback, whatever FMGREP_SERVER holds.
+    for (text, why) in [
+        ("\n# only a comment\n", "holds no HOST:PORT"),
+        ("h:1\nh:2\n", ":2: a second value (h:2)"),
+        ("h:1/a/b\n", ":1: h:1/a/b is not HOST:PORT"),
+        ("h:x\n", ":1: h:x is not HOST:PORT"),
+    ] {
+        std::fs::write(&witness, text).unwrap();
+        let got = run_env(&deep, &closed, &words);
+        assert_eq!(got.status.code(), Some(2), "{text:?}");
+        let want = format!("error: {}", witness.display());
+        assert!(stderr(&got).starts_with(&want), "{}", stderr(&got));
+        assert!(stderr(&got).contains(why), "{}", stderr(&got));
+    }
+}
+
+/// Indexing over a witness, and serving below one, are refused.
+#[test]
+fn a_witness_file_is_not_an_index_to_make_or_serve() {
+    let (_tmp, docs) = stage();
+    ok(&["index", &docs.display().to_string()]);
+    let sub = docs.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join(".fmgrep"), "127.0.0.1:1\n").unwrap();
+
+    let got = run(&["index", &sub.display().to_string()]);
+    assert_eq!(got.status.code(), Some(2));
+    let want = format!(
+        "error: {} is a witness file that names a server; pass --output to index elsewhere\n",
+        sub.join(".fmgrep").display()
+    );
+    assert_eq!(stderr(&got), want);
+    assert!(sub.join(".fmgrep").is_file());
+
+    // So is a link to nothing, which is no index either.
+    let dangling = docs.join("dangling");
+    std::fs::create_dir(&dangling).unwrap();
+    let link = dangling.join(".fmgrep");
+    std::os::unix::fs::symlink("nowhere", &link).unwrap();
+    let got = run(&["index", &dangling.display().to_string()]);
+    assert_eq!(got.status.code(), Some(2));
+    let want = format!(
+        "error: {} is a symlink to nothing; pass --output to index elsewhere\n",
+        link.display()
+    );
+    assert_eq!(stderr(&got), want);
+
+    // The index above is not served in its place.
+    let got = run_in(&sub, &["serve", "--stdio"]);
+    assert_eq!(got.status.code(), Some(2));
+    assert!(
+        stderr(&got).contains("is a witness file"),
+        "{}",
+        stderr(&got)
+    );
+}

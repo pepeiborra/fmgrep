@@ -124,17 +124,28 @@ impl Conn {
     }
 }
 
-/// A server's address, and whether `FMGREP_SERVER` gave it.
+/// Where a server's address came from.
+pub enum Source {
+    Flag,
+    /// `FMGREP_SERVER`.
+    Env,
+    /// A witness file.
+    Witness(std::path::PathBuf),
+}
+
+/// A server's address, and where it came from.
 pub struct Server {
     pub addr: String,
-    pub env: bool,
+    pub from: Source,
 }
 
 impl std::fmt::Display for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.env {
-            true => write!(f, "the server at {} (FMGREP_SERVER)", self.addr),
-            false => write!(f, "the server at {}", self.addr),
+        write!(f, "the server at {}", self.addr)?;
+        match &self.from {
+            Source::Flag => Ok(()),
+            Source::Env => write!(f, " (FMGREP_SERVER)"),
+            Source::Witness(file) => write!(f, " (witness {})", file.display()),
         }
     }
 }
