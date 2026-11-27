@@ -5,7 +5,7 @@
 ### New
 
 - `fmgrep serve --log-queries` prints one JSON line on stderr for each request: what it searched, how it ended, counts and timings.
-- A `.fmgrep` file holding `HOST:PORT` names the server for searches below it. It wins over `FMGREP_SERVER`, and `fmgrep index` then needs `--output`.
+- A `.fmgrep` file holding `HOST:PORT` names the server for searches below it. It wins over `FMGREP_SERVER`, and `fmgrep index` then needs `--output`. See [docs/shared-server.md](docs/shared-server.md#set-up-the-clients).
 
 ### Fixed
 

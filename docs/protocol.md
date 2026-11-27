@@ -453,9 +453,12 @@ Known limits of this first version:
 
 `FMGREP_SERVER=ADDR` stands for `--server ADDR` in a search that has
 neither `--server` nor `--index` and finds no `.fmgrep` by walking up from
-the cwd. When it finds one, that index answers, and stderr says
-`warning: Using local index <dir>, not the server at ADDR
-(FMGREP_SERVER)`. `--shutdown` needs `--server`. An empty value is
+the cwd. When it finds a local index directory, that index answers and
+stderr says `warning: Using local index <dir>, not the server at ADDR
+(FMGREP_SERVER)`; when it finds a witness file holding `HOST:PORT`, that
+server answers instead (with `warning: Using the server at <host:port>
+(witness <file>), not the server at ADDR (FMGREP_SERVER)` when the
+address differs). `--shutdown` needs `--server`. An empty value is
 unset. The command `fmgrep status` reads it as a search does: where the
 server answers, status prints the `status` reply, one `name: value`
 line per field (`--json`: the reply). `fmgrep status --server ADDR` is
