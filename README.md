@@ -77,7 +77,7 @@ compiler/GHC/Driver/Main/Hsc.hs
   PATH like any other, not stdin. To filter a pipe, use `rg`.
 * **`--json` prints a counts report.** `--json --matches` prints the
   events of `rg`.
-* **`index`, `serve` and `status` are commands** when they are the first
+* **`index`, `serve`, `status` and `trust` are commands** when they are the first
   word. Put `--` first to search for one of them.
 
 See [docs/usage.md](docs/usage.md) for more details.

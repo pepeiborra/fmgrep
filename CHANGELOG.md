@@ -2,10 +2,14 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- `fmgrep trust` is a command: search for the word with `fmgrep -- trust`.
+
 ### New
 
 - `fmgrep serve --log-queries` prints one JSON line on stderr for each request: what it searched, how it ended, counts and timings.
-- A `.fmgrep` file holding `HOST:PORT` names the server for searches below it. It wins over `FMGREP_SERVER`, and `fmgrep index` then needs `--output`. See [docs/shared-server.md](docs/shared-server.md#set-up-the-clients).
+- A `.fmgrep` file holding `HOST:PORT` names the server for searches below it. It is used only for a host you trust with `fmgrep trust HOST[:PORT]` (loopback always), and then wins over `FMGREP_SERVER`; `fmgrep index` then needs `--output`. See [docs/shared-server.md](docs/shared-server.md#set-up-the-clients).
 
 ### Fixed
 

@@ -55,7 +55,7 @@ fmgrep --server 127.0.0.1:7777 --shutdown
   holding both, and then prints the lines of either. `AND` and `OR` must be
   capitals. `--and` and `--or` take their patterns with `-e`:
   `fmgrep --and -e A -e B`.
-- Put `--` first to search for a pattern named `index`, `serve` or `status`.
+- Put `--` first to search for a pattern named `index`, `serve`, `status` or `trust`.
   `fmgrep status` names the index or server a search here uses; `--json`
   prints the index's manifest, or the server's reply.
 
