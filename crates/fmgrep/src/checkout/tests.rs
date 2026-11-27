@@ -68,7 +68,7 @@ fn a_served_commit_that_is_not_a_git_id_is_not_asked_of_git() {
     std::fs::create_dir(top.join(".git")).unwrap();
     let server = Server {
         addr: "127.0.0.1:1".to_owned(),
-        env: true,
+        from: crate::remote::Source::Env,
     };
     let upper = ID.to_uppercase();
     let sha256 = format!("{ID}{}", &ID[..24]);
@@ -125,7 +125,7 @@ fn a_server_without_a_served_commit_warns_unless_it_reads_the_tree() {
     let away = canon(&away);
     let server = Server {
         addr: "127.0.0.1:1".to_owned(),
-        env: true,
+        from: crate::remote::Source::Env,
     };
     let none = "the server at 127.0.0.1:1 (FMGREP_SERVER) reports no served commit";
     let index = top.join(".fmgrep");

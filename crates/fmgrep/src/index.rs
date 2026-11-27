@@ -55,7 +55,21 @@ pub fn run_index(req: &IndexRequest<'_>) -> Result<IndexSummary, String> {
             refuse_foreign_dotdir(req.folder, p)?;
             p.to_path_buf()
         }
-        None => req.folder.join(INDEX_DIR),
+        None => {
+            let default = req.folder.join(INDEX_DIR);
+            if default.symlink_metadata().is_ok() && !default.metadata().is_ok_and(|m| m.is_dir()) {
+                let what = match default.metadata() {
+                    Ok(m) if m.is_file() => "a witness file that names a server",
+                    Ok(_) => "neither an index directory nor a file",
+                    Err(_) => "a symlink to nothing",
+                };
+                return Err(format!(
+                    "error: {} is {what}; pass --output to index elsewhere",
+                    default.display()
+                ));
+            }
+            default
+        }
     };
     let start = Instant::now();
     let started = SystemTime::now();
