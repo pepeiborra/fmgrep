@@ -122,7 +122,7 @@ and `-S` apply to every pattern.
 `--and -e A -e B`. They pick files, then print the lines of every pattern in
 them, as `--expr` does. Under `--expr`, every argument is a PATH too.
 
-`index`, `serve` and `status` are commands when they are the first word.
+`index`, `serve`, `status` and `trust` are commands when they are the first word.
 To search for one of these words, put `--` or any flag first:
 `fmgrep -- status`, `fmgrep -n status`.
 

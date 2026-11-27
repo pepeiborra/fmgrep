@@ -30,6 +30,10 @@ fn fmgrep() -> Command {
             "XDG_CACHE_HOME",
             Path::new(env!("CARGO_TARGET_TMPDIR")).join("cache"),
         )
+        .env(
+            "XDG_CONFIG_HOME",
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("config"),
+        )
         .env_remove("FMGREP_SERVER")
         // Outside any git checkout, unless a test says where: a search
         // through a server compares a checkout around its cwd.

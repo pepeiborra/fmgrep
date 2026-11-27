@@ -1094,6 +1094,93 @@ fn a_witness_file_names_the_server() {
     }
 }
 
+/// A witness is honoured only for a trusted host: loopback always (checked
+/// above), any other after `fmgrep trust`. Refusing is an error, not a fallback.
+#[test]
+fn a_witness_needs_a_trusted_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = std::fs::canonicalize(tmp.path()).unwrap().join("repo");
+    let deep = repo.join("a");
+    std::fs::create_dir_all(&deep).unwrap();
+    let witness = repo.join(".fmgrep");
+    let cfg = tmp.path().join("config");
+    let go = |args: &[&str], env: Option<&str>| {
+        let mut cmd = fmgrep();
+        cmd.current_dir(&deep).env("XDG_CONFIG_HOME", &cfg);
+        if let Some(server) = env {
+            cmd.env("FMGREP_SERVER", server);
+        }
+        cmd.args(args).output().expect("spawn fmgrep")
+    };
+    let words = ["-l", "printk"];
+
+    // Another host is refused, even with FMGREP_SERVER, and so is status.
+    let closed = closed_port();
+    let port = closed.rsplit_once(':').unwrap().1.to_owned();
+    let other = format!("trust-test.invalid:{port}");
+    std::fs::write(&witness, format!("{other}\n")).unwrap();
+    // A trust file near the checkout is never read.
+    for dir in [&deep, &repo] {
+        std::fs::write(dir.join("trusted-hosts"), "trust-test.invalid\n").unwrap();
+        std::fs::create_dir_all(dir.join("fmgrep")).unwrap();
+        std::fs::write(dir.join("fmgrep/trusted-hosts"), "trust-test.invalid\n").unwrap();
+    }
+    let want = format!(
+        "error: {} names the server at {other}, and trust-test.invalid is not a trusted host; \
+         to trust it, run: fmgrep trust {other}\n",
+        witness.display()
+    );
+    for (args, env) in [
+        (&words[..], None),
+        (&words[..], Some(closed.as_str())),
+        (&["status"][..], None),
+    ] {
+        let got = go(args, env);
+        assert_eq!((got.status.code(), &got.stdout[..]), (Some(2), &b""[..]));
+        assert_eq!(stderr(&got), want, "{args:?}");
+    }
+
+    // The command adds the line once.
+    let file = cfg.join("fmgrep/trusted-hosts");
+    let got = go(&["trust", &other], None);
+    assert_eq!(got.status.code(), Some(0), "{}", stderr(&got));
+    let want = format!("trusted {other}: added to {}\n", file.display());
+    assert_eq!(String::from_utf8_lossy(&got.stdout), want);
+    let again = go(&["trust", &other], None);
+    let want = format!("{other} is already trusted ({})\n", file.display());
+    assert_eq!(String::from_utf8_lossy(&again.stdout), want);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("{other}\n")
+    );
+
+    // Trusted, the search goes on to the connection, which fails.
+    let got = go(&words, None);
+    let want = format!(
+        "error: cannot reach the server at {other} (witness {}): ",
+        witness.display()
+    );
+    assert_eq!(got.status.code(), Some(2));
+    assert!(stderr(&got).starts_with(&want), "{}", stderr(&got));
+
+    // A host alone, in capitals, covers any port.
+    std::fs::write(&file, "# mine\nTrust-Test.invalid\n").unwrap();
+    std::fs::write(
+        &witness,
+        format!(
+            "trust-test.invalid:{}\n",
+            port.parse::<u32>().unwrap() % 65535 + 1
+        ),
+    )
+    .unwrap();
+    let got = go(&words, None);
+    assert!(
+        stderr(&got).starts_with("error: cannot reach the server at"),
+        "{}",
+        stderr(&got)
+    );
+}
+
 /// Indexing over a witness, and serving below one, are refused.
 #[test]
 fn a_witness_file_is_not_an_index_to_make_or_serve() {

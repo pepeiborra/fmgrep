@@ -47,7 +47,8 @@ A client finds the server in this order, first match wins:
 1. `--server HOST:PORT`.
 2. The nearest `.fmgrep` at or above the cwd. A directory is a local index. A
    file is a witness file: it holds one `HOST:PORT` (blank lines and lines
-   starting with `#` are skipped), and the search goes to that server.
+   starting with `#` are skipped), and the search goes to that server if the
+   host is [trusted](#trusting-remote-servers).
 3. `FMGREP_SERVER=HOST:PORT`.
 
 Commit a witness file so nobody has to set the variable:
@@ -65,6 +66,23 @@ checkout searches the whole index; inside one it must hold the served commit
 To index a directory that holds a witness file, pass `--output PATH`: `fmgrep
 index DIR` refuses it otherwise. If `.gitignore` hides `.fmgrep`, add the file
 with `git add -f .fmgrep`.
+
+## Trusting remote servers
+
+A witness file chooses the server, so a clone you do not control could send
+your patterns and the paths of your changed files to a host of its choice.
+Run `fmgrep trust server:7777` once per host. Without it, the search and
+`fmgrep status` fail with exit 2. They do not fall back to `FMGREP_SERVER` or
+to an index further up:
+
+```text
+error: /home/dev/src/repo/.fmgrep names the server at server:7777, and server is not a trusted host; to trust it, run: fmgrep trust server:7777
+```
+
+The trusted hosts are in `~/.config/fmgrep/trusted-hosts` (or under
+`$XDG_CONFIG_HOME`), one `HOST` or `HOST:PORT` per line; `fmgrep trust HOST`
+trusts every port. Loopback is always trusted. `--server` and
+`FMGREP_SERVER` need no trust: you typed them.
 
 ## Client search output
 

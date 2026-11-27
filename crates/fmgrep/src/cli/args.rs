@@ -16,7 +16,7 @@ A search reads the .fmgrep of the nearest enclosing directory. The first
 argument is the PATTERN, a regex as in rg; -F makes it a literal. Every
 other argument is a PATH, and one that does not exist is an error, as in
 rg. -e gives the PATTERNs instead, and then every argument is a PATH. Put
--- first to search for a PATTERN named index, serve or status. With --expr
+-- first to search for a PATTERN named index, serve, status or trust. With --expr
 every argument is a PATH, a word is a literal and /x/ is a regex.
 Without a PATH only the cwd's subtree is searched, as in rg; from outside the
 indexed tree, all of it. A .fmgrep file that holds HOST:PORT sends the search
@@ -102,6 +102,16 @@ pub enum Command {
     /// Say which index or server a search in PATH uses, and what changed
     #[command(display_name = "fmgrep")]
     Status(StatusArgs),
+    /// Trust the server at HOST[:PORT] that a .fmgrep file names
+    #[command(display_name = "fmgrep")]
+    Trust(TrustArgs),
+}
+
+#[derive(Args)]
+pub struct TrustArgs {
+    /// A host, or a host and port; a host alone covers every port
+    #[arg(value_name = "HOST[:PORT]")]
+    pub host: String,
 }
 
 #[derive(Args)]

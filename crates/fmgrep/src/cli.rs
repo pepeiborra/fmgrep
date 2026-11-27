@@ -11,6 +11,7 @@ pub(crate) mod params;
 mod print;
 mod serve;
 mod status;
+mod trust;
 
 use crate::diagnostic::Diagnostic;
 use crate::events::JsonSink;
@@ -327,6 +328,8 @@ fn choose(
         }
         (Near::Index(found), _) => Choice::Index { found, note: None },
         (Near::Witness(w), env) => {
+            // A repository picks the host: only a trusted one is contacted.
+            trust::check(&w).map_err(Unchosen::Bad)?;
             let note = match env {
                 Ok(Some(addr)) if addr != w.addr => Some(format!(", not {}", from_env(addr))),
                 _ => None,
@@ -1065,6 +1068,10 @@ fn dispatch_in(
         }
         Some(Command::Serve(a)) => serve(a, input, out),
         Some(Command::Status(a)) => status(a, env, out),
+        Some(Command::Trust(a)) => {
+            print::line(out, &trust::add(&a.host)?)?;
+            Ok(Outcome::Done)
+        }
         None => search(&cli.search, env, input, out, tty, printing),
     }
 }
