@@ -252,8 +252,8 @@ impl PathFilter {
         failed.map_or(Ok(()), Err)
     }
 
-    /// Whether a search with no PATH has no file of `paths` but the `gone`
-    /// ones to search. It reads every path.
+    /// Whether a search with no PATH has no live file to search. For a
+    /// bounded cover only its indexed ids are considered, plus added docs.
     pub fn excludes_all(
         &self,
         paths: &Paths<'_>,
@@ -262,9 +262,18 @@ impl PathFilter {
         if !self.paths.iter().all(|p| p.name.is_empty()) {
             return Ok(false);
         }
+        let files = paths.indexed();
+        let cover = self.cover(files)?;
+        let whole = 0..files.len();
+        let covered = cover.as_deref().unwrap_or(std::slice::from_ref(&whole));
+        let globs = self.globs();
         let mut keep = self.keeper();
-        let mut all = paths.all()?.enumerate();
-        Ok(all.all(|(id, p)| gone(id) || !keep(p)))
+        for id in covered.iter().cloned().flatten() {
+            if !gone(id) && (!globs || paths.path(id)?.is_some_and(&mut keep)) {
+                return Ok(false);
+            }
+        }
+        Ok(paths.added().all(|(id, path)| gone(id) || !keep(path)))
     }
 
     /// Whether a search covers the file at a path, remembering the last
