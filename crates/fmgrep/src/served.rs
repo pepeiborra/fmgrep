@@ -236,8 +236,7 @@ fn is_outside(rel: &str) -> bool {
 /// The checkout's `info/exclude`, wherever git keeps it: a linked
 /// worktree shares its repository's.
 fn exclude_file(folder: &Path) -> Result<PathBuf, String> {
-    let exclude = fmgrep_vcs::line(git(folder, &["rev-parse", "--git-path", "info/exclude"])?)?;
-    Ok(folder.join(exclude))
+    fmgrep_vcs::git_path(folder, "info/exclude")
 }
 
 /// Why the index records no commit, if an ignore file of `outside` (flag:

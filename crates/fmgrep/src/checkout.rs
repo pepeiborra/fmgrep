@@ -28,12 +28,9 @@ pub enum Plan {
     Ignored,
 }
 
-/// The top of the work tree that holds `dir`: the nearest directory at or
-/// above it with a `.git` (a directory, or the file of a linked worktree).
+/// The top of the work tree that holds `dir`, as git finds it.
 pub fn top(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors()
-        .find(|d| d.join(".git").exists())
-        .map(Path::to_path_buf)
+    vcs::Repo::discover(dir).map(|r| r.top().to_path_buf())
 }
 
 /// A commit id as people read it: its first 7 hex digits; all of it when
@@ -520,8 +517,10 @@ fn unfixed(
         || std::env::var_os("GIT_ATTR_SOURCE").is_some()
         || get("attr.tree")? != "false";
     let has_info = || -> Result<bool, String> {
-        let info = vcs::git(top, &["rev-parse", "--git-path", "info/attributes"])?;
-        Ok(crate::served::has_pattern(&top.join(vcs::line(info)?)))
+        Ok(crate::served::has_pattern(&vcs::git_path(
+            top,
+            "info/attributes",
+        )?))
     };
     let names = ["text", "eol", "crlf", "ident"];
     let ask = |before: &[&str], env: &[(&str, &str)]| {
@@ -630,8 +629,8 @@ fn outer_ignores(top: &Path) -> Result<(), String> {
 /// excludes file that the index's walk reads.
 fn excluded(top: &Path, held: Option<&str>) -> Result<Vec<String>, String> {
     let exclude = match held {
-        Some(exclude) => exclude.to_owned(),
-        None => vcs::line(vcs::git(top, &["rev-parse", "--git-path", "info/exclude"])?)?,
+        Some(exclude) => PathBuf::from(exclude),
+        None => vcs::git_path(top, "info/exclude")?,
     };
     let global = ignore::gitignore::gitconfig_excludes_path();
     // The last file passed wins; `info/exclude` wins in the walk.
