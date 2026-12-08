@@ -178,7 +178,7 @@ mod tests {
                         Some(re) => assert!(!fixed && re == pattern, "{id} {q:?}"),
                         None if fixed => assert_eq!(pattern, leaf, "{id} {q:?}"),
                         None => assert_eq!(
-                            fmgrep::plain_literal(pattern).as_deref(),
+                            fmgrep_index::plain_literal(pattern).as_deref(),
                             Some(*leaf),
                             "{id} {q:?}"
                         ),

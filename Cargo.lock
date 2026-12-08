@@ -42,7 +42,7 @@ dependencies = [
 name = "bench"
 version = "0.2.0"
 dependencies = [
- "fmgrep",
+ "fmgrep-index",
  "inotify",
  "libc",
  "regex",

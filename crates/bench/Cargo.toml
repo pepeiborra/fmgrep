@@ -9,7 +9,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-fmgrep = { path = "../fmgrep" }
+fmgrep-index = { path = "../fmgrep-index" }
 libc = "0.2"
 regex = "1"
 serde_json = "1"
