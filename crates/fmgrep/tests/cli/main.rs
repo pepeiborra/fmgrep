@@ -17,11 +17,9 @@ mod roundtrip;
 mod serve;
 #[cfg(unix)]
 mod watched;
-/// The library tests' private watchman daemon.
+/// The private watchman daemon of the tests.
 #[cfg(unix)]
-#[allow(dead_code)]
-#[path = "../../src/tests/watchman.rs"]
-mod watchman;
+use fmgrep_watchman::daemon as watchman;
 
 fn fmgrep() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_fmgrep"));
