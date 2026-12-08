@@ -469,3 +469,111 @@ fn a_missing_socket_fails_at_once() {
     assert!(why.starts_with("no watchman daemon answers on "), "{why}");
     assert!(!w.late());
 }
+
+/// A poisoned daemon is asked once: its reason, with what to do, is every
+/// later call's, and `fatal` says so.
+#[test]
+fn a_poisoned_daemon_is_asked_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::start(tmp.path(), |_| {
+        json!({"error": "A non-recoverable condition has triggered.  Watchman needs your help!\n\
+                         The triggering condition was at timestamp=1700000000: inotify_add_watch(/w) -> Too many open files"})
+    });
+    let w = Watchman::at(fake.sock().to_owned(), Duration::from_secs(5));
+    let root = Path::new("/w/sub");
+    let why = w.mark(root).unwrap_err();
+    assert!(why.starts_with("this watchman daemon is poisoned"), "{why}");
+    assert!(
+        why.ends_with("then run `watchman shutdown-server`"),
+        "{why}"
+    );
+    assert!(w.fatal() && !w.late());
+    assert_eq!(fake.sent(), ["watch-list"]);
+    assert_eq!(w.mark(root), Err(why.clone()));
+    assert_eq!(w.warm(&faked(fake.sock()), root, None).unwrap_err(), why);
+    assert!(fake.sent().is_empty(), "nothing is asked after it");
+    assert_eq!(fake.accepts(), 1);
+}
+
+/// What watchman says is told by its header, not by a word that a path of
+/// the error holds: `re-crawling` in a poisoned reply, `non-recoverable
+/// condition` in the path of a plain error.
+#[test]
+fn a_poisoned_reply_is_told_by_its_header_not_by_its_path() {
+    let root = Path::new("/w/sub");
+    for (error, fatal) in [
+        (
+            "A non-recoverable condition has triggered.  Watchman needs your help!\n\
+             The triggering condition was at timestamp=1700000000: inotify_add_watch(/w/re-crawling/x) -> Too many open files",
+            true,
+        ),
+        (
+            "A non-recoverable condition has triggered.  Watchman needs your help!\n\
+             The triggering condition was at timestamp=1700000000: /w/dir is not watched/x",
+            true,
+        ),
+        (
+            "unable to resolve root /w/non-recoverable condition/c: No such file or directory",
+            false,
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Fake::start(tmp.path(), move |_| json!({ "error": error }));
+        let w = Watchman::at(fake.sock().to_owned(), Duration::from_secs(5));
+        let why = w.mark(root).unwrap_err();
+        assert_eq!((w.fatal(), w.late()), (fatal, false), "{why}");
+        assert_eq!(why.contains("shutdown-server"), fatal, "{why}");
+    }
+}
+
+/// A limit of inotify watches refuses that watch, in watchman's words and
+/// with what to do; the daemon is not poisoned.
+#[test]
+fn an_inotify_limit_refuses_one_watch_not_the_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = Fake::start(tmp.path(), |cmd| match cmd[0].as_str().unwrap() {
+        "watch-list" => json!({"roots": []}),
+        _ => json!({"error": "inotify_add_watch(/w/sub) -> The user limit on the total number \
+                              of inotify watches was reached; increase the \
+                              fs.inotify.max_user_watches sysctl"}),
+    });
+    let w = Watchman::at(fake.sock().to_owned(), Duration::from_secs(5));
+    let why = w.mark(Path::new("/w/sub")).unwrap_err();
+    assert!(
+        why.ends_with("; raise fs.inotify.max_user_watches"),
+        "{why}"
+    );
+    assert!(!w.fatal() && !w.late());
+}
+
+/// With the system's limit of inotify instances in hand, a new watch is not
+/// asked for near it, as watchman would be poisoned; one that is covered, or
+/// has room, is.
+#[test]
+fn a_new_watch_is_not_asked_for_near_the_inotify_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let watches =
+        |held: usize| -> Vec<String> { (0..held).map(|i| format!("/other/{i}")).collect() };
+    let held = Arc::new(AtomicUsize::new(7));
+    let counted = Arc::clone(&held);
+    let fake = Fake::start(tmp.path(), move |cmd| match cmd[0].as_str().unwrap() {
+        "watch-list" => json!({"roots": watches(counted.load(Ordering::Relaxed))}),
+        "watch-project" => json!({"watch": "/w/sub", "relative_path": ""}),
+        other => panic!("unexpected {other}"),
+    });
+    let at =
+        |max| Watchman::at(fake.sock().to_owned(), Duration::from_secs(5)).inotify_instances(max);
+    let root = Path::new("/w/sub");
+    let why = at(Some(8)).watch(root).unwrap_err();
+    assert!(
+        why.starts_with("watchman holds 7 watches (near fs.inotify.max_user_instances=8);"),
+        "{why}"
+    );
+    assert_eq!(fake.sent(), ["watch-list"], "watch-project is not sent");
+    assert_eq!(
+        at(Some(128)).watch(root),
+        Ok(("/w/sub".into(), String::new()))
+    );
+    assert_eq!(fake.sent(), ["watch-list", "watch-project"]);
+    assert!(at(None).watch(root).is_ok(), "no limit known: asked");
+}

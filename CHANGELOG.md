@@ -17,6 +17,8 @@
 
 - On Linux, fmgrep tells a network filesystem (NFS, CIFS, 9p, Ceph and the like) by `statfs(2)`, once for each device, and reads `/proc/self/mountinfo` only for a FUSE tree, to tell `virtiofs` from bindfs or EdenFS. 0.2.0 parsed the mount table at every search. A tree on a network filesystem is still refused.
 
+- A watchman that is poisoned or out of open files is asked once: fmgrep prints its own words with what to do (`watchman shutdown-server`, `ulimit -n`) and checks every file, instead of failing the same way at every call. A limit of inotify watches or instances is explained with the sysctl to raise (`fs.inotify.max_user_watches`). On Linux, fmgrep no longer asks watchman for a watch when it holds nearly all the inotify instances the system allows, which poisons it. See [docs/watchman.md](docs/watchman.md).
+
 ### Fixed
 
 - `--stats` works with `-c`, `--count-matches` and `-l`, and prints rg's block after their lines. It was refused with exit 2.

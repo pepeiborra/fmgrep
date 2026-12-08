@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::Token;
 use crate::client::Conn;
+use crate::poison;
 
 pub struct Watchman {
     sock: PathBuf,
@@ -30,6 +31,11 @@ pub struct Watchman {
     /// A call failed for want of time, or during a crawl: later it may
     /// answer.
     late: Cell<bool>,
+    /// A call hit a poisoned daemon or its own open-file limit: nothing
+    /// more can be asked of it, and why.
+    fatal: RefCell<Option<String>>,
+    /// How many inotify instances the system allows; none when not known.
+    inotify: Option<usize>,
     /// A server's: each reason speaks of its queries, not of searches.
     served: bool,
     /// The connection of this search, once it has made one.
@@ -44,6 +50,8 @@ impl Watchman {
             deadline: Instant::now() + budget,
             budget,
             late: Cell::new(false),
+            fatal: RefCell::new(None),
+            inotify: poison::inotify_instances(),
             served: false,
             conn: RefCell::new(None),
         }
@@ -57,6 +65,22 @@ impl Watchman {
     /// Whether a call failed for want of time or during a crawl.
     pub fn late(&self) -> bool {
         self.late.get()
+    }
+
+    /// Whether a call hit a poisoned daemon or watchman's own open-file
+    /// limit. Every call after it fails with the same reason, without
+    /// asking the daemon: it cannot answer, and asking again is no use.
+    pub fn fatal(&self) -> bool {
+        self.fatal.borrow().is_some()
+    }
+
+    /// The most inotify instances the system allows, for the guard that
+    /// refuses a new watch near it; the system's by default (Linux).
+    pub fn inotify_instances(self, max: Option<usize>) -> Self {
+        Self {
+            inotify: max,
+            ..self
+        }
     }
 
     /// The daemon of socket `given` (`$WATCHMAN_SOCK`, say), else the socket
@@ -130,16 +154,25 @@ impl Watchman {
     /// stays either way.
     pub fn watch(&self, root: &Path) -> Result<(String, String), String> {
         let list = self.call(&json!(["watch-list"]), root)?;
-        let found = list
-            .get("roots")
-            .and_then(Value::as_array)
+        let roots: Vec<&str> = (list.get("roots").and_then(Value::as_array))
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter_map(|w| Some((w, root.strip_prefix(w).ok()?.to_str()?)))
+            .collect();
+        let found = roots
+            .iter()
+            .filter_map(|w| Some((*w, root.strip_prefix(w).ok()?.to_str()?)))
             .max_by_key(|(w, _)| w.len());
         if let Some((watch, relative)) = found {
             return Ok((watch.to_owned(), relative.to_owned()));
+        }
+        // A new watch takes an inotify instance: past the limit watchman is
+        // poisoned for every tool, so it is not asked.
+        if let Some(why) = self
+            .inotify
+            .and_then(|max| poison::too_many_watches(roots.len(), max, root))
+        {
+            return Err(why);
         }
         let project = match self.call(&json!(["watch-project", root]), root) {
             Err(_) if self.late() => return Err(asked(root, self.served)),
@@ -282,7 +315,12 @@ impl Watchman {
     fn why(&self, root: &Path, error: String) -> String {
         let crawling = ["performing initial crawl", "re-crawling"];
         let sync = ["synchronization failed", "syncToNow"];
-        if crawling.iter().any(|c| error.contains(c)) {
+        if poison::poisoned(&error) {
+            // Before the other texts: the path that triggered it may hold them.
+            let said = poison::explain(&error).unwrap_or(error);
+            *self.fatal.borrow_mut() = Some(said.clone());
+            said
+        } else if crawling.iter().any(|c| error.contains(c)) {
             self.late.set(true);
             format!("watchman is still crawling {}", root.display())
         } else if sync.iter().any(|s| error.contains(s)) && error.contains("timed out") {
@@ -290,6 +328,11 @@ impl Watchman {
             self.too_late()
         } else if error.contains("is not watched") {
             not_watching(root)
+        } else if let Some(said) = poison::explain(&error) {
+            if poison::lasting(&error) {
+                *self.fatal.borrow_mut() = Some(said.clone());
+            }
+            said
         } else {
             error
         }
@@ -304,6 +347,9 @@ impl Watchman {
 
     /// One command's reply, or why there is none.
     fn call(&self, command: &Value, root: &Path) -> Result<Value, String> {
+        if let Some(why) = self.fatal.borrow().as_ref() {
+            return Err(why.clone());
+        }
         let left = self.deadline.checked_duration_since(Instant::now());
         match left.map(|_| self.exchange(command)) {
             Some(Ok(reply)) => reply.map_err(|e| self.why(root, format!("watchman: {e}"))),

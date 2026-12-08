@@ -501,6 +501,151 @@ mod watchman_tests {
         assert_eq!(found, [Diagnostic::Check(late.into())]);
     }
 
+    /// A poisoned daemon cannot answer: the search asks it once, does not
+    /// find it again to take a token, and a server refuses on it.
+    #[test]
+    fn a_poisoned_daemon_is_asked_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::tests::CACHE.set(Some(tmp.path().join("cache")));
+        let fake = Fake::start(
+            tmp.path(),
+            |_| json!({"error": "A non-recoverable condition has triggered.  Watchman needs your help!"}),
+        );
+        let sock = fake.sock().to_owned();
+        let (root, idx) = (Path::new("/w/sub"), index("/i", 1));
+        save(root, &idx, faked(&sock), vec!["b.c".into()], 64).unwrap();
+        for served in [true, false] {
+            let mut found = Vec::new();
+            let asked = ask(root, &idx, 1000, served, &mut found);
+            assert_eq!(asked.token, None, "served {served}");
+            let said = "this watchman daemon is poisoned: it hit a non-recoverable condition; run \
+                        `watchman shutdown-server` once the cause is fixed";
+            match served {
+                true => assert_eq!(asked.lasting.as_deref(), Some(said)),
+                false => assert_eq!(found, [Diagnostic::Check(cannot(said))]),
+            }
+            assert_eq!(fake.sent(), ["clock"], "served {served}: no token is taken");
+        }
+    }
+
+    #[test]
+    fn warm_restart_then_mark_poisoned_fails_as_fatal() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::tests::CACHE.set(Some(tmp.path().join("cache")));
+        let fake = Fake::start(tmp.path(), |cmd| match cmd[0].as_str().unwrap() {
+            "clock" => json!({"clock": "c:1:10"}),
+            "query" => json!({"is_fresh_instance": true, "clock": "c:1:11", "files": []}),
+            "watch-list" => {
+                json!({"error": "A non-recoverable condition has triggered.  Watchman needs your help!"})
+            }
+            other => panic!("unexpected {other}"),
+        });
+        let sock = fake.sock().to_owned();
+        let (root, idx) = (Path::new("/w/sub"), index("/i", 1));
+        save(root, &idx, faked(&sock), vec!["b.c".into()], 64).unwrap();
+        let said = "this watchman daemon is poisoned: it hit a non-recoverable condition; run \
+                    `watchman shutdown-server` once the cause is fixed";
+        for served in [true, false] {
+            let mut found = Vec::new();
+            let asked = ask(root, &idx, 1000, served, &mut found);
+            assert_eq!(asked.token, None, "served {served}");
+            match served {
+                true => assert_eq!(asked.lasting.as_deref(), Some(said)),
+                false => assert_eq!(found, [Diagnostic::Check(cannot(said))]),
+            }
+            assert_eq!(fake.sent(), ["clock", "query", "watch-list"]);
+        }
+        let res = again(root, Some(&faked(&sock)));
+        assert_eq!(res.token, None);
+        assert!(res.keep);
+        assert_eq!(res.why, Some(cannot(said)));
+        assert_eq!(fake.sent(), ["clock", "query", "watch-list"]);
+    }
+
+    #[test]
+    fn warm_restart_then_mark_late_reports_marks_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::tests::CACHE.set(Some(tmp.path().join("cache")));
+        let ticks = std::sync::atomic::AtomicUsize::new(10);
+        let fake = Fake::start(tmp.path(), move |cmd| match cmd[0].as_str().unwrap() {
+            "clock" if cmd[2]["sync_timeout"].as_u64().is_some_and(|ms| ms > 0) => {
+                json!({"error": "synchronization failed: syncToNow: timed out waiting for cookie file to be observed by watcher: Timer expired."})
+            }
+            "clock" => json!({"clock": format!("c:1:{}", ticks.fetch_add(1, Ordering::Relaxed))}),
+            "query" => json!({"is_fresh_instance": true, "clock": "c:1:99", "files": []}),
+            "watch-list" => json!({"roots": ["/w"]}),
+            "get-config" => json!({"config": {}}),
+            other => panic!("unexpected {other}"),
+        });
+        let sock = fake.sock().to_owned();
+        let (root, idx) = (Path::new("/w/sub"), index("/i", 1));
+        save(root, &idx, faked(&sock), vec!["b.c".into()], 64).unwrap();
+        let late = "watchman did not answer within 100 ms";
+        for served in [true, false] {
+            let mut found = Vec::new();
+            let asked = ask(root, &idx, 1000, served, &mut found);
+            assert_eq!(asked.lasting, None, "served {served}");
+            match served {
+                true => assert_eq!(asked.why, Some(cannot(late))),
+                false => assert_eq!(found, [Diagnostic::Check(cannot(late))]),
+            }
+            assert_eq!(
+                fake.sent(),
+                [
+                    "clock",
+                    "query",
+                    "watch-list",
+                    "get-config",
+                    "clock",
+                    "clock"
+                ]
+            );
+        }
+        let res = again(root, Some(&faked(&sock)));
+        assert_eq!(res.why, Some(cannot(late)));
+        assert_eq!(
+            fake.sent(),
+            [
+                "clock",
+                "query",
+                "watch-list",
+                "get-config",
+                "clock",
+                "clock"
+            ]
+        );
+    }
+
+    /// A daemon that answers the token question late is not found again to
+    /// take a token: that would wait as long once more.
+    #[test]
+    fn a_late_warm_question_is_asked_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::tests::CACHE.set(Some(tmp.path().join("cache")));
+        let fake = Fake::start(tmp.path(), |cmd| {
+            let synced = cmd[2]["sync_timeout"].as_u64().is_some_and(|ms| ms > 0);
+            match cmd[0].as_str().unwrap() {
+                "clock" if !synced => json!({"clock": "c:1:10"}),
+                "clock" | "query" => {
+                    std::thread::sleep(Duration::from_millis(900));
+                    json!({"is_fresh_instance": false, "clock": "c:1:11", "files": []})
+                }
+                "watch-list" => json!({"roots": ["/w"]}),
+                "get-config" => json!({"config": {}}),
+                other => panic!("unexpected {other}"),
+            }
+        });
+        let sock = fake.sock().to_owned();
+        crate::tests::WATCHMAN.set(Some(sock.clone()));
+        let (root, of) = (Path::new("/w/sub"), Of::commit("abc"));
+        remember(root, &of, faked(&sock), vec![], json!({})).unwrap();
+        let got = remembered(root, &of);
+        let late = "watchman did not answer within 500 ms";
+        assert!(matches!(&got, Remembered::Cannot(why) if why == late));
+        assert_eq!(fake.sent(), ["clock", "query"]);
+        assert_eq!(fake.accepts(), 1);
+    }
+
     /// Against a real daemon: files written while searches go on are each
     /// listed by some search. Each search asks since the last token and
     /// takes the next in the same question, so a change that races with it
