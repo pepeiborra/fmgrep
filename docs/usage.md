@@ -207,7 +207,11 @@ watchman token, start watchman, ask it to watch the tree and save the
 record of the search ([watchman](watchman.md)). Where watchman cannot
 say, it checks every file. Status prints each warning a search would
 give, once, on stdout. It does not load the index's shards, so it does
-not find a damaged shard. A search does.
+not find a damaged shard header. A search does. `fmgrep status --verify
+[PATH]` loads the local index at or above PATH and checks the data of
+every shard at a few points too, which a search does not: a shard that fails
+is named on stderr and status exits 2. It cannot be combined with
+`--server`.
 
 `fmgrep status --json` prints the manifest as one JSON line, with the
 file list ([fields](index-format.md#manifestbin)).

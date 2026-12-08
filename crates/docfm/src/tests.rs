@@ -577,15 +577,27 @@ fn view_of_encoded_bytes_matches_built() {
 fn foreign_or_truncated_blob_is_refused() {
     let index = Built::build(b"printk hello printk\0".to_vec()).unwrap();
     let blob = encode(&index);
-    let refuse = |bytes: &[u8], want: &str| {
-        let Err(err) = FmIndex::view(bytes) else {
-            panic!("must refuse ({want})");
-        };
+    let said = |err: Error, want: &str| {
         let err = err.to_string();
         assert!(
             err.contains("corrupt docfm blob") && err.contains(want),
             "{want}: {err}"
         );
+    };
+    // Refused when viewed: the header and the section bounds.
+    let refuse = |bytes: &[u8], want: &str| {
+        let Err(err) = FmIndex::view(bytes) else {
+            panic!("must refuse ({want})");
+        };
+        said(err, want);
+    };
+    // Viewed, as nothing reads the data then, and refused by `verify`.
+    let refuse_late = |bytes: &[u8], want: &str| {
+        let index = FmIndex::view(bytes).unwrap_or_else(|e| panic!("must view ({want}): {e}"));
+        let Err(err) = index.verify() else {
+            panic!("must refuse ({want})");
+        };
+        said(err, want);
     };
     let patched = |at: usize, bytes: &[u8]| {
         let mut b = blob.clone();
@@ -630,7 +642,10 @@ fn foreign_or_truncated_blob_is_refused() {
     let depth = h.wavelet.depth();
     // Level 0's start of digit 1 moves.
     let start = h.wavelet.starts()[1];
-    refuse(&patched(2176 + 4, &(start + 1).to_le_bytes()), "digits");
+    refuse(
+        &patched(2176 + 4, &(start + 1).to_le_bytes()),
+        "digit 1 starts at",
+    );
     refuse(&patched(2176, &1u32.to_le_bytes()), "level 0");
     refuse(
         &patched(2176 + 4, &(h.n as u32 + 1).to_le_bytes()),
@@ -642,14 +657,14 @@ fn foreign_or_truncated_blob_is_refused() {
     refuse(&patched(2304 + 4 * depth, &8u32.to_le_bytes()), "level");
     refuse(&patched(2304, &(1u32 << 30).to_le_bytes()), "level 0");
     // Level 0's first super counts one more digit 1 before it.
-    refuse(
+    refuse_late(
         &patched(h.wavelet.level_at(0) + 4, &1u32.to_le_bytes()),
         "digits",
     );
     let bottom = |k: usize| h.wavelet.bottom()[k];
     refuse(
         &patched(1124 + 4, &(bottom(1) + 1).to_le_bytes()),
-        "code 1: ",
+        "code 1 starts at",
     );
     refuse(
         &patched(1124 + 4, &(h.n as u32 + 1).to_le_bytes()),
@@ -677,7 +692,7 @@ fn foreign_or_truncated_blob_is_refused() {
     };
     let sentinel_rank = row_marks.get_rank(h.sentinel_row).1;
     let sample_bit = 8 * h.samples_at + sentinel_rank * h.ids.width() as usize;
-    refuse(&flipped(sample_bit), "not in doc 0");
+    refuse_late(&flipped(sample_bit), "not in doc 0");
     // The marks' format: the low bits per mark, then the high bits, in words.
     let low = ((h.n + 1) / h.num_samples).max(1).ilog2().min(32);
     let highs_at = 8 * (h.num_samples * low as usize).div_ceil(64);
@@ -686,10 +701,10 @@ fn foreign_or_truncated_blob_is_refused() {
         .map(|p| 8 * (h.marks_at + highs_at) + p)
         .find(|&bit| blob[bit / 8] >> (bit % 8) & 1 == 0)
         .unwrap();
-    refuse(&flipped(unset), "marked rows");
+    refuse_late(&flipped(unset), "marked rows");
     // The sentinel row's mark moves within its bucket.
     assert!(low > 0);
-    refuse(
+    refuse_late(
         &flipped(8 * h.marks_at + sentinel_rank * low as usize),
         "sentinel row is not sampled",
     );
@@ -706,6 +721,46 @@ fn foreign_or_truncated_blob_is_refused() {
             let _ = index.locate(pattern, &mut |_| {});
         }
     }
+}
+
+/// A view reads no payload, so damage there reaches a locate: it may
+/// miscount or fail with an error, and never panics. Damage of one to eight
+/// bytes anywhere past the header, 1000 times for each of 8 seeds over a
+/// blob of a few levels: one round in a thousand makes the marks yield a
+/// row twice.
+#[test]
+fn unverified_view_survives_payload_damage() {
+    let text: Vec<u8> = (0..4000u32)
+        .flat_map(|i| format!("fn f{i}(x: u8) {{ printk(x + {}) }}\n\0", i % 7).into_bytes())
+        .collect();
+    let blob = encode(&Built::build(text).unwrap());
+    let (mut viewed, mut failed) = (0, 0);
+    for seed in 1..=8u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut next = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        for _ in 0..1000 {
+            let mut b = blob.clone();
+            for _ in 0..1 + next(8) {
+                let at = layout::HEADER_BYTES + next(b.len() - layout::HEADER_BYTES);
+                b[at] ^= 1 + next(255) as u8;
+            }
+            let Ok(index) = FmIndex::view(b.as_slice()) else {
+                continue;
+            };
+            viewed += 1;
+            for pattern in [b"printk".as_slice(), b"f1", b"x + 3", b"\0", b"u8) { p"] {
+                let _ = count(&index, pattern);
+                failed += usize::from(index.locate(pattern, &mut |_| {}).is_err());
+            }
+        }
+    }
+    assert!(viewed > 6000, "{viewed} of 8000 views");
+    assert!(failed > 0, "no damage failed a locate");
 }
 
 #[test]

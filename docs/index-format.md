@@ -79,8 +79,12 @@ path text is damaged ([checks](#checks)).
 
 Status does not load the index from the shards. What that load refuses
 fails a search, not status: labels that do not partition the documents,
-a shard whose bytes are damaged, an index that covers another number of
-files than the manifest records.
+a shard whose header is damaged, an index that covers another number of
+files than the manifest records. `fmgrep status --verify [PATH]` loads
+the local index at or above PATH and also checks the data of every shard
+at a few points, which a search does not: see [the shard blob](#blobsshard).
+It prints the usual status after, and exits 2 with the shard's label when a
+shard fails.
 
 `fmgrep status --json` prints one JSON object on one line: the fields
 above, in that order, then what status found: `uses` (the index
@@ -533,11 +537,14 @@ and `src/marks.rs` of `crates/docfm-bits` for the structures it holds.
 A row is sampled iff its text position starts a document, or starts a
 word, subword or line at least 4 bytes past the previous sample, or is 8
 bytes past it (32 on whitespace). A locate walks LF to the nearest sampled
-row, in at most 31 steps, without leaving its document. The load checks
-the header, each level's zeros against its ones, each code's total, the
-marks total and the sentinel row's sample. A blob that passes these checks
-but is corrupt elsewhere can miscount or panic, but never reads out of
-bounds.
+row, in at most 31 steps, without leaving its document. Opening a blob
+checks its header and that its sections fit, and reads none of them:
+the cost does not grow with the blob. `fmgrep index` and
+`fmgrep status --verify` also check each level's zeros against its ones,
+each code's total, the marks total and the sentinel row's sample: not
+every block, so damage elsewhere can pass them. A blob that passes the open
+but is damaged in its data can miscount, and can fail a search with
+`corrupt docfm blob` (exit 2, never a panic); it never reads out of bounds.
 
 ## docs.stamps
 

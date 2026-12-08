@@ -333,6 +333,7 @@ fn only_the_first_word_selects_a_subcommand() {
         Some(Command::Status(StatusArgs {
             path: None,
             json: false,
+            verify: false,
             server: None,
         }))
     ));

@@ -15,6 +15,7 @@ mod proxy;
 mod remote;
 mod roundtrip;
 mod serve;
+mod verify;
 #[cfg(unix)]
 mod watched;
 /// The private watchman daemon of the tests.

@@ -281,6 +281,18 @@ impl DocfmIndex {
         })
     }
 
+    /// Check the data of every shard against its header, which opening a
+    /// shard does not read: all shards at once, and the error is the lowest
+    /// failing shard's, named by its label, as a failed locate names it.
+    pub fn verify(&self) -> Result<(), String> {
+        let checked: Vec<Result<(), String>> = (self.shards.par_iter().zip(&self.metas))
+            .map(|(shard, meta)| {
+                (shard.verify()).map_err(|e| format!("{}: {e}", shard_label(&meta.docs)))
+            })
+            .collect();
+        checked.into_iter().collect()
+    }
+
     /// The index of no document.
     pub fn empty() -> Self {
         Self {
