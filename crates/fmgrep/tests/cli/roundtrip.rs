@@ -949,6 +949,8 @@ fn a_path_the_index_skips_is_an_error() {
     std::fs::create_dir(docs.join("build")).unwrap();
     std::fs::write(docs.join("build/out.c"), "printk built\n").unwrap();
     std::os::unix::fs::symlink("a.c", docs.join("link.c")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere.c", docs.join("out.c")).unwrap();
+    std::fs::write(docs.join("../elsewhere.c"), "printk away\n").unwrap();
     // Directories in which rg reads nothing either: it exits 1 there.
     std::fs::create_dir_all(docs.join("emptydir")).unwrap();
     std::fs::create_dir_all(docs.join("onlykeep")).unwrap();
@@ -984,7 +986,7 @@ fn a_path_the_index_skips_is_an_error() {
             "build",
             "build/out.c",
             "bin.dat",
-            "link.c",
+            "out.c",
             "new.dat",
         ] {
             let want = (Some(2), "".into(), skipped(path));
@@ -993,6 +995,17 @@ fn a_path_the_index_skips_is_an_error() {
         assert_eq!(
             found(&["printk", "a.c", ".hidden.c"]),
             (Some(2), "a.c:printk a\n".into(), skipped(".hidden.c")),
+            "{store_docs}"
+        );
+        // A link to a file of the index is that file, under the name typed.
+        assert_eq!(
+            found(&["printk", "link.c"]),
+            (Some(0), "printk a\n".into(), "".into()),
+            "{store_docs}"
+        );
+        assert_eq!(
+            found(&["printk", "a.c", "link.c"]).1,
+            "a.c:printk a\nlink.c:printk a\n",
             "{store_docs}"
         );
         // rg finds nothing in these either, and exits 1 without a word.
@@ -1025,6 +1038,134 @@ fn a_path_the_index_skips_is_an_error() {
                 "{said}"
             );
         }
+    }
+}
+
+/// `rg` with `args` from `cwd`; none when rg is not on PATH.
+fn rg(cwd: &Path, args: &[&str]) -> Option<Output> {
+    (Command::new("rg").current_dir(cwd).args(args).output().ok())
+        .filter(|o| matches!(o.status.code(), Some(0 | 1)))
+}
+
+/// The lines of `out`, sorted: fmgrep orders several PATHs by served path.
+fn sorted(out: &Output) -> Vec<String> {
+    let mut lines: Vec<_> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// A PATH that is a symlink to a file or directory of the tree is searched as
+/// its target and printed under the name typed, as rg prints it. A link out
+/// of the tree and a dangling one are errors; a link met while walking is
+/// not followed.
+#[cfg(unix)]
+#[test]
+fn a_symlink_path_is_searched_as_its_target() {
+    use std::os::unix::fs::symlink;
+    for store_docs in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = tmp.path().join("docs");
+        for (file, text) in [
+            ("make/core/a.mk", "printk core\n"),
+            ("make/env.sh", "printk env\n"),
+            ("sub/real.txt", "printk real\n"),
+            ("../away/x.txt", "printk away\n"),
+        ] {
+            let at = docs.join(file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        }
+        let abs = docs.join("make/core");
+        for (to, link) in [
+            ("make/core", "core"),
+            ("make/env.sh", "env.sh"),
+            ("core", "chain"),
+            ("../make/core", "sub/updir"),
+            ("../away", "out"),
+            ("none", "dangling"),
+        ] {
+            symlink(to, docs.join(link)).unwrap();
+        }
+        symlink(&abs, docs.join("abscore")).unwrap();
+        // The index lies in the tree, so that either layout knows it.
+        let out = run(&index_argv(&docs, &docs.join(".fmgrep"), store_docs, &[]));
+        assert!(out.status.success(), "{}", stderr(&out));
+        let run_fm = |cwd: &str, args: &[&str]| run_in(&docs.join(cwd), args);
+        // The cwd, the flags, the PATHs, the output and the exit code.
+        type Case<'a> = (&'a str, &'a [&'a str], &'a [&'a str], &'a str, i32);
+        let cases: [Case; 11] = [
+            (".", &["-l"], &["core"], "core/a.mk\n", 0),
+            (".", &["-l"], &["./core/"], "./core/a.mk\n", 0),
+            (
+                ".",
+                &["-l"],
+                &["abscore", "chain"],
+                "abscore/a.mk\nchain/a.mk\n",
+                0,
+            ),
+            (".", &["-n"], &["env.sh"], "1:printk env\n", 0),
+            (
+                ".",
+                &["-n"],
+                &["env.sh", "core"],
+                "core/a.mk:1:printk core\nenv.sh:1:printk env\n",
+                0,
+            ),
+            (".", &["-l"], &["sub/updir"], "sub/updir/a.mk\n", 0),
+            (".", &["-l"], &["sub"], "sub/real.txt\n", 0),
+            ("sub", &["-l"], &["../core"], "../core/a.mk\n", 0),
+            (".", &["-l", "-g", "core/*"], &["core"], "core/a.mk\n", 0),
+            (".", &["-l", "-g", "make/**"], &["core"], "", 1),
+            (
+                ".",
+                &["-c"],
+                &["env.sh", "core", "sub/updir"],
+                "core/a.mk:1\nsub/updir/a.mk:1\nenv.sh:1\n",
+                0,
+            ),
+        ];
+        for (cwd, flags, paths, want, code) in cases {
+            let args = [flags, &["printk"], paths].concat();
+            let out = run_fm(cwd, &args);
+            let what = format!("{store_docs} {cwd} {args:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{what}");
+            assert_eq!(out.status.code(), Some(code), "{what}: {}", stderr(&out));
+            if let Some(rg) = rg(&docs.join(cwd), &args) {
+                let (want, got) = (sorted(&rg), sorted(&out));
+                assert_eq!(want, got, "{what}");
+                assert_eq!(rg.status.code(), out.status.code(), "{what}");
+            }
+        }
+        // A link out of the tree is no file of the index; a dangling one is
+        // no file at all.
+        let out = run_fm(".", &["-l", "printk", "out"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            stderr(&out).starts_with("error: out: not in the index"),
+            "{}",
+            stderr(&out)
+        );
+        let out = run_fm(".", &["-l", "printk", "dangling", "env.sh"]);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "env.sh\n");
+        assert!(
+            stderr(&out).starts_with("error: dangling: No such file"),
+            "{}",
+            stderr(&out)
+        );
+        // A file added since the index is found through the link, when the
+        // index reads the files.
+        std::fs::write(docs.join("make/core/new.mk"), "printk new\n").unwrap();
+        let out = run_fm(".", &["-l", "printk", "core"]);
+        let want = if store_docs {
+            "core/a.mk\n"
+        } else {
+            "core/a.mk\ncore/new.mk\n"
+        };
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{store_docs}");
     }
 }
 

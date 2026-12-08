@@ -170,6 +170,20 @@ fn stored_docs_take_a_path_in_a_nested_checkout_from_the_cwds_checkout() {
     ok(search(&w.sb, &w.clone, index(&w.docs), &["sub"]), "sub/b.c");
 }
 
+/// The same for a PATH that is a link to a file of that nested checkout.
+#[cfg(unix)]
+#[test]
+fn stored_docs_take_a_link_into_a_nested_checkout_from_the_cwds_checkout() {
+    let w = world(true, false);
+    std::os::unix::fs::symlink("sub/b.c", w.clone.join("link.c")).unwrap();
+    std::fs::remove_dir_all(w.clone.join("sub")).unwrap();
+    w.sb.repo("clone/sub", &[("b.c", "printk\n")]);
+    ok(
+        search(&w.sb, &w.clone, index(&w.docs), &["link.c"]),
+        "link.c",
+    );
+}
+
 #[test]
 fn stored_docs_without_a_commit_say_to_filter() {
     let sb = Sandbox::new();

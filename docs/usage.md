@@ -16,13 +16,15 @@ tree.
 ([Indexing](../README.md#indexing)). A search never reads a file the
 index skips. `rg` searches a hidden or ignored file that you name as a
 PATH or match with a `-g` glob. fmgrep says that it cannot, and exits 2.
-It searches the other PATHs first.
+It searches the other PATHs first. A PATH that is a symlink to a file or
+directory of the tree is searched as its target and printed under the name
+you typed, as `rg` prints it.
 
 | search | rg | fmgrep |
 |---|---|---|
 | `HscEnv .hidden.txt` | finds the line | `error: .hidden.txt: not in the index (...)`, exit 2 |
 | `HscEnv build/out.txt` (gitignored) | finds the line | the same error, exit 2 |
-| `-c HscEnv link.md` (a symlink) | counts the target's lines | the same error, exit 2 |
+| `-c HscEnv out.md` (a symlink to a file outside the tree) | counts the target's lines | the same error, exit 2 |
 | `-g '.hidden*' HscEnv` | finds the line | `error: no files were searched`, exit 2 |
 | `HscEnv /etc/hosts` (outside the tree) | searches it | `error: /etc/hosts is outside the indexed tree`, exit 2 |
 | `--hidden HscEnv` | searches hidden files | `error: --hidden cannot work on an index`, exit 2 |

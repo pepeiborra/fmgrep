@@ -65,9 +65,11 @@ compiler/GHC/Driver/Main/Hsc.hs
 `fmgrep` behaves like `rg`, with a subset of `rg` flags, the same output and exit status. These are the main differences:
 
 * **It needs an index, and searches only what the index holds.** It
-  never finds a hidden, ignored, symlinked or binary file, not even
-  with a `-g` glob. A PATH that names one is an error, as is a PATH
-  outside the indexed tree; `rg` searches them. A search also finds
+  never finds a hidden, ignored or binary file, nor a symlink met inside
+  a directory, not even with a `-g` glob. A PATH that names a hidden, ignored
+  or binary file is an error, as is a PATH outside the indexed tree; `rg`
+  searches them. A PATH that is a symlink into the tree is searched as its
+  target. A search also finds
   matches in a file edited or added since the index.
 * **It does not search stdin or read a `RIPGREP_CONFIG_PATH` file.** `-` is a
   PATH like any other, not stdin. To filter a pipe, use `rg`.
