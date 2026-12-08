@@ -672,12 +672,12 @@ pub struct Paths<'a> {
 }
 
 impl<'a> Paths<'a> {
-    /// The manifest's paths, and no added doc.
+    /// The manifest's paths and the added docs' paths `added`.
     #[cfg(test)]
-    pub fn of(files: &'a FileTable) -> Self {
+    pub fn of(files: &'a FileTable, added: &[&str]) -> Self {
         Paths {
             files,
-            added: Arc::new([]),
+            added: added.iter().map(|p| (*p).to_owned()).collect(),
         }
     }
 
@@ -695,11 +695,14 @@ impl<'a> Paths<'a> {
             .try_for_each(|doc| self.path(doc).map(drop))
     }
 
-    /// Every path, the manifest's then the added docs', after one check of
-    /// the whole manifest text.
-    pub fn all(&self) -> Result<impl Iterator<Item = &str>, String> {
-        let added = self.added.iter().map(String::as_str);
-        Ok(self.files.checked()?.iter().chain(added))
+    /// The manifest's file table, without the added docs.
+    pub fn indexed(&self) -> &FileTable {
+        self.files
+    }
+
+    /// Added paths and their ids, after the indexed paths.
+    pub fn added(&self) -> impl Iterator<Item = (usize, &str)> {
+        (self.files.len()..).zip(self.added.iter().map(String::as_str))
     }
 
     /// The bytes of the path of `doc`: their order is the paths' order.

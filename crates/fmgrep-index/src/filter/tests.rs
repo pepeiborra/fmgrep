@@ -470,6 +470,46 @@ fn unprefixed_folded_or_exclude_only_filters_are_unbounded() {
 }
 
 #[test]
+fn the_no_files_check_visits_only_covered_ids_and_includes_added_files() {
+    let files = table(&["a.txt", "p-x/a", "p/a.txt", "p/b.txt", "p/c.rs", "q/p/a"]);
+    let paths = crate::fetch::Paths::of(&files, &["p2/unrelated.added", "p/fresh.added"]);
+    let scoped = |globs: &[&str]| from("/r/p", globs, &[("p", "")]);
+    let checked = std::cell::RefCell::new(Vec::new());
+    let gone = |id| {
+        checked.borrow_mut().push(id);
+        id == 2
+    };
+    assert_eq!(scoped(&[]).excludes_all(&paths, gone), Ok(false));
+    assert_eq!(checked.into_inner(), [2, 3]);
+
+    let added = scoped(&["/fresh.added"]);
+    assert_eq!(added.excludes_all(&paths, |_| false), Ok(false));
+    assert_eq!(added.excludes_all(&paths, |id| id == 7), Ok(true));
+    assert_eq!(
+        scoped(&["*.txt"]).excludes_all(&paths, |id| id < 4),
+        Ok(true)
+    );
+}
+
+/// With every covered id gone, a live added doc in scope is a file searched;
+/// with the added docs gone too, none is.
+#[test]
+fn an_added_doc_in_scope_is_a_file_searched_when_the_covered_ids_are_gone() {
+    let files = table(&["a.txt", "p/a.txt", "p/b.txt", "q/c"]);
+    let paths = crate::fetch::Paths::of(&files, &["p/new.txt", "q/new.txt"]);
+    let scoped = || from("/r/p", &[], &[("p", "")]);
+    // Ids 1 and 2 are covered; 4 is the added doc in scope, 5 the other.
+    assert_eq!(
+        scoped().excludes_all(&paths, |id| id < 3 || id == 5),
+        Ok(false)
+    );
+    assert_eq!(
+        scoped().excludes_all(&paths, |id| id != 0 && id != 3),
+        Ok(true)
+    );
+}
+
+#[test]
 fn the_cover_holds_every_kept_file() {
     const PARTS: [&str; 7] = ["a", "a-b", "a.b", "b", "GHC", "x.rs", "y.txt"];
     let mut seed = 0x9e37_79b9_u32;
@@ -576,7 +616,7 @@ fn a_damaged_path_stops_the_filter() {
     // "a.txt", "sub/\xFF.txt", "sub/c.txt".
     let files = crate::manifest::damaged(&[5, 14, 23], b"a.txtsub/\xFF.txtsub/c.txt");
     let why = "error: idx/manifest.bin holds a path that is not UTF-8; re-run `index`";
-    let paths = crate::fetch::Paths::of(&files);
+    let paths = crate::fetch::Paths::of(&files, &[]);
     let txt = filter(&["*.txt"], &[], false, &[]);
     // Each binary search of the cover reads path 1 first.
     let sub = filter(&[], &[], false, &["sub"]);

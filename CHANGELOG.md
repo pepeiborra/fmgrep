@@ -29,6 +29,8 @@
 
 - A watchman that is poisoned or out of open files is asked once: fmgrep prints its own words with what to do (`watchman shutdown-server`, `ulimit -n`) and checks every file, instead of failing the same way at every call. A limit of inotify watches or instances is explained with the sysctl to raise (`fs.inotify.max_user_watches`). On Linux, fmgrep no longer asks watchman for a watch when it holds nearly all the inotify instances the system allows, which poisons it. See [docs/watchman.md](docs/watchman.md).
 
+- A search with no matches from a subdirectory checks that a file was searched from the files the cwd and globs keep, plus the files added since indexing. 0.2.0 read the path table of the whole index again.
+
 ### Fixed
 
 - `--stats` works with `-c`, `--count-matches` and `-l`, and prints rg's block after their lines. It was refused with exit 2.
