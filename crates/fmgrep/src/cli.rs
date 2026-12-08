@@ -141,7 +141,9 @@ fn rebase(
     }
 }
 
-/// [`rebase`] into `tree`, which errors call `what`.
+/// [`rebase`] into `tree`, which errors call `what`. A PATH that is a
+/// symlink to something in `tree` is searched as its target and keeps the
+/// name typed.
 fn rebase_into(
     p: &mut QueryParams,
     typed: &[String],
@@ -155,7 +157,10 @@ fn rebase_into(
     p.paths = typed
         .iter()
         .map(|t| {
-            let abs = resolved(t)?;
+            let mut abs = resolved(t)?;
+            if let Some(to) = target(&abs).filter(|to| to.starts_with(&root)) {
+                abs = to;
+            }
             let outside = || format!("error: {t} is outside the {what} at {}", root.display());
             let rel = abs.strip_prefix(&root).map_err(|_| outside())?;
             let parts: Option<Vec<&str>> =
@@ -175,8 +180,8 @@ fn resolve(p: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(p).map_err(|e| format!("error: cannot resolve {}: {e}", p.display()))
 }
 
-/// The typed PATH `t` as an absolute path. A symlink names its own path,
-/// not its target's.
+/// The typed PATH `t` as an absolute path. A symlink names its own path;
+/// [`target`] gives where it leads.
 fn resolved(t: &str) -> Result<PathBuf, String> {
     let path = Path::new(t);
     match (path.parent(), path.file_name()) {
@@ -186,17 +191,38 @@ fn resolved(t: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Where the symlink `abs` leads, fully resolved; none when `abs` is no
+/// symlink or its target is missing.
+fn target(abs: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(abs).ok()?;
+    meta.is_symlink().then(|| std::fs::canonicalize(abs).ok())?
+}
+
+/// The checkout that holds the path `abs`, if any.
+fn checkout_at(abs: &Path) -> Option<PathBuf> {
+    let dir = match abs.is_dir() {
+        true => abs,
+        false => abs.parent()?,
+    };
+    checkout::top(dir)
+}
+
+/// The checkout that holds the typed PATH `t`, if any. A symlink goes
+/// with its target's checkout, else with its own.
+fn checkout_of(t: &str) -> Option<PathBuf> {
+    let abs = resolved(t).ok()?;
+    if let Some(to) = target(&abs)
+        && let Some(top) = checkout_at(&to)
+    {
+        return Some(top);
+    }
+    checkout_at(&abs)
+}
+
 /// The checkout that holds every typed PATH: none when there are no
 /// PATHs, when they lie in different checkouts, or in none.
 fn paths_checkout(typed: &[String]) -> Option<PathBuf> {
-    let mut tops = typed.iter().map(|t| {
-        let abs = resolved(t).ok()?;
-        let dir = match abs.is_dir() {
-            true => abs.as_path(),
-            false => abs.parent()?,
-        };
-        checkout::top(dir)
-    });
+    let mut tops = typed.iter().map(|t| checkout_of(t));
     let first = tops.next()??;
     tops.all(|t| t.as_ref() == Some(&first)).then_some(first)
 }

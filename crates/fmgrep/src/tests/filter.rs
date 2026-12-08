@@ -257,6 +257,11 @@ fn a_path_that_holds_no_indexed_file_is_named() {
         let tmp = tempfile::tempdir().unwrap();
         let all = dotted_tree(tmp.path(), "all", &files, store_docs);
         std::os::unix::fs::symlink("a.c", all.join("link.c")).unwrap();
+        // A link out of the tree leads to a file the index does not hold.
+        std::fs::create_dir(tmp.path().join("elsewhere")).unwrap();
+        std::fs::write(tmp.path().join("elsewhere/x.c"), "printk x\n").unwrap();
+        let away = tmp.path().join("elsewhere/x.c");
+        std::os::unix::fs::symlink(away, all.join("out.c")).unwrap();
         // Directories in which rg reads nothing either.
         std::fs::create_dir(all.join("empty")).unwrap();
         std::fs::create_dir_all(all.join("keep")).unwrap();
@@ -273,12 +278,13 @@ fn a_path_that_holds_no_indexed_file_is_named() {
             query(&all, &["-l"], &terms)
         };
         // A file or a directory the index holds is searched, as is the tree.
-        for held in ["a.c", "sub", "sub/c.c", "."] {
+        // A link to one of them is searched as its target.
+        for held in ["a.c", "sub", "sub/c.c", ".", "link.c"] {
             assert!(search(&[held]).is_ok(), "{store_docs} {held}");
         }
         // Each kind that the index skips is named, as typed, and the PATHs
         // that hold files are searched all the same.
-        for skipped in [".hidden.c", "ignored", "ignored/i.c", "bin.c", "link.c"] {
+        for skipped in [".hidden.c", "ignored", "ignored/i.c", "bin.c", "out.c"] {
             let error = search(&[skipped]).err().unwrap();
             assert_eq!(error, said(&at(skipped)), "{store_docs} {skipped}");
         }

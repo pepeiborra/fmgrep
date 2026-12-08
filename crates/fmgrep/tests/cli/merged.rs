@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use crate::git::Sandbox;
 use crate::remote::{Remote, stderr, stdout};
 
 const FILES: [(&str, &str); 8] = [
@@ -1144,4 +1145,57 @@ fn a_directory_whose_name_holds_a_newline_is_named() {
         "warning: git status: could not open directory 'two\nlines/': Permission denied; \
          untracked files under it are not searched\n"
     );
+}
+
+/// Through a server of one repository, from a clone with a local change: a
+/// PATH that is a link into the tree is searched as its target and the
+/// change is merged.
+#[cfg(unix)]
+#[test]
+fn a_link_in_a_served_repository_is_searched_as_its_target() {
+    let s = Sandbox::new();
+    let one = s.repo(
+        "one",
+        &[
+            ("make/core/a.mk", "printk core\n"),
+            ("make/env.sh", "printk env\n"),
+        ],
+    );
+    std::os::unix::fs::symlink("make/core", one.join("core")).unwrap();
+    std::os::unix::fs::symlink("make/env.sh", one.join("env.sh")).unwrap();
+    s.commit(&one, "links");
+    let (index, _) = s.index(&one, "idx");
+    let (_server, addr) = s.serve(&index, &["--no-watch"]);
+    let clone = s.path("clone");
+    s.git(
+        s.tmp.path(),
+        &[
+            "clone",
+            "-q",
+            one.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    s.write(&clone, &[("make/core/a.mk", "printk edited\n")]);
+    let ask = |args: &[&str]| {
+        let mut cmd = s.fmgrep(&clone);
+        cmd.env("FMGREP_SERVER", &addr).args(args);
+        cmd.output().unwrap()
+    };
+    let out = ask(&["-l", "edited", "core"]);
+    assert_eq!(stdout(&out), "core/a.mk\n", "{}", stderr(&out));
+    let out = ask(&["-n", "env", "env.sh"]);
+    assert_eq!(stdout(&out), "1:printk env\n", "{}", stderr(&out));
+    // From outside every checkout, through a link into the edited clone: the
+    // clone is the link's checkout, so its change is merged, with no warning.
+    let outside = s.path("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(clone.join("make/core/a.mk"), outside.join("lnk")).unwrap();
+    let mut cmd = s.fmgrep(&outside);
+    cmd.env("FMGREP_SERVER", &addr)
+        .args(["-l", "edited", "lnk"]);
+    let out = cmd.output().unwrap();
+    assert_eq!(stdout(&out), "lnk\n", "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    assert_eq!(out.status.code(), Some(0));
 }
