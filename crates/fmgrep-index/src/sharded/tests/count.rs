@@ -22,6 +22,7 @@ fn counts(index: &DocfmIndex, terms: &[&[u8]]) -> Vec<Vec<(Range<usize>, u64)>> 
     let qs: Vec<Query<'_>> = terms.iter().map(|t| Query::Count(t)).collect();
     index
         .probe_all(&qs, None)
+        .unwrap()
         .into_iter()
         .map(|a| {
             assert!(a.exact.is_empty());
@@ -33,7 +34,9 @@ fn counts(index: &DocfmIndex, terms: &[&[u8]]) -> Vec<Vec<(Range<usize>, u64)>> 
 
 /// `probe_literal` summed per shard, nonzero shards only.
 fn per_shard(index: &DocfmIndex, term: &[u8]) -> Vec<(Range<usize>, u64)> {
-    let hits = index.probe_literal(term, None, &Default::default());
+    let hits = index
+        .probe_literal(term, None, &Default::default())
+        .unwrap();
     index
         .metas
         .iter()
@@ -71,6 +74,7 @@ fn ranges(pairs: &[(usize, usize)]) -> Vec<Range<usize>> {
 fn within(index: &DocfmIndex, term: &[u8], within: &[Range<usize>]) -> Vec<(usize, u64)> {
     index
         .probe_all(&[Query::LiteralWithin { term, within }], None)
+        .unwrap()
         .remove(0)
         .exact
 }
@@ -88,7 +92,9 @@ fn literal_within_skips_shards_outside_within() {
     // One doc per shard; the empty doc shares one.
     let index = DocfmIndex::build_with_cap(&docs, 1);
     assert_eq!(index.metas.len(), 5);
-    let everywhere = index.probe_literal(b"printk", None, &Default::default());
+    let everywhere = index
+        .probe_literal(b"printk", None, &Default::default())
+        .unwrap();
     assert_eq!(everywhere.len(), 5);
     for w in [&[][..], &[(0, 1)], &[(0, 1), (2, 5)], &[(3, 4)], &[(4, 6)]].map(ranges) {
         let shard_in = |d: usize| {
@@ -129,7 +135,9 @@ fn fold_count_equals_located_fold_hits_per_shard() {
         let built = DocfmIndex::build_with_cap(&docs, cap);
         let located: Vec<(Range<usize>, u64)> = (built.shards.iter().zip(&built.metas))
             .map(|(s, m)| {
-                let hits = crate::fold::fold_locate(s.cursor(), plan).expect("under the cap");
+                let hits = crate::fold::fold_locate(s.cursor(), plan)
+                    .unwrap()
+                    .expect("under the cap");
                 (m.docs.clone(), hits.len() as u64)
             })
             .filter(|&(_, n)| n > 0)
@@ -181,7 +189,11 @@ fn a_walked_term_locates_the_documents_the_regex_probe_does() {
     let pattern = PreparedPattern::prepare_with("abcdefghi", ci()).unwrap();
     let plan = pattern.fold().expect("plan");
     assert_eq!(one.shards.len(), 1);
-    assert!(crate::fold::fold_locate(one.shards[0].cursor(), plan).is_none());
+    assert!(
+        crate::fold::fold_locate(one.shards[0].cursor(), plan)
+            .unwrap()
+            .is_none()
+    );
     let spans: [Option<Vec<Range<usize>>>; 3] =
         [None, Some(vec![0..9, 30..41]), Some(vec![500..520, 540..n])];
     for term in ["printk", "abcdefghi", "missing"] {
@@ -194,8 +206,12 @@ fn a_walked_term_locates_the_documents_the_regex_probe_does() {
                     let walk = index
                         .walk(&pattern, within.as_deref())
                         .expect("a fold plan");
-                    let walked = index.probe_all(&[Query::Walked(&walk)], within.as_deref());
-                    let probed = index.probe_all(&[Query::Regex(&pattern)], within.as_deref());
+                    let walked = index
+                        .probe_all(&[Query::Walked(&walk)], within.as_deref())
+                        .unwrap();
+                    let probed = index
+                        .probe_all(&[Query::Regex(&pattern)], within.as_deref())
+                        .unwrap();
                     assert_eq!(
                         walked[0].candidates, probed[0].candidates,
                         "{term} cap={cap} {within:?}"

@@ -120,7 +120,7 @@ fn in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
 
 fn located<D: AsRef<[u8]>>(index: &FmIndex<D>, pattern: &[u8]) -> Vec<usize> {
     let mut got = Vec::new();
-    index.locate(pattern, &mut |p| got.push(p));
+    index.locate(pattern, &mut |p| got.push(p)).unwrap();
     got.sort_unstable();
     got
 }
@@ -407,7 +407,7 @@ fn samples_match_suffix_order() {
             let marks = index.header.marks(view.bytes);
             let got = |row: usize| {
                 let (marked, rank) = marks.get_rank(row);
-                marked.then(|| view.sampled(rank))
+                marked.then(|| view.sampled(rank).unwrap())
             };
             if !text.is_empty() {
                 assert_eq!(got(0), Some(0), "{sampling:?} sentinel row");
@@ -509,7 +509,7 @@ fn cursor_composes() {
     let root = index.cursor();
     assert_eq!(root.count(), 13);
     let mut visited = 0;
-    root.locate(&mut |_| visited += 1);
+    root.locate(&mut |_| visited += 1).unwrap();
     assert_eq!(visited, 0, "the root visits nothing");
     assert_eq!(root.extend_front(b"").count(), 13);
     for (whole, tail, head) in [
@@ -532,7 +532,7 @@ fn out_of_alphabet_is_dead() {
     assert_eq!(dead.count(), 0);
     assert_eq!(dead.extend_front(b"a").count(), 0);
     let mut visited = 0;
-    dead.locate(&mut |_| visited += 1);
+    dead.locate(&mut |_| visited += 1).unwrap();
     assert_eq!(visited, 0);
 }
 
@@ -693,27 +693,17 @@ fn foreign_or_truncated_blob_is_refused() {
         &flipped(8 * h.marks_at + sentinel_rank * low as usize),
         "sentinel row is not sampled",
     );
-    // A flip that still views may miscount, but only our own locate
-    // invariant may panic.
+    // A flip that still views may miscount or fail a locate with an
+    // error, but never panics.
     for i in 0..blob.len() {
         let mut b = blob.clone();
         b[i] ^= 0x5a;
         let Ok(index) = FmIndex::view(b.as_slice()) else {
             continue;
         };
-        let walk = std::panic::catch_unwind(|| {
-            for pattern in [b"printk".as_slice(), b"p", b"\0", b"k p"] {
-                let _ = count(&index, pattern);
-                index.locate(pattern, &mut |_| {});
-            }
-        });
-        if let Err(panic) = walk {
-            let msg = panic
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
-            assert!(msg.contains("corrupt docfm index"), "flip at {i}: {msg}");
+        for pattern in [b"printk".as_slice(), b"p", b"\0", b"k p"] {
+            let _ = count(&index, pattern);
+            let _ = index.locate(pattern, &mut |_| {});
         }
     }
 }
@@ -796,12 +786,13 @@ fn interleaved_locate_equals_rowwise() {
             for pattern in patterns(&text) {
                 let cursor = index.cursor().extend_front(&pattern);
                 let mut rowwise: Vec<usize> = Row::range(cursor.lo, cursor.hi)
-                    .map(|r| cursor.view.doc(r))
+                    .map(|r| cursor.view.doc(r).unwrap())
                     .collect();
                 let mut got = Vec::new();
                 cursor
                     .view
-                    .docs::<false>(Row::range(cursor.lo, cursor.hi), &mut |d| got.push(d));
+                    .docs::<false>(Row::range(cursor.lo, cursor.hi), &mut |d| got.push(d))
+                    .unwrap();
                 rowwise.sort_unstable();
                 got.sort_unstable();
                 assert_eq!(got, rowwise, "{sampling:?} pattern {pattern:?}");
@@ -831,10 +822,10 @@ fn rows_locates_a_slice_of_the_rows() {
                 assert_eq!(slice.count(), want_count);
                 assert_eq!(slice.lo, cursor.lo + within.start.min(n) as usize);
                 let mut want: Vec<usize> = Row::range(slice.lo, slice.hi)
-                    .map(|r| cursor.view.doc(r))
+                    .map(|r| cursor.view.doc(r).unwrap())
                     .collect();
                 let mut got = Vec::new();
-                slice.locate(&mut |d| got.push(d));
+                slice.locate(&mut |d| got.push(d)).unwrap();
                 want.sort_unstable();
                 got.sort_unstable();
                 assert_eq!(got, want, "pattern {pattern:?} rows {within:?}");
@@ -843,7 +834,11 @@ fn rows_locates_a_slice_of_the_rows() {
     });
     let mut visited = 0;
     let index = Built::build(b"abracadabra\0".to_vec()).unwrap();
-    index.cursor().rows(0..5).locate(&mut |_| visited += 1);
+    index
+        .cursor()
+        .rows(0..5)
+        .locate(&mut |_| visited += 1)
+        .unwrap();
     assert_eq!(visited, 0, "the root visits nothing");
 }
 
@@ -897,8 +892,10 @@ fn text_walks_stay_within_bound() {
                 {
                     let mut want: Vec<usize> =
                         rows[run.clone()].iter().map(|&(p, _)| docs[p]).collect();
-                    let mut have: Vec<usize> =
-                        run.clone().map(|r| view.doc(Row::new(r + 1))).collect();
+                    let mut have: Vec<usize> = run
+                        .clone()
+                        .map(|r| view.doc(Row::new(r + 1)).unwrap())
+                        .collect();
                     want.sort_unstable();
                     have.sort_unstable();
                     assert_eq!(have, want, "{sampling:?} rows from {}", i + 1);
@@ -1004,10 +1001,10 @@ fn own_marks_resolve_first() {
         for pattern in patterns(&text) {
             let cursor = index.cursor().extend_front(&pattern);
             let mut docs = Vec::new();
-            let stats = cursor.locate_stats(&mut |d| docs.push(d));
+            let stats = cursor.locate_stats(&mut |d| docs.push(d)).unwrap();
             docs.sort_unstable();
             assert_eq!(docs, naive_docs(&text, &pattern), "{pattern:?}");
-            assert_eq!(cursor.forward_depth(), 0, "{pattern:?}");
+            assert_eq!(cursor.forward_depth().unwrap(), 0, "{pattern:?}");
             let n = docs.len() as u64;
             assert_eq!(
                 (
@@ -1041,17 +1038,18 @@ fn locate_stats_count_the_walks() {
                     ..LocateStats::default()
                 };
                 assert_eq!(
-                    cursor.locate_at(0, &mut |_| ()),
+                    cursor.locate_at(0, &mut |_| ()).unwrap(),
                     want,
                     "{sampling:?} {pattern:?}"
                 );
-                let gated = cursor.locate_stats(&mut |_| ());
+                let gated = cursor.locate_stats(&mut |_| ()).unwrap();
                 let mut rows = at.clone();
                 rows.sort_by(|&a, &b| text[a..].cmp(&text[b..]));
                 let resolved = match at.len() {
                     0 => 0,
                     _ => cursor
-                        .resolve(cursor.forward_depth(), &mut |_| ())
+                        .resolve(cursor.forward_depth().unwrap(), &mut |_| ())
+                        .unwrap()
                         .map_or(0, |bits| {
                             (0..at.len())
                                 .filter(|&k| bits[k / 64] >> (k % 64) & 1 == 1)
@@ -1082,7 +1080,7 @@ fn locate_stats_count_the_probes() {
             for pattern in patterns(&text).into_iter().chain([b"\treturn".to_vec()]) {
                 let at = naive_positions(&text, &pattern);
                 let cursor = index.cursor().extend_front(&pattern);
-                let depth = cursor.forward_depth();
+                let depth = cursor.forward_depth().unwrap();
                 let marks_of = |p: &[u8]| {
                     naive_positions(&text, p)
                         .into_iter()
@@ -1094,7 +1092,7 @@ fn locate_stats_count_the_probes() {
                     .filter(|&i| unresolved && naive_probed(&pattern, i))
                     .map(|i| marks_of(&pattern[i..]))
                     .sum();
-                let got = cursor.locate_stats(&mut |_| ()).probes;
+                let got = cursor.locate_stats(&mut |_| ()).unwrap().probes;
                 assert_eq!(got, want, "{sampling:?} {pattern:?}");
                 probes.fetch_add(got, Relaxed);
             }
@@ -1103,23 +1101,15 @@ fn locate_stats_count_the_probes() {
     assert!(probes.load(Relaxed) > 0);
 }
 
-/// The message of a caught panic.
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
-    panic
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| panic.downcast_ref::<String>().cloned())
-        .unwrap_or_default()
+/// The message of the error of a locate of `cursor`, if it fails.
+fn locate_error(cursor: &Cursor<'_>) -> Option<String> {
+    cursor.locate(&mut |_| {}).err().map(|e| e.to_string())
 }
 
-/// Runs a locate of `cursor`; a panic must be our own.
+/// Runs a locate of `cursor`; it may fail, but only with a corrupt blob.
 fn locate_or_corrupt(cursor: &Cursor<'_>, what: &str) {
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cursor.locate(&mut |_| {});
-    }));
-    if let Err(panic) = run {
-        let msg = panic_message(&*panic);
-        assert!(msg.contains("corrupt docfm index"), "{what}: {msg}");
+    if let Some(msg) = locate_error(cursor) {
+        assert!(msg.contains("corrupt docfm blob"), "{what}: {msg}");
     }
 }
 
@@ -1171,7 +1161,7 @@ fn a_corrupt_mark_offset_stays_inside_the_interval() {
 }
 
 #[test]
-fn decreasing_mark_ranks_panic_as_corrupt() {
+fn decreasing_mark_ranks_fail_a_locate_as_corrupt() {
     let mut text = vec![DOC_END];
     text.extend([b'a'; 10_000]);
     text.push(DOC_END);
@@ -1192,15 +1182,12 @@ fn decreasing_mark_ranks_panic_as_corrupt() {
     let b = patched(&blob, samples + 4 * s_lo, &u32::MAX.to_le_bytes());
     let index = FmIndex::view(b.as_slice()).unwrap();
     let cursor = index.cursor().extend_front(&[b'a'; 5000]);
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cursor.locate(&mut |_| {});
-    }));
-    let msg = panic_message(&*run.expect_err("decreasing ranks must panic"));
-    assert!(msg.contains("corrupt docfm index"), "{msg}");
+    let msg = locate_error(&cursor).expect("decreasing ranks must fail the locate");
+    assert!(msg.contains("mark ranks decrease"), "{msg}");
 }
 
 #[test]
-fn more_marks_than_rows_panic_as_corrupt() {
+fn more_marks_than_rows_fail_a_locate_as_corrupt() {
     let mut text = vec![DOC_END];
     text.extend([b'a'; 1024]);
     text.push(DOC_END);
@@ -1211,11 +1198,8 @@ fn more_marks_than_rows_panic_as_corrupt() {
     let b = patched(&blob, samples + 4, &u32::MAX.to_le_bytes());
     let index = FmIndex::view(b.as_slice()).unwrap();
     let cursor = index.cursor().extend_front(b"a").rows(256..257);
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cursor.locate(&mut |_| {});
-    }));
-    let msg = panic_message(&*run.expect_err("more marks than rows must panic"));
-    assert!(msg.contains("corrupt docfm index"), "{msg}");
+    let msg = locate_error(&cursor).expect("more marks than rows must fail the locate");
+    assert!(msg.contains("more marks than rows"), "{msg}");
 }
 
 #[path = "forward_tests.rs"]

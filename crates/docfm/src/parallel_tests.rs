@@ -1,5 +1,5 @@
 //! The parallel walk back: the same docs as walking each row alone, tasks
-//! only from two grains of rows, and a corrupt sample as loud as before.
+//! only from two grains of rows, and a corrupt sample fails the locate.
 
 use super::*;
 use crate::forward::{GRAIN, TASKS};
@@ -14,7 +14,7 @@ fn rowwise(cursor: &Cursor<'_>) -> Vec<usize> {
     let mut docs: Vec<usize> = match cursor.root {
         true => Vec::new(),
         false => (Row::range(cursor.lo, cursor.hi))
-            .map(|r| cursor.view.doc(r))
+            .map(|r| cursor.view.doc(r).unwrap())
             .collect(),
     };
     docs.sort_unstable();
@@ -24,7 +24,7 @@ fn rowwise(cursor: &Cursor<'_>) -> Vec<usize> {
 /// The rows `cursor`'s locate walks back: neither its own mark nor a tail
 /// resolves them.
 fn walked(cursor: &Cursor<'_>) -> usize {
-    let s = cursor.locate_stats(&mut |_| ());
+    let s = cursor.locate_stats(&mut |_| ()).unwrap();
     (s.occurrences - s.zero_step - s.forward) as usize
 }
 
@@ -40,7 +40,7 @@ fn split(rows: usize) -> usize {
 fn located_by(cursor: &Cursor<'_>) -> (Vec<usize>, usize) {
     let before = tasks();
     let mut got = Vec::new();
-    cursor.locate(&mut |d| got.push(d));
+    cursor.locate(&mut |d| got.push(d)).unwrap();
     got.sort_unstable();
     (got, tasks() - before)
 }
@@ -94,7 +94,7 @@ fn parallel_walks_equal_rowwise() {
 fn all_of(cursors: &[Cursor<'_>]) -> (Vec<usize>, usize) {
     let before = tasks();
     let mut got = Vec::new();
-    Cursor::locate_all(cursors, &mut |d| got.push(d));
+    Cursor::locate_all(cursors, &mut |d| got.push(d)).unwrap();
     got.sort_unstable();
     (got, tasks() - before)
 }
@@ -177,7 +177,7 @@ fn below_two_grains_a_walk_begins_no_task() {
     assert_eq!(located_by(&below), (rowwise(&below), 0));
     assert_eq!(located_by(&b), (rowwise(&b), 2));
     // The steps of a split walk add up.
-    let s = b.locate_stats(&mut |_| ());
+    let s = b.locate_stats(&mut |_| ()).unwrap();
     assert_eq!((s.walk_steps, s.max_walk), (2 * GRAIN as u64, 1));
 }
 
@@ -190,7 +190,10 @@ fn saved_by_tasks_counts_only_overlapping_tasks() {
     let b = index.cursor().extend_front(b"b");
     let below = b.rows(0..2 * GRAIN as u64 - 1);
     let zero = std::time::Duration::ZERO;
-    assert_eq!(saved_by_tasks(|| below.locate(&mut |_| ())).1, zero);
+    assert_eq!(
+        saved_by_tasks(|| below.locate(&mut |_| ()).unwrap()).1,
+        zero
+    );
     let one = in_pool(1, || saved_by_tasks(|| (located_by(&b).1, ())));
     assert_eq!((one.0.0, one.1), (4, zero));
     // Scopes nest: each returns what was saved inside it, the outer one
@@ -225,9 +228,9 @@ fn below_two_grains_many_intervals_begin_no_task() {
 }
 
 /// Every sample but the sentinel's names a doc past the last: a locate
-/// that reads one must panic as corrupt, from a task as from the caller.
+/// that reads one must fail as corrupt, from a task as from the caller.
 #[test]
-fn a_corrupt_sample_panics_from_a_task() {
+fn a_corrupt_sample_fails_a_locate_from_a_task() {
     let blob = encode(&Built::build(periodic(3 * GRAIN)).unwrap());
     let h = Header::parse(&blob).unwrap();
     let sentinel = h.marks(&blob).get_rank(h.sentinel_row).1;
@@ -239,13 +242,10 @@ fn a_corrupt_sample_panics_from_a_task() {
     for (cursor, splits) in [(b.rows(0..100), false), (b, true)] {
         let (run, began) = in_pool(3, || {
             let before = tasks();
-            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                cursor.locate(&mut |_| {});
-            }));
-            (run.map_err(|p| panic_message(&*p)), tasks() - before)
+            (locate_error(&cursor), tasks() - before)
         });
-        let msg = run.expect_err("a corrupt sample must panic");
-        assert!(msg.contains("corrupt docfm index: doc"), "{msg}");
+        let msg = run.expect("a corrupt sample must fail the locate");
+        assert!(msg.contains("corrupt docfm blob: doc"), "{msg}");
         assert_eq!(began > 0, splits, "{} rows", cursor.count());
     }
 }

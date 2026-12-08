@@ -20,12 +20,13 @@ pub trait LocatingCursor: BackwardCursor {
     type Hit;
 
     /// Visit every occurrence of the current query, in any order. Empty
-    /// cursors visit nothing.
-    fn locate(&self, visit: &mut impl FnMut(Self::Hit));
+    /// cursors visit nothing. An error if the structure is damaged where
+    /// the locate reads.
+    fn locate(&self, visit: &mut impl FnMut(Self::Hit)) -> Result<(), docfm::Error>;
 
     /// Visit every occurrence of each of `cursors`, in any order.
-    fn locate_all(cursors: &[Self], visit: &mut impl FnMut(Self::Hit)) {
-        cursors.iter().for_each(|c| c.locate(visit));
+    fn locate_all(cursors: &[Self], visit: &mut impl FnMut(Self::Hit)) -> Result<(), docfm::Error> {
+        cursors.iter().try_for_each(|c| c.locate(visit))
     }
 }
 
@@ -72,14 +73,15 @@ impl LocatingCursor for ScanCursor<'_> {
     /// A text offset.
     type Hit = usize;
 
-    fn locate(&self, visit: &mut impl FnMut(usize)) {
+    fn locate(&self, visit: &mut impl FnMut(usize)) -> Result<(), docfm::Error> {
         if self.query.is_empty() || self.text.len() < self.query.len() {
-            return;
+            return Ok(());
         }
         for start in 0..=self.text.len() - self.query.len() {
             if &self.text[start..start + self.query.len()] == self.query.as_slice() {
                 visit(start);
             }
         }
+        Ok(())
     }
 }

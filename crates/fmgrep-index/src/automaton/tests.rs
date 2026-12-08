@@ -123,8 +123,9 @@ fn accepted_offsets_start_matches_and_meet_every_match() {
         // offset really begins a whole match.
         let at_offset = oracle(&format!("^(?:{pattern})"), MatchMode::default());
         for text in TEXTS {
-            let mut got =
-                locate_capped(ScanCursor::from(*text), &plan, &CAPS, None).expect("no widen");
+            let mut got = locate_capped(ScanCursor::from(*text), &plan, &CAPS, None)
+                .unwrap()
+                .expect("no widen");
             got.sort_unstable();
             got.dedup();
             for &off in &got {
@@ -299,7 +300,9 @@ fn core_plan_meets_every_match() {
         let plan = plan_hir(&core, DFA_BYTES).expect("plan");
         let re = oracle(pattern, MatchMode::default());
         for text in CORE_TEXTS {
-            let got = locate_capped(ScanCursor::from(*text), &plan, &CAPS, None).expect("no widen");
+            let got = locate_capped(ScanCursor::from(*text), &plan, &CAPS, None)
+                .unwrap()
+                .expect("no widen");
             for m in re.find_iter(text) {
                 assert!(
                     got.iter().any(|&o| (m.start()..m.end()).contains(&o)),
@@ -328,14 +331,15 @@ fn offsets_of(text: &[u8], needle: &[u8]) -> Vec<usize> {
     let mut at = Vec::new();
     ScanCursor::from(text)
         .extend_front(needle)
-        .locate(&mut |o| at.push(o));
+        .locate(&mut |o| at.push(o))
+        .unwrap();
     at
 }
 
 /// The located offsets, ascending, of `pattern` over `text` with `anchor`.
 fn located(pattern: &str, text: &[u8], caps: &Caps, anchor: &[u8]) -> Option<Vec<usize>> {
     let plan = plan_of(pattern, MatchMode::default()).expect("plan");
-    let mut got = locate_capped(ScanCursor::from(text), &plan, caps, Some(anchor))?;
+    let mut got = locate_capped(ScanCursor::from(text), &plan, caps, Some(anchor)).unwrap()?;
     got.sort_unstable();
     Some(got)
 }
@@ -348,7 +352,7 @@ fn a_walk_that_gave_up_after_its_anchor_locates_its_frontier() {
     let caps = Caps { live: 2, ..CAPS };
     let plan = plan_of("0x[0-9A-F]{2}ULL", MatchMode::default()).expect("plan");
     assert_eq!(
-        locate_capped(ScanCursor::from(text), &plan, &caps, None),
+        locate_capped(ScanCursor::from(text), &plan, &caps, None).unwrap(),
         None
     );
     let got = located("0x[0-9A-F]{2}ULL", text, &caps, b"ULL");
@@ -460,8 +464,9 @@ fn a_frontier_never_locates_more_than_its_anchor() {
             depth: [5, 64, 64, 64][rng.below(4)],
             ..CAPS
         };
-        let main = locate_capped(ScanCursor::from(text.as_slice()), plan, &caps, None);
-        let tip = locate_capped(ScanCursor::from(text.as_slice()), plan, &caps, Some(anchor));
+        let main = locate_capped(ScanCursor::from(text.as_slice()), plan, &caps, None).unwrap();
+        let tip =
+            locate_capped(ScanCursor::from(text.as_slice()), plan, &caps, Some(anchor)).unwrap();
         let what = format!(
             "round {round} {pattern:?} {mode:?} {:?}",
             text.escape_ascii()

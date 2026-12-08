@@ -31,14 +31,14 @@ impl BackwardCursor for docfm::Cursor<'_> {
 impl LocatingCursor for docfm::Cursor<'_> {
     type Hit = ShardDoc;
 
-    fn locate(&self, visit: &mut impl FnMut(ShardDoc)) {
-        docfm::Cursor::locate(self, &mut |hit| visit(ShardDoc(hit)));
+    fn locate(&self, visit: &mut impl FnMut(ShardDoc)) -> Result<(), docfm::Error> {
+        docfm::Cursor::locate(self, &mut |hit| visit(ShardDoc(hit)))
     }
 
     /// One locate: many small intervals walk back in parallel as one
     /// large one does.
-    fn locate_all(cursors: &[Self], visit: &mut impl FnMut(ShardDoc)) {
-        docfm::Cursor::locate_all(cursors, &mut |hit| visit(ShardDoc(hit)));
+    fn locate_all(cursors: &[Self], visit: &mut impl FnMut(ShardDoc)) -> Result<(), docfm::Error> {
+        docfm::Cursor::locate_all(cursors, &mut |hit| visit(ShardDoc(hit)))
     }
 }
 
@@ -123,17 +123,21 @@ impl ShardMeta {
     }
 
     /// Ascending `(global doc id, count)` for `term`, zero counts omitted.
-    pub fn counts(&self, structure: &Structure, term: &[u8]) -> Vec<(usize, u64)> {
+    pub fn counts(
+        &self,
+        structure: &Structure,
+        term: &[u8],
+    ) -> Result<Vec<(usize, u64)>, docfm::Error> {
         if !may_contain(structure, term) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut subs = Vec::new();
         structure.locate(term, &mut |hit| {
             if let Some(sub) = self.sub_of(ShardDoc(hit)) {
                 subs.push(sub);
             }
-        });
-        self.tally(subs)
+        })?;
+        Ok(self.tally(subs))
     }
 
     /// `term`'s occurrences in this shard, without a locate.
@@ -180,7 +184,11 @@ impl ShardMeta {
     /// where one is planned, else (or when the walk gives up) by its required
     /// literals, rarest first; empty when `pattern` does not
     /// [`narrows`](crate::pattern::narrows).
-    pub fn regex_docs(&self, structure: &Structure, pattern: &PreparedPattern) -> Vec<usize> {
+    pub fn regex_docs(
+        &self,
+        structure: &Structure,
+        pattern: &PreparedPattern,
+    ) -> Result<Vec<usize>, docfm::Error> {
         let anchor = anchor(pattern);
         if let Some(plan) = pattern.fold() {
             return self.fold_docs(structure, plan, anchor);
@@ -189,7 +197,7 @@ impl ShardMeta {
             return self.automaton_docs(structure, plan, anchor);
         }
         let Some(term) = anchor.filter(|t| may_contain(structure, t)) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let others = others(pattern);
         if others.is_empty() && deferred(pattern).is_none() {
@@ -197,12 +205,13 @@ impl ShardMeta {
         }
         let count = self.count(structure, term);
         if count == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        if let Some(hits) = deferred(pattern)
-            .and_then(DeferredPlan::plan)
-            .and_then(|plan| automaton_locate(structure.cursor(), plan, None))
-        {
+        let hits = match deferred(pattern).and_then(DeferredPlan::plan) {
+            Some(plan) => automaton_locate(structure.cursor(), plan, None)?,
+            None => None,
+        };
+        if let Some(hits) = hits {
             return self.docs_at(structure, Some(hits), None);
         }
         let terms: Vec<&[u8]> = std::iter::once(term)
@@ -215,11 +224,12 @@ impl ShardMeta {
     }
 
     /// Ascending global doc ids holding `term`.
-    fn term_docs(&self, structure: &Structure, term: &[u8]) -> Vec<usize> {
-        self.counts(structure, term)
+    fn term_docs(&self, structure: &Structure, term: &[u8]) -> Result<Vec<usize>, docfm::Error> {
+        Ok(self
+            .counts(structure, term)?
             .into_iter()
             .map(|(doc, _)| doc)
-            .collect()
+            .collect())
     }
 
     /// Ascending global doc ids holding a match of the folded `plan`.
@@ -229,8 +239,8 @@ impl ShardMeta {
         structure: &Structure,
         plan: &FoldPlan,
         anchor: Option<&[u8]>,
-    ) -> Vec<usize> {
-        self.docs_at(structure, fold_locate(structure.cursor(), plan), anchor)
+    ) -> Result<Vec<usize>, docfm::Error> {
+        self.docs_at(structure, fold_locate(structure.cursor(), plan)?, anchor)
     }
 
     /// Ascending global doc ids the automaton `plan` admits.
@@ -240,10 +250,10 @@ impl ShardMeta {
         structure: &Structure,
         plan: &RegexPlan,
         anchor: Option<&[u8]>,
-    ) -> Vec<usize> {
+    ) -> Result<Vec<usize>, docfm::Error> {
         self.docs_at(
             structure,
-            automaton_locate(structure.cursor(), plan, anchor),
+            automaton_locate(structure.cursor(), plan, anchor)?,
             anchor,
         )
     }
@@ -256,15 +266,15 @@ impl ShardMeta {
         structure: &Structure,
         hits: Option<Vec<ShardDoc>>,
         anchor: Option<&[u8]>,
-    ) -> Vec<usize> {
+    ) -> Result<Vec<usize>, docfm::Error> {
         let Some(hits) = hits else {
             return match anchor {
                 Some(term) => self.term_docs(structure, term),
-                None => self.docs.clone().collect(),
+                None => Ok(self.docs.clone().collect()),
             };
         };
         let subs = hits.into_iter().filter_map(|h| self.sub_of(h)).collect();
-        self.tally(subs).into_iter().map(|(doc, _)| doc).collect()
+        Ok(self.tally(subs).into_iter().map(|(doc, _)| doc).collect())
     }
 
     /// Structure bytes, plus the shard text when the index stores the
@@ -281,23 +291,26 @@ const LOCATE_RATIO: u64 = 8;
 /// Candidates from required literal `counts` (anchor first, winning ties):
 /// the rarest literal's docs, narrowed by each literal cheap under
 /// [`LOCATE_RATIO`]; empty when any count is 0.
-fn rarest_first(counts: &[u64], mut docs_of: impl FnMut(usize) -> Vec<usize>) -> Vec<usize> {
+fn rarest_first(
+    counts: &[u64],
+    mut docs_of: impl FnMut(usize) -> Result<Vec<usize>, docfm::Error>,
+) -> Result<Vec<usize>, docfm::Error> {
     if counts.contains(&0) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut order: Vec<usize> = (0..counts.len()).collect();
     order.sort_by_key(|&i| counts[i]);
     let Some((&first, rest)) = order.split_first() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let mut docs = docs_of(first);
+    let mut docs = docs_of(first)?;
     for &i in rest {
         if docs.is_empty() || counts[i] > LOCATE_RATIO * docs.len() as u64 {
             break;
         }
-        docs = intersect(&docs, &docs_of(i));
+        docs = intersect(&docs, &docs_of(i)?);
     }
-    docs
+    Ok(docs)
 }
 
 /// Elements of both ascending `a` and `b`.
@@ -394,7 +407,7 @@ pub fn sample_probes(kept: &[&Document]) -> Vec<Probe> {
 }
 
 /// Visits every occurrence of a term, in docfm's locate unit.
-type Locate<'a> = dyn Fn(&[u8], &mut dyn FnMut(usize)) + 'a;
+type Locate<'a> = dyn Fn(&[u8], &mut dyn FnMut(usize)) -> Result<(), docfm::Error> + 'a;
 
 /// Every probe, at its shortest prefix within [`VERIFY_MAX_HITS`], must
 /// `locate` its sampled count into its own document, as many hits as `count`
@@ -424,7 +437,7 @@ pub fn self_check(
             return true;
         };
         let (mut here, mut total, mut stray) = (0u64, 0u64, false);
-        locate(&p.term[..len], &mut |hit| {
+        let located = locate(&p.term[..len], &mut |hit| {
             total += 1;
             if hit < kept {
                 here += u64::from(ShardDoc(hit) == p.sub);
@@ -432,7 +445,7 @@ pub fn self_check(
                 stray = true;
             }
         });
-        !stray && here == want && total == count
+        located.is_ok() && !stray && here == want && total == count
     })
 }
 
@@ -445,8 +458,9 @@ mod tests {
         let mut located = Vec::new();
         let docs = rarest_first(counts, |i| {
             located.push(i);
-            sets[i].to_vec()
-        });
+            Ok(sets[i].to_vec())
+        })
+        .unwrap();
         (docs, located)
     }
 

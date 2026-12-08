@@ -11,7 +11,7 @@
 //! assert_eq!(index.cursor().extend_front(b"hello").count(), 2);
 //!
 //! let mut docs = Vec::new();
-//! index.locate(b"hello", &mut |doc| docs.push(doc));
+//! index.locate(b"hello", &mut |doc| docs.push(doc))?;
 //! docs.sort();
 //! assert_eq!(docs, [0, 1]);
 //!
@@ -35,7 +35,7 @@ mod tests;
 
 use docfm_bits::{marks, packed, wavelet};
 
-use crate::layout::{Config, Header};
+use crate::layout::{Config, Header, corrupt};
 use crate::row::{BwtPos, Row};
 
 /// Longest text [`FmIndex::build`] accepts, the bound libsais once set; the
@@ -121,7 +121,7 @@ impl FmIndex<Vec<u8>> {
 impl<D: AsRef<[u8]>> FmIndex<D> {
     /// Checks the header, the last occurrence block and the marks total;
     /// copies nothing. A blob consistent there but wrong elsewhere can
-    /// miscount, and can panic only with "corrupt docfm index" in a locate.
+    /// miscount, and can fail a locate with [`Error::Corrupt`].
     pub fn view(bytes: D) -> Result<Self, Error> {
         let header = Header::parse(bytes.as_ref())?;
         Ok(Self { bytes, header })
@@ -158,9 +158,10 @@ impl<D: AsRef<[u8]>> FmIndex<D> {
         self.header.num_docs
     }
 
-    /// Visit the doc id of every occurrence of `pattern`.
-    pub fn locate(&self, pattern: &[u8], visit: &mut dyn FnMut(usize)) {
-        self.cursor().extend_front(pattern).locate(visit);
+    /// Visit the doc id of every occurrence of `pattern`; an error if the
+    /// blob is damaged where the locate reads, after some docs were visited.
+    pub fn locate(&self, pattern: &[u8], visit: &mut dyn FnMut(usize)) -> Result<(), Error> {
+        self.cursor().extend_front(pattern).locate(visit)
     }
 
     /// Bytes this index holds: the blob plus the parsed header.
@@ -207,7 +208,7 @@ impl View<'_> {
     /// The doc id of the suffix at `row`, a non-empty suffix, one walk at a
     /// time.
     #[cfg(test)]
-    fn doc(&self, mut row: Row) -> usize {
+    fn doc(&self, mut row: Row) -> Result<usize, Error> {
         let marks = self.header.marks(self.bytes);
         let mut steps = 0;
         loop {
@@ -216,21 +217,19 @@ impl View<'_> {
                 return self.sampled(rank);
             }
             steps += 1;
-            assert!(
-                steps <= self.header.walk_bound(),
-                "corrupt docfm index: no sample within the walk bound"
-            );
+            if steps > self.header.walk_bound() {
+                return Err(corrupt("no sample within the walk bound".into()));
+            }
             row = self.lf(row);
         }
     }
 
-    fn sampled(&self, rank: usize) -> usize {
+    fn sampled(&self, rank: usize) -> Result<usize, Error> {
         let doc = self.header.sample(self.bytes, rank);
-        assert!(
-            doc < self.header.num_docs,
-            "corrupt docfm index: doc {doc} out of range"
-        );
-        doc
+        if doc >= self.header.num_docs {
+            return Err(corrupt(format!("doc {doc} out of range")));
+        }
+        Ok(doc)
     }
 
     /// Visit the doc id of each row of `rows`, all non-empty suffixes, with
@@ -243,7 +242,7 @@ impl View<'_> {
         &self,
         mut rows: impl Iterator<Item = Row>,
         visit: &mut dyn FnMut(usize),
-    ) -> (u64, usize) {
+    ) -> Result<(u64, usize), Error> {
         let marks = self.header.marks(self.bytes);
         let bound = self.header.walk_bound();
         let (mut total, mut longest) = (0u64, 0usize);
@@ -260,10 +259,9 @@ impl View<'_> {
                 let (row, steps) = lanes[i];
                 let (marked, rank) = marks.get_rank(row.get());
                 if !marked {
-                    assert!(
-                        steps < bound,
-                        "corrupt docfm index: no sample within the walk bound"
-                    );
+                    if steps >= bound {
+                        return Err(corrupt("no sample within the walk bound".into()));
+                    }
                     lanes[i] = (self.lf(row), steps + 1);
                     i += 1;
                     continue;
@@ -272,7 +270,7 @@ impl View<'_> {
                     total += steps as u64;
                     longest = longest.max(steps);
                 }
-                visit(self.sampled(rank));
+                visit(self.sampled(rank)?);
                 match rows.next() {
                     Some(next) => {
                         lanes[i] = (next, 0);
@@ -285,7 +283,7 @@ impl View<'_> {
                 }
             }
         }
-        (total, longest)
+        Ok((total, longest))
     }
 }
 
@@ -355,23 +353,25 @@ impl Cursor<'_> {
     }
 
     /// Visit the doc id of every occurrence, in no fixed order; the root
-    /// visits nothing. Occurrences resolve from samples at or a few bytes
-    /// into the query first; the rest walk back, in tasks on the current
-    /// rayon pool when they are many.
-    pub fn locate(&self, visit: &mut dyn FnMut(usize)) {
-        self.locate_from::<false>(self.forward_depth(), visit, None);
+    /// visits nothing. An error if the blob is damaged where the locate
+    /// reads, after some docs were visited. Occurrences resolve from
+    /// samples at or a few bytes into the query first; the rest walk back,
+    /// in tasks on the current rayon pool when they are many.
+    pub fn locate(&self, visit: &mut dyn FnMut(usize)) -> Result<(), Error> {
+        self.locate_from::<false>(self.forward_depth()?, visit, None)?;
+        Ok(())
     }
 
     /// [`Cursor::locate`] of each of `cursors`, all of one index, in no
     /// fixed order; their rows walk back together, so many small intervals
     /// walk back in parallel as one large one does.
-    pub fn locate_all(cursors: &[Self], visit: &mut dyn FnMut(usize)) {
-        forward::locate_all(cursors, visit);
+    pub fn locate_all(cursors: &[Self], visit: &mut dyn FnMut(usize)) -> Result<(), Error> {
+        forward::locate_all(cursors, visit)
     }
 
     /// [`Cursor::locate`], counted and timed.
-    pub fn locate_stats(&self, visit: &mut dyn FnMut(usize)) -> LocateStats {
+    pub fn locate_stats(&self, visit: &mut dyn FnMut(usize)) -> Result<LocateStats, Error> {
         let start = std::time::Instant::now();
-        self.locate_from::<true>(self.forward_depth(), visit, Some(start))
+        self.locate_from::<true>(self.forward_depth()?, visit, Some(start))
     }
 }

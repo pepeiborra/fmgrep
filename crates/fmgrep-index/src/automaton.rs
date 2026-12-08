@@ -435,7 +435,7 @@ pub fn automaton_locate<C: LocatingCursor + Clone>(
     root: C,
     plan: &RegexPlan,
     anchor: Option<&[u8]>,
-) -> Option<Vec<C::Hit>> {
+) -> Result<Option<Vec<C::Hit>>, docfm::Error> {
     locate_capped(root, plan, &CAPS, anchor)
 }
 
@@ -446,17 +446,20 @@ fn locate_capped<C: LocatingCursor + Clone>(
     plan: &RegexPlan,
     caps: &Caps,
     anchor: Option<&[u8]>,
-) -> Option<Vec<C::Hit>> {
+) -> Result<Option<Vec<C::Hit>>, docfm::Error> {
     let mut accepted = Vec::new();
     if let Err(owed) = walk(root, plan, caps, anchor, |cursor| {
         accepted.push(cursor.clone());
         true
     }) {
-        accepted.extend(owed?);
+        let Some(owed) = owed else {
+            return Ok(None);
+        };
+        accepted.extend(owed);
     }
     let mut hits = Vec::new();
-    C::locate_all(&accepted, &mut |hit| hits.push(hit));
-    Some(hits)
+    C::locate_all(&accepted, &mut |hit| hits.push(hit))?;
+    Ok(Some(hits))
 }
 
 #[cfg(test)]

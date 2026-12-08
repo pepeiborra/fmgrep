@@ -78,5 +78,5 @@ The sample marks are Elias-Fano (`../docfm-bits/src/marks.rs`), the doc ids pack
 `ceil(log2 num_docs)` bits each. The blob length is a multiple of
 16 KiB. `view` checks the header, each level's digit counts against its
 digit starts, each code's total, and the marks total; a blob consistent
-there but wrong elsewhere can miscount or trip the locate invariant (a
-panic), never read out of bounds. Blobs of other versions are refused.
+there but wrong elsewhere can miscount or fail a locate with
+`Error::Corrupt`, never read out of bounds. Blobs of other versions are refused.

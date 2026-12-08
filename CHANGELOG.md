@@ -35,6 +35,8 @@
 
 - A search with a local index leaves the unmapping of the index to the process exit, and finds the index once. `FMGREP_VERBOSE` no longer shows the `locate` and `drop` rows ([docs/tuning.md](docs/tuning.md#spans)).
 
+- For `docfm` users: `FmIndex::locate`, `Cursor::locate`, `Cursor::locate_all` and `Cursor::locate_stats` return a `Result`. A blob that is damaged where a locate reads fails it with `Error::Corrupt`, where 0.2.0 panicked with `corrupt docfm index`.
+
 ### Fixed
 
 - `--stats` works with `-c`, `--count-matches` and `-l`, and prints rg's block after their lines. It was refused with exit 2.

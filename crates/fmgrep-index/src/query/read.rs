@@ -71,10 +71,10 @@ pub fn read_instead(
     costs: Costs,
     plans: bool,
     left_out: &mut Vec<Diagnostic>,
-) -> Vec<Option<Answer>> {
+) -> Result<Vec<Option<Answer>>, String> {
     let none = || terms.iter().map(|_| None).collect();
     if terms.iter().all(Option::is_none) {
-        return none();
+        return Ok(none());
     }
     let literals: Vec<Query<'_>> = (terms.iter().flatten())
         .filter_map(|t| match t.count {
@@ -84,7 +84,7 @@ pub fn read_instead(
         .collect();
     let mut probed = match literals.is_empty() {
         true => Vec::new(),
-        false => index.probe_all(&literals, Some(cover)),
+        false => index.probe_all(&literals, Some(cover))?,
     }
     .into_iter();
     let counted: Vec<Answer> = (terms.iter().flatten())
@@ -140,7 +140,7 @@ pub fn read_instead(
                     Us(locate)
                 )));
             }
-            return none();
+            return Ok(none());
         }
     }
     if plans {
@@ -148,7 +148,7 @@ pub fn read_instead(
         left_out.push(Diagnostic::Plan(text));
     }
     let mut counted = counted.into_iter().zip(spreads);
-    terms
+    Ok(terms
         .iter()
         .map(|t| {
             t.as_ref()?;
@@ -161,7 +161,7 @@ pub fn read_instead(
                 counts: Vec::new(),
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Whether reading `files` of `bytes` costs less than locating `spread` plus,
