@@ -596,7 +596,7 @@ fn the_warning_says_why_the_server_serves_no_commit() {
     s.write(&bare, &FILES);
     let bare = std::fs::canonicalize(bare).unwrap();
     let exclude = format!(
-        "the ignore file {} outside the checkout has a pattern",
+        "the ignore file {} outside the checkout hides dir/sub/c.h",
         outside.join(".git/info/exclude").display()
     );
     let cases = [

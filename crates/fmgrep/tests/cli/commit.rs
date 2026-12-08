@@ -184,10 +184,10 @@ fn a_converted_file_records_no_commit() {
 }
 
 /// An ignore rule that a checkout of the commit would not have: an
-/// untracked ignore file in the tree, or a pattern above it that can match
-/// below it (in an `.ignore` or `.rgignore`, not a `.gitignore`), in the global
-/// excludes file, or in `info/exclude` (of a linked worktree too). Comments
-/// alone are no rule.
+/// untracked ignore file in the tree, or a pattern above it (in an
+/// `.ignore` or `.rgignore`, not a `.gitignore`), in the global excludes
+/// file, or in `info/exclude` (of a linked worktree too) that hides a file
+/// of the commit. Comments alone are no rule.
 #[test]
 fn an_ignore_rule_from_outside_records_no_commit() {
     let s = Sandbox::new();
@@ -197,11 +197,15 @@ fn an_ignore_rule_from_outside_records_no_commit() {
         assert_eq!(note(&stderr), want, "{name}");
         unrecorded(&index, &stderr, name);
     };
-    let outside = |path: &std::path::Path| {
+    let outside = |path: &std::path::Path, hidden: &str| {
         format!(
-            "the ignore file {} outside the checkout has a pattern",
+            "the ignore file {} outside the checkout hides {hidden}",
             path.display()
         )
+    };
+    let yes = |repo: &std::path::Path, name: &str| {
+        let (index, stderr) = s.index(repo, &format!("idx-{name}"));
+        assert_eq!(commit_of(&index), Some(s.head(repo)), "{name}: {stderr}");
     };
 
     let repo = s.repo("untracked", &FILES);
@@ -218,7 +222,11 @@ fn an_ignore_rule_from_outside_records_no_commit() {
     let (index, _) = s.index(&repo, "idx-comment");
     assert_eq!(commit_of(&index), Some(s.head(&repo)));
     s.write(&parent, &[(".ignore", "*.h\n")]);
-    no(&repo, "parent", outside(&repo.join("../.ignore")));
+    no(
+        &repo,
+        "parent",
+        outside(&repo.join("../.ignore"), "dir/c.h"),
+    );
 
     // A repository around the checkout: rg and git stop at the top of the
     // checkout, so its `.gitignore` and `info/exclude` are no rule here,
@@ -233,29 +241,39 @@ fn an_ignore_rule_from_outside_records_no_commit() {
     let (index, _) = s.index(&repo, "idx-around-clean");
     assert_eq!(commit_of(&index), Some(s.head(&repo)));
     s.write(&around, &[(".rgignore", "*.h\n")]);
-    no(&repo, "around", outside(&repo.join("../.rgignore")));
+    no(
+        &repo,
+        "around",
+        outside(&repo.join("../.rgignore"), "dir/c.h"),
+    );
 
-    // A pattern that names one path outside the checkout, or the checkout
-    // itself, matches nothing in it; one that can match below it, or has a
-    // glob character, is a rule.
+    // A pattern that matches no file of the commit changes nothing, however
+    // it is written; one that hides a file of it is a rule.
     let repo = s.repo("named/repo", &FILES);
     let named = std::fs::canonicalize(s.path("named")).unwrap();
     s.write(&named, &[(".ignore", "!/repo/\n/other/x.c\n/repo/../y\n")]);
-    no(&repo, "named-dots", outside(&repo.join("../.ignore")));
+    yes(&repo, "named-dots");
     s.write(&named, &[(".ignore", "!/repo/\n/repo\n/other/x.c\n")]);
-    let (index, _) = s.index(&repo, "idx-named-clean");
-    assert_eq!(commit_of(&index), Some(s.head(&repo)));
+    yes(&repo, "named-clean");
     s.write(&named, &[(".ignore", "!/repo/dir/\n")]);
-    no(&repo, "named", outside(&repo.join("../.ignore")));
-    // A brace is an alternation to rg, so a pattern with one is no name.
+    yes(&repo, "named");
+    // A brace is an alternation to rg.
     s.write(&named, &[(".ignore", "/{repo,zz}/dir/\n")]);
-    no(&repo, "named-braces", outside(&repo.join("../.ignore")));
+    no(
+        &repo,
+        "named-braces",
+        outside(&repo.join("../.ignore"), "dir/b.c"),
+    );
     s.write(&named, &[(".ignore", "/re{po}/y\n")]);
-    no(&repo, "named-brace", outside(&repo.join("../.ignore")));
+    yes(&repo, "named-brace");
 
     let repo = s.repo("exclude", &FILES);
     s.write(&repo, &[(".git/info/exclude", "*.h\n")]);
-    no(&repo, "exclude", outside(&repo.join(".git/info/exclude")));
+    no(
+        &repo,
+        "exclude",
+        outside(&repo.join(".git/info/exclude"), "dir/c.h"),
+    );
 
     let repo = s.repo("main", &FILES);
     let tree = s.path("linked");
@@ -267,11 +285,136 @@ fn an_ignore_rule_from_outside_records_no_commit() {
     let (index, _) = s.index(&tree, "idx-linked-clean");
     assert_eq!(commit_of(&index), Some(s.head(&repo)));
     s.write(&repo, &[(".git/info/exclude", "*.h\n")]);
-    no(&tree, "linked", outside(&repo.join(".git/info/exclude")));
+    no(
+        &tree,
+        "linked",
+        outside(&repo.join(".git/info/exclude"), "dir/c.h"),
+    );
 
     let repo = s.repo("global", &FILES);
     s.write(&s.path("config"), &[("git/ignore", "*.h\n")]);
-    no(&repo, "global", outside(&s.path("config/git/ignore")));
+    no(
+        &repo,
+        "global",
+        outside(&s.path("config/git/ignore"), "dir/c.h"),
+    );
+
+    // The file whose rule decides is the one named: an `.ignore` above
+    // outranks `info/exclude`, which outranks the global file.
+    let global = s.path("config/git/ignore");
+    std::fs::remove_file(&global).unwrap();
+    let repo = s.repo("both/repo", &FILES);
+    let both = std::fs::canonicalize(s.path("both")).unwrap();
+    s.write(&both, &[(".ignore", "*.h\n")]);
+    s.write(&repo, &[(".git/info/exclude", "*.h\n")]);
+    no(&repo, "both", outside(&repo.join("../.ignore"), "dir/c.h"));
+    // A pattern that names the checkout, or an ancestor of it, applies to
+    // no file of it: the global file is the one that hides.
+    let repo = s.repo("names/repo", &FILES);
+    let names = std::fs::canonicalize(s.path("names")).unwrap();
+    s.write(&names, &[(".ignore", "/repo/\n*.zzz\n")]);
+    s.write(&s.path("config"), &[("git/ignore", "*.h\n")]);
+    no(&repo, "names", outside(&global, "dir/c.h"));
+    // The nearest directory first, and `.rgignore` before `.ignore` in one.
+    std::fs::remove_file(&global).unwrap();
+    let repo = s.repo("far/mid/repo", &FILES);
+    let far = std::fs::canonicalize(s.path("far")).unwrap();
+    s.write(&far, &[(".ignore", "*.h\n"), ("mid/.ignore", "*.h\n")]);
+    no(&repo, "far", outside(&repo.join("../.ignore"), "dir/c.h"));
+    let repo = s.repo("rg/repo", &FILES);
+    let rg = std::fs::canonicalize(s.path("rg")).unwrap();
+    s.write(&rg, &[(".ignore", "*.h\n"), (".rgignore", "*.h\n")]);
+    no(&repo, "rg", outside(&repo.join("../.rgignore"), "dir/c.h"));
+}
+
+/// An ignore file outside the checkout refuses the commit only when it
+/// changes whether the walk skips a file of the commit: a pattern that
+/// matches nothing, or only an untracked file, changes nothing.
+#[test]
+fn an_outside_pattern_refuses_only_a_hidden_tracked_file() {
+    // Where each kind of outside ignore file lives, from the sandbox and the
+    // repository (which sits in `parent`).
+    type Place = fn(&Sandbox, &std::path::Path) -> std::path::PathBuf;
+    let places: [(&str, Place); 3] = [
+        ("global", |s, _| s.path("config/git/ignore")),
+        ("exclude", |_, repo| repo.join(".git/info/exclude")),
+        ("above", |_, repo| repo.join("../.ignore")),
+    ];
+    // The pattern, an untracked file it matches, and the file it hides.
+    let cases = [
+        ("nothing", "*.zzz\n", None, None),
+        ("untracked", "*.log\n", Some("x.log"), None),
+        ("tracked", "*.h\n", None, Some("dir/c.h")),
+        ("directory", "dir/\n", None, Some("dir/b.c")),
+        ("directory-untracked", "build/\n", Some("build/x"), None),
+    ];
+    for (kind, place) in places {
+        let s = Sandbox::new();
+        let repo = s.repo("parent/repo", &FILES);
+        let file = place(&s, &repo);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (case, pattern, untracked, hidden) in cases {
+            std::fs::write(&file, pattern).unwrap();
+            if let Some(path) = untracked {
+                s.write(&repo, &[(path, "printk x\n")]);
+            }
+            let name = format!("{kind}-{case}");
+            let (index, stderr) = s.index(&repo, &format!("idx-{case}"));
+            match hidden {
+                None => assert_eq!(commit_of(&index), Some(s.head(&repo)), "{name}: {stderr}"),
+                Some(hidden) => {
+                    let why = format!(
+                        "the ignore file {} outside the checkout hides {hidden}",
+                        file.display()
+                    );
+                    let want = format!("note: the index records no served commit ({why})");
+                    assert_eq!(note(&stderr), want, "{name}");
+                    unrecorded(&index, &stderr, &name);
+                }
+            }
+            if let Some(path) = untracked {
+                let top = path.split('/').next().unwrap();
+                let target = repo.join(top);
+                let _ = std::fs::remove_file(&target).or_else(|_| std::fs::remove_dir_all(&target));
+            }
+        }
+    }
+}
+
+/// A negated pattern outside the checkout: the tracked `.gitignore` that
+/// hides `dir/c.h` (git still tracks it) wins over the global file and
+/// `info/exclude`, so their negation changes nothing; an `.ignore` above
+/// the checkout wins over it, and the walk lists the file.
+#[test]
+fn a_negated_outside_pattern_refuses_only_when_it_wins() {
+    let ignored = |s: &Sandbox| {
+        let repo = s.repo("parent/repo", &FILES);
+        s.write(&repo, &[(".gitignore", "*.h\n")]);
+        s.commit(&repo, "ignore headers");
+        repo
+    };
+    let s = Sandbox::new();
+    let repo = ignored(&s);
+    let (index, stderr) = s.index(&repo, "idx-none");
+    assert_eq!(commit_of(&index), Some(s.head(&repo)), "{stderr}");
+
+    s.write(&s.path("config"), &[("git/ignore", "!dir/c.h\n")]);
+    s.write(&repo, &[(".git/info/exclude", "!*.h\n")]);
+    let (index, stderr) = s.index(&repo, "idx-lower");
+    assert_eq!(commit_of(&index), Some(s.head(&repo)), "{stderr}");
+
+    let above = repo.join("../.ignore");
+    s.write(&s.path("parent"), &[(".ignore", "!*.h\n")]);
+    let (index, stderr) = s.index(&repo, "idx-above");
+    let why = format!(
+        "the ignore file {} outside the checkout re-includes dir/c.h",
+        above.display()
+    );
+    assert_eq!(
+        note(&stderr),
+        format!("note: the index records no served commit ({why})")
+    );
+    unrecorded(&index, &stderr, "above");
 }
 
 /// The build time that `index` reports counts the check of the served
@@ -385,7 +528,7 @@ fn a_required_commit_fails_before_the_walk() {
     let s = Sandbox::new();
     let outside = |path: &std::path::Path| {
         format!(
-            "the ignore file {} outside the checkout has a pattern",
+            "the ignore file {} outside the checkout hides dir/c.h",
             path.display()
         )
     };
@@ -840,7 +983,7 @@ fn a_pattern_after_blanks_outside_records_no_commit() {
     s.write(&s.path("config"), &[("git/ignore", " #v.c\n")]);
     let (index, stderr) = s.index(&repo, "idx");
     let why = format!(
-        "the ignore file {} outside the checkout has a pattern",
+        "the ignore file {} outside the checkout hides  #v.c",
         s.path("config/git/ignore").display()
     );
     assert_eq!(

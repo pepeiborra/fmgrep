@@ -621,16 +621,24 @@ replace refs and no fetch) and records HEAD only when all of these hold:
    160000);
 5. every ignore file that the walk read below the top is a file of that
    tree, with its blob's bytes, unchanged since the walk read it, and
-   those outside the tree hold no pattern (a line that is neither blank
-   nor a comment): the `.ignore` and `.rgignore` files of the ancestors
+   those outside the tree change the walk's verdict on no file of that
+   tree. Those are the `.ignore` and `.rgignore` files of the ancestors
    (a `.gitignore` above the checkout is no rule for it: rg and git stop
-   reading it at the top of a repository; nor is a pattern that names one
-   path, anchored and without a glob character, such as `/clone/`, when
-   the path is the checkout or is not below it: rg tests neither the root
-   of a walk nor what lies above it), the global excludes file, and the
-   checkout's `info/exclude`, where `git rev-parse --git-path` puts it (a
-   linked worktree shares its repository's). A checkout of the commit
-   elsewhere would not have them;
+   reading it at the top of a repository), the global excludes file, and
+   the checkout's `info/exclude`, where `git rev-parse --git-path` puts it
+   (a linked worktree shares its repository's). A checkout of the commit
+   elsewhere would not have them, so they may hold patterns, but none that
+   hides a file of the tree (one that a tracked `.gitignore` ignores stays
+   tracked, and a pattern there hides it from the walk all the same) or
+   re-includes one that the tracked rules ignore. A global or
+   `info/exclude` negation cannot beat a tracked `.gitignore`; an ancestor's
+   `.ignore` can. A pattern that matches nothing, or only files that git
+   does not track, changes nothing. When some file of the tree is
+   affected, the reason is `the ignore file <file> outside the checkout
+   hides <path>` (or `re-includes <path>`). The check compares, in the
+   process and with no git command, the walk's rules and those of the
+   checkout alone for each file of the tree, and only when one of those
+   files holds a pattern;
 6. each stored document equals the text of its blob in that tree, read
    with one `git cat-file --batch` and decoded as the index decodes a
    file, and each file of the tree that the walk left out as binary or
