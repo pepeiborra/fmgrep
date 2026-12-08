@@ -117,6 +117,7 @@ pub fn row(bin: &Path, paths: &Paths, root: &Path, terms: &[String]) -> Result<R
     let mut sampler = Sampler::start(pid, Duration::from_millis(10));
     let mut last = String::new();
     loop {
+        crate::rows::check_interrupted()?;
         if let Ok(Some(status)) = server.0.try_wait() {
             return Err(format!("tgrep serve: {status} before ready"));
         }

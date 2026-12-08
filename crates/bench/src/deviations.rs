@@ -256,6 +256,7 @@ mod tests {
                 notes: Vec::new(),
                 date,
             },
+            failed: Vec::new(),
         };
         let paths = paths();
         let mut rows = vec![

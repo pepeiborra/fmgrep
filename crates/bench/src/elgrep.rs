@@ -515,6 +515,7 @@ impl Daemon {
         let start = Instant::now();
         let read = |f: &str| std::fs::read_to_string(runtime.join(f)).unwrap_or_default();
         loop {
+            crate::rows::check_interrupted()?;
             if let Ok(Some(status)) = daemon.child.try_wait() {
                 return Err(format!("eg-indexd: {status} before startup-ready"));
             }

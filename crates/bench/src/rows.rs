@@ -6,14 +6,70 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::regex_pattern;
 
 use crate::verify::{Paths, rg as rg_cmd};
-use crate::{Query, Row, RowKind, Server, case_flag, leaves, with_warm_up};
+use crate::{Query, Row, RowKind, RowName, Server, case_flag, leaves, with_warm_up};
+
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+/// The pid of the process a row is waiting for, 0 when none.
+static CHILD: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_signal(sig: libc::c_int) {
+    // A second signal ends the harness as it would without the handler.
+    if SIGNAL.swap(sig, Ordering::Relaxed) != 0 {
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+    }
+    let child = CHILD.load(Ordering::Relaxed);
+    if child > 0 {
+        unsafe { libc::kill(child, sig) };
+    }
+}
+
+/// From now on SIGINT and SIGTERM end the child a row waits for, and
+/// `interrupted` says so, instead of ending the harness.
+pub fn on_signals() {
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
+    }
+}
+
+/// The signal that interrupted the run: its name and number.
+pub fn interrupted() -> Option<(&'static str, u8)> {
+    match SIGNAL.load(Ordering::Relaxed) {
+        0 => None,
+        libc::SIGINT => Some(("SIGINT", libc::SIGINT as u8)),
+        _ => Some(("SIGTERM", libc::SIGTERM as u8)),
+    }
+}
+
+pub(crate) fn check_interrupted() -> Result<(), String> {
+    match interrupted() {
+        Some((name, _)) => Err(format!("interrupted by {name}")),
+        None => Ok(()),
+    }
+}
+
+/// For tests: `FMGREP_BENCH_FAIL_ROW=ROW` fails that row once its own server
+/// is up and warm; `ROW:SIGTERM` sends the harness a SIGTERM instead.
+fn forced_failure(name: RowName) -> Result<(), String> {
+    let var = std::env::var("FMGREP_BENCH_FAIL_ROW").unwrap_or_default();
+    match var.strip_suffix(":SIGTERM") {
+        Some(row) if row == name.as_str() => {
+            unsafe { libc::raise(libc::SIGTERM) };
+            check_interrupted()
+        }
+        _ if var == name.as_str() => Err("failed on purpose (FMGREP_BENCH_FAIL_ROW)".into()),
+        _ => Ok(()),
+    }
+}
 
 pub fn rg(paths: &Paths, root: &Path, terms: &[String]) -> Result<Row, String> {
     let mut row = Row::new(RowKind::Rg);
@@ -151,7 +207,9 @@ fn clients(
         let paused = sampler.as_deref_mut().filter(|_| warm_up);
         let (out, latency, _) = unsampled(paused, || timed(&mut cmd, None))?;
         let hits = paths.hits(&format!("fmgrep --server {term:?}"), &out)?;
-        if !warm_up {
+        if warm_up {
+            forced_failure(row.name)?;
+        } else {
             row.queries.push(Query::new(term, latency, hits));
         }
     }
@@ -261,7 +319,15 @@ pub fn fmgrep(
     // Ready once the bound address is printed as the first stdout line.
     let mut out = BufReader::new(server.0.stdout.take().expect("piped"));
     let mut addr = String::new();
-    out.read_line(&mut addr).map_err(|e| e.to_string())?;
+    CHILD.store(server.0.id() as i32, Ordering::Relaxed);
+    // A signal that came before the pid was stored.
+    if interrupted().is_some() {
+        unsafe { libc::kill(server.0.id() as i32, libc::SIGTERM) };
+    }
+    let read = out.read_line(&mut addr);
+    CHILD.store(0, Ordering::Relaxed);
+    check_interrupted()?;
+    read.map_err(|e| e.to_string())?;
     let addr = addr.trim().to_string();
     if addr.is_empty() {
         return Err("fmgrep serve exited before ready".to_string());
@@ -373,9 +439,13 @@ pub fn timed(
     let child = child
         .spawn()
         .map_err(|e| format!("cannot run {cmd:?}: {e}"))?;
+    CHILD.store(child.id() as i32, Ordering::Relaxed);
     let sampler = tick.map(|tick| Sampler::start(child.id(), tick));
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let out = child.wait_with_output();
+    CHILD.store(0, Ordering::Relaxed);
+    let out = out.map_err(|e| e.to_string())?;
     let peak = sampler.and_then(Sampler::stop);
+    check_interrupted()?;
     Ok((out, start.elapsed(), peak))
 }
 
@@ -388,15 +458,22 @@ pub fn run_measured(cmd: &mut Command) -> Result<(ExitStatus, Vec<u8>, Option<u6
         .map_err(|e| format!("cannot run {cmd:?}: {e}"))?;
     let mut stdout = Vec::new();
     let mut pipe = child.stdout.take().expect("piped");
-    pipe.read_to_end(&mut stdout).map_err(|e| e.to_string())?;
     let (pid, mut status) = (child.id() as libc::pid_t, 0);
+    CHILD.store(pid, Ordering::Relaxed);
+    let read = pipe.read_to_end(&mut stdout);
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let mut waited = Ok(());
     while unsafe { libc::wait4(pid, &mut status, 0, &mut usage) } < 0 {
         let e = std::io::Error::last_os_error();
         if e.kind() != std::io::ErrorKind::Interrupted {
-            return Err(format!("wait4: {e}"));
+            waited = Err(format!("wait4: {e}"));
+            break;
         }
     }
+    CHILD.store(0, Ordering::Relaxed);
+    check_interrupted()?;
+    read.map_err(|e| e.to_string())?;
+    waited?;
     let unit = if cfg!(target_os = "linux") { 1024 } else { 1 };
     let peak = u64::try_from(usage.ru_maxrss).ok().filter(|&m| m > 0);
     Ok((ExitStatus::from_raw(status), stdout, peak.map(|m| m * unit)))
@@ -480,6 +557,14 @@ impl Sampler {
     pub fn stop(mut self) -> Option<Peak> {
         self.pause();
         self.peak
+    }
+}
+
+/// A row that fails mid-query leaves no thread sampling a pid that may be
+/// reused.
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        self.pause();
     }
 }
 

@@ -495,3 +495,174 @@ fn store_docs_row_searches_the_whole_corpus_from_inside_another_checkout() {
         assert!(md.contains(want), "{want:?} not in\n{md}");
     }
 }
+
+/// A fixture run of rg, fmgrep and fmgrep-direct with a row forced to fail,
+/// and its `TMPDIR`, which must end empty. None when a tool is missing.
+fn forced(fail: &str) -> Option<(Output, tempfile::TempDir, tempfile::TempDir)> {
+    let fmgrep = Path::new(env!("CARGO_BIN_EXE_bench")).with_file_name("fmgrep");
+    if !fmgrep.is_file() || Command::new("rg").arg("--version").output().is_err() {
+        eprintln!("skipped: needs fmgrep and rg");
+        return None;
+    }
+    let (dir, tmp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let args = [
+        "--fixture",
+        "--rows",
+        "rg,fmgrep,fmgrep-direct",
+        "--trace",
+        "t.jsonl",
+    ];
+    let env = [
+        ("TMPDIR", tmp.path()),
+        ("FMGREP_BENCH_FAIL_ROW", Path::new(fail)),
+    ];
+    let out = bench(dir.path(), &env, &args);
+    Some((out, dir, tmp))
+}
+
+/// No file left in `tmp` and no process whose command line mentions it.
+fn assert_clean(tmp: &tempfile::TempDir) {
+    let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
+    assert!(left.is_empty(), "left in TMPDIR: {left:?}");
+    let ps = Command::new("ps").args(["-Ao", "args"]).output().unwrap();
+    let ps = text(&ps.stdout);
+    let mention = ps
+        .lines()
+        .filter(|l| l.contains(tmp.path().to_str().unwrap()));
+    assert_eq!(mention.count(), 0, "{ps}");
+}
+
+fn trace_lines(trace: &Path) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(trace).unwrap();
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_failed_row_is_recorded_and_the_other_rows_run() {
+    let Some((out, dir, tmp)) = forced("fmgrep") else {
+        return;
+    };
+    let trace = dir.path().join("t.jsonl");
+    let (md, err) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{md}\n{err}");
+    let row = |name: &str| {
+        let head = format!("\n| {name} | ");
+        let at = md
+            .find(&head)
+            .unwrap_or_else(|| panic!("{head:?} not in\n{md}"));
+        md[at + 1..].lines().next().unwrap().to_string()
+    };
+    let rg = row("rg");
+    assert!(row("fmgrep, no server").contains(" ms |"), "{md}");
+    assert!(rg.contains(" ms |"), "{md}");
+    let failed = row("fmgrep");
+    assert!(
+        failed.starts_with("| fmgrep | failed: failed on purpose"),
+        "{failed}"
+    );
+    assert_eq!(failed.matches('|').count(), rg.matches('|').count());
+    assert!(!failed.contains(" ms "), "{failed}");
+    let note = "\n- fmgrep: failed: failed on purpose (FMGREP_BENCH_FAIL_ROW)\n";
+    assert!(md.contains(note), "{md}");
+    assert!(
+        md.contains("verify: OK, 2 rows agree on 44 queries"),
+        "{md}"
+    );
+    assert!(
+        err.contains("error: row fmgrep: failed on purpose"),
+        "{err}"
+    );
+    assert!(
+        err.trim_end().ends_with("error: 1 row failed: fmgrep"),
+        "{err}"
+    );
+    let lines = trace_lines(&trace);
+    let of = |name: &'static str| lines.iter().filter(move |v| v["index_name"] == name);
+    assert_eq!(of("rg").count(), 45, "{lines:?}");
+    assert_eq!(of("fmgrep-direct").count(), 45, "{lines:?}");
+    let failed: Vec<_> = of("fmgrep").collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["type"], "failed");
+    assert_clean(&tmp);
+}
+
+#[test]
+fn an_interrupted_run_writes_what_it_has() {
+    let Some((out, dir, tmp)) = forced("fmgrep:SIGTERM") else {
+        return;
+    };
+    let trace = dir.path().join("t.jsonl");
+    let (md, err) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(143), "{md}\n{err}");
+    assert!(md.contains("\n| rg | - | - | - | "), "{md}");
+    assert!(md.contains(" ms | "), "{md}");
+    let note = "\n- fmgrep: failed: interrupted by SIGTERM\n";
+    assert!(md.contains(note), "{md}");
+    let note = "\n- fmgrep, no server: failed: not run: interrupted by SIGTERM\n";
+    assert!(md.contains(note), "{md}");
+    let lines = trace_lines(&trace);
+    assert_eq!(lines.iter().filter(|v| v["index_name"] == "rg").count(), 45);
+    assert_eq!(lines.iter().filter(|v| v["type"] == "failed").count(), 2);
+    assert_clean(&tmp);
+}
+
+/// A serve that never prints its address must not outlast a SIGTERM.
+#[test]
+fn a_signal_ends_a_run_waiting_for_a_serve() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    let real = Path::new(env!("CARGO_BIN_EXE_bench")).with_file_name("fmgrep");
+    if !real.is_file() || Command::new("rg").arg("--version").output().is_err() {
+        eprintln!("skipped: needs fmgrep and rg");
+        return;
+    }
+    let (dir, tmp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let bench_bin = dir.path().join("bench");
+    std::fs::copy(env!("CARGO_BIN_EXE_bench"), &bench_bin).unwrap();
+    let wrapper = format!(
+        "#!/bin/sh\ncase \"$1\" in serve) exec sleep 1000;; esac\nexec '{}' \"$@\"\n",
+        real.display()
+    );
+    let script = dir.path().join("fmgrep");
+    std::fs::write(&script, wrapper).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = Command::new(&bench_bin)
+        .current_dir(dir.path())
+        .args(["--fixture", "--rows", "fmgrep"])
+        .env("TMPDIR", tmp.path())
+        .env("WATCHMAN_SOCK", "/nonexistent")
+        .env(
+            "XDG_CACHE_HOME",
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("cache"),
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.starts_with("running fmgrep") {
+        line.clear();
+        assert!(err.read_line(&mut line).unwrap() > 0, "bench ended early");
+    }
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break Some(s);
+        }
+        if start.elapsed() > std::time::Duration::from_secs(30) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let status = status.expect("bench ignored SIGTERM while waiting for the serve");
+    assert_eq!(status.code(), Some(143));
+    assert_clean(&tmp);
+}

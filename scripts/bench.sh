@@ -7,7 +7,8 @@
 # clone; aosp is never cloned and needs --repo-path or FMGREP_CORPUS_AOSP.
 # Builds release, runs the harness over its default rows, and prints the
 # markdown results (default BENCH_DIR/results-<corpus>.md). Exits non-zero
-# when an fmgrep row disagrees with rg. The corpus's files are only read;
+# when an fmgrep row disagrees with rg or a row fails (the others still
+# run and are written). The corpus's files are only read;
 # scripts/fsmonitor.sh first has watchman watch it.
 #
 # Usage: scripts/bench.sh [--corpus ghc|linux|chromium|aosp] [--repo-path DIR]
