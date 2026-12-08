@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::Token;
+use crate::Token;
 
 pub struct Watchman {
     sock: PathBuf,
@@ -74,26 +74,18 @@ impl Watchman {
         self.late.get()
     }
 
-    /// The socket in `$WATCHMAN_SOCK`, when it is set; tests read the one
-    /// their thread gives.
-    pub fn given() -> Option<PathBuf> {
-        #[cfg(test)]
-        return crate::tests::WATCHMAN.with_borrow(Clone::clone);
-        #[cfg(not(test))]
-        return std::env::var_os("WATCHMAN_SOCK").map(PathBuf::from);
-    }
-
-    /// [`Self::given`], else the socket that `watchman get-sockname` gives
-    /// within [`super::FIND_WAIT`]; calls get `budget` after that. Tests
-    /// run only the program they are given.
-    pub fn find(budget: Duration) -> Result<Self, String> {
-        #[cfg(test)]
-        let program = crate::tests::WATCHMAN_PROGRAM.with_borrow(Clone::clone);
-        #[cfg(not(test))]
-        let program = PathBuf::from("watchman");
-        match Self::given() {
+    /// The daemon of socket `given` (`$WATCHMAN_SOCK`, say), else the socket
+    /// that `program get-sockname` gives within `find_wait`; calls get
+    /// `budget` after that.
+    pub fn find(
+        given: Option<PathBuf>,
+        program: &Path,
+        find_wait: Duration,
+        budget: Duration,
+    ) -> Result<Self, String> {
+        match given {
             Some(sock) => Ok(Self::at(sock, budget)),
-            None => Ok(Self::at(Self::detect(&program, super::FIND_WAIT)?, budget)),
+            None => Ok(Self::at(Self::detect(program, find_wait)?, budget)),
         }
     }
 
@@ -366,7 +358,7 @@ fn asked(root: &Path, served: bool) -> String {
 
 /// Whether clock `b` is of `a`'s instance with a later tick; a clock is
 /// `c:<start>:<pid>:<root number>:<tick>`.
-pub(super) fn ticked(a: &str, b: &str) -> bool {
+pub fn ticked(a: &str, b: &str) -> bool {
     let split = |c: &str| {
         let (instance, tick) = c.rsplit_once(':')?;
         Some((instance.to_owned(), tick.parse::<u64>().ok()?))
@@ -377,7 +369,7 @@ pub(super) fn ticked(a: &str, b: &str) -> bool {
 /// Whether an `ignore_dirs` entry (watch-relative) is at, under or above
 /// the tree at `relative`; case-blind, as some filesystems are. An entry
 /// that is not a plain relative path hides.
-pub(super) fn hides(ignores: &Value, relative: &str) -> bool {
+pub fn hides(ignores: &Value, relative: &str) -> bool {
     let parts = |p: &str| -> Option<Vec<String>> {
         Path::new(p)
             .components()
