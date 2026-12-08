@@ -328,14 +328,13 @@ fn the_filesystem_holding_the_tree_is_read_from_mountinfo() {
 
 #[cfg(unix)]
 mod watchman_tests {
-    use std::io::{BufRead as _, BufReader, Write as _};
-    use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
     use super::*;
     use crate::tests::watchman::Daemon;
+    use fmgrep_watchman::fake::Fake;
     use fmgrep_watchman::{Watchman, ticked};
 
     /// Under load.
@@ -344,26 +343,15 @@ mod watchman_tests {
     /// A daemon on a socket in `dir` that watches `/w`, answers clocks, and
     /// fails every query as a sync that timed out, as a real daemon does
     /// when it is late.
-    fn fake(dir: &Path) -> PathBuf {
-        let sock = dir.join("sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        std::thread::spawn(move || {
-            for (tick, conn) in listener.incoming().enumerate() {
-                let mut conn = conn.unwrap();
-                let mut line = String::new();
-                BufReader::new(&conn).read_line(&mut line).unwrap();
-                let cmd: serde_json::Value = serde_json::from_str(&line).unwrap();
-                let reply = match cmd[0].as_str().unwrap() {
-                    "watch-list" => json!({"roots": ["/w"]}),
-                    "get-config" => json!({"config": {}}),
-                    "clock" => json!({"clock": format!("c:1:{tick}")}),
-                    _ => json!({"error": "synchronization failed: syncToNow: timed out \
-                        waiting for cookie file to be observed by watcher: Timer expired."}),
-                };
-                writeln!(conn, "{reply}").unwrap();
-            }
-        });
-        sock
+    fn fake(dir: &Path) -> Fake {
+        let ticks = std::sync::atomic::AtomicUsize::new(10);
+        Fake::start(dir, move |cmd| match cmd[0].as_str().unwrap() {
+            "watch-list" => json!({"roots": ["/w"]}),
+            "get-config" => json!({"config": {}}),
+            "clock" => json!({"clock": format!("c:1:{}", ticks.fetch_add(1, Ordering::Relaxed))}),
+            _ => json!({"error": "synchronization failed: syncToNow: timed out \\
+                waiting for cookie file to be observed by watcher: Timer expired."}),
+        })
     }
 
     /// A token of the fake on `sock`, of the tree `/w/sub`.
@@ -534,7 +522,7 @@ mod watchman_tests {
     fn a_late_answer_keeps_the_new_token() {
         let tmp = tempfile::tempdir().unwrap();
         crate::tests::CACHE.set(Some(tmp.path().join("cache")));
-        let sock = fake(tmp.path());
+        let sock = fake(tmp.path()).sock().to_owned();
         let (root, idx) = (Path::new("/w/sub"), index("/i", 1));
         save(root, &idx, faked(&sock), vec!["b.c".into()], 64).unwrap();
         let mut found = Vec::new();

@@ -1,12 +1,12 @@
-use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use crate::fake::Fake;
 use crate::{Token, Watchman, hides};
 
 /// Under load.
@@ -32,48 +32,37 @@ const CRAWL_TEXT: &str = "synchronization failed: syncToNow: timed out waiting f
                           file to be observed by watcher within 74 milliseconds: Timer \
                           expired. (performing initial crawl)";
 
-/// A daemon on a socket in `dir` that watches `/w` and answers as
-/// `mode` says.
-fn fake(dir: &Path, mode: Arc<AtomicU8>) -> PathBuf {
-    let sock = dir.join("sock");
-    let listener = UnixListener::bind(&sock).unwrap();
-    std::thread::spawn(move || {
-        let mut syncs = 0;
-        for (tick, conn) in listener.incoming().enumerate() {
-            let mut conn = conn.unwrap();
-            let mut line = String::new();
-            BufReader::new(&conn).read_line(&mut line).unwrap();
-            let cmd: serde_json::Value = serde_json::from_str(&line).unwrap();
-            let mode = mode.load(Ordering::Relaxed);
-            if cmd[0] == "watch-list" {
-                syncs = 0;
-            }
-            let synced = cmd[2]["sync_timeout"].as_u64().is_some_and(|ms| ms > 0);
-            syncs += usize::from(synced);
-            let reply = match (cmd[0].as_str().unwrap(), mode) {
-                (_, ONE_SYNC) if syncs > 1 => json!({"error": "synced twice"}),
-                ("query", ONE_SYNC) => json!({"is_fresh_instance": false, "files": ["a.c"]}),
-                ("watch-list", _) => json!({"roots": ["/w"]}),
-                ("get-config", _) => json!({"config": {}}),
-                ("clock", CRAWL_CLOCK) if synced => json!({"error": CRAWL_TEXT}),
-                ("clock", STUCK) => json!({"clock": "c:1:2"}),
-                ("clock", _) => json!({"clock": format!("c:1:{tick}")}),
-                ("query", ERROR) => json!({"error": "bad"}),
-                ("query", SYNC_FAILED) => json!({"error": "synchronization failed: \
-                    syncToNow: timed out waiting for cookie file to be observed by \
-                    watcher within 74 milliseconds: Timer expired."}),
-                ("query", NO_COOKIE) => json!({"error": "std::system_error: syncToNow: \
-                    timed out waiting for cookie file to be observed by watcher within 74 \
-                    milliseconds: Connection timed out"}),
-                ("query", CRAWL | CRAWL_CLOCK) => json!({"error": CRAWL_TEXT}),
-                ("query", _) => json!({"error": "bad"}),
-                (other, _) => panic!("unexpected {other}"),
-            };
-            writeln!(conn, "{}", json!({"unilateral": true, "log": "noise"})).unwrap();
-            writeln!(conn, "{reply}").unwrap();
+/// A daemon on a socket in `dir` that watches `/w` and answers as `mode`
+/// says.
+fn daemon(dir: &Path, mode: Arc<AtomicU8>) -> Fake {
+    let (ticks, syncs) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    Fake::start(dir, move |cmd| {
+        let mode = mode.load(Ordering::Relaxed);
+        let tick = ticks.fetch_add(1, Ordering::Relaxed);
+        if cmd[0] == "watch-list" {
+            syncs.store(0, Ordering::Relaxed);
         }
-    });
-    sock
+        let synced = cmd[2]["sync_timeout"].as_u64().is_some_and(|ms| ms > 0);
+        let syncs = syncs.fetch_add(usize::from(synced), Ordering::Relaxed) + usize::from(synced);
+        match (cmd[0].as_str().unwrap(), mode) {
+            (_, ONE_SYNC) if syncs > 1 => json!({"error": "synced twice"}),
+            ("query", ONE_SYNC) => json!({"is_fresh_instance": false, "files": ["a.c"]}),
+            ("watch-list", _) => json!({"roots": ["/w"]}),
+            ("get-config", _) => json!({"config": {}}),
+            ("clock", CRAWL_CLOCK) if synced => json!({"error": CRAWL_TEXT}),
+            ("clock", STUCK) => json!({"clock": "c:1:2"}),
+            ("clock", _) => json!({"clock": format!("c:1:{tick}")}),
+            ("query", ERROR) => json!({"error": "bad"}),
+            ("query", SYNC_FAILED) => json!({"error": "synchronization failed: \\
+                syncToNow: timed out waiting for cookie file to be observed by \\
+                watcher within 74 milliseconds: Timer expired."}),
+            ("query", NO_COOKIE) => json!({"error": "std::system_error: syncToNow: \\
+                timed out waiting for cookie file to be observed by watcher within 74 \\
+                milliseconds: Connection timed out"}),
+            ("query", CRAWL | CRAWL_CLOCK) => json!({"error": CRAWL_TEXT}),
+            (other, _) => panic!("unexpected {other}"),
+        }
+    })
 }
 
 /// A token of the fake on `sock`, of the tree `/w/sub`.
@@ -92,7 +81,8 @@ fn faked(sock: &Path) -> Token {
 fn an_error_text_is_the_reason() {
     let tmp = tempfile::tempdir().unwrap();
     let mode = Arc::new(AtomicU8::new(ERROR));
-    let sock = fake(tmp.path(), Arc::clone(&mode));
+    let fake = daemon(tmp.path(), Arc::clone(&mode));
+    let sock = fake.sock().to_owned();
     let root = Path::new("/w/sub");
     for (m, want, late) in [
         (ERROR, "watchman: bad", false),
@@ -133,7 +123,8 @@ fn ignore_dirs_hide_at_under_or_above_the_tree() {
 fn a_search_says_why_watchman_was_late() {
     let tmp = tempfile::tempdir().unwrap();
     let mode = Arc::new(AtomicU8::new(SYNC_FAILED));
-    let sock = fake(tmp.path(), Arc::clone(&mode));
+    let fake = daemon(tmp.path(), Arc::clone(&mode));
+    let sock = fake.sock().to_owned();
     let root = Path::new("/w/sub");
     for (m, want) in [
         (SYNC_FAILED, "watchman did not answer within 100 ms"),
@@ -153,7 +144,8 @@ fn a_search_says_why_watchman_was_late() {
 #[test]
 fn a_clock_from_a_crawls_tail_is_no_token() {
     let tmp = tempfile::tempdir().unwrap();
-    let sock = fake(tmp.path(), Arc::new(AtomicU8::new(STUCK)));
+    let fake = daemon(tmp.path(), Arc::new(AtomicU8::new(STUCK)));
+    let sock = fake.sock().to_owned();
     let w = Watchman::at(sock, Duration::from_secs(5));
     assert_eq!(
         w.mark(Path::new("/w/sub")),
@@ -167,7 +159,8 @@ fn a_clock_from_a_crawls_tail_is_no_token() {
 #[test]
 fn an_ask_syncs_once() {
     let tmp = tempfile::tempdir().unwrap();
-    let sock = fake(tmp.path(), Arc::new(AtomicU8::new(ONE_SYNC)));
+    let fake = daemon(tmp.path(), Arc::new(AtomicU8::new(ONE_SYNC)));
+    let sock = fake.sock().to_owned();
     let root = Path::new("/w/sub");
     let w = Watchman::at(sock.clone(), Duration::from_secs(5));
     w.mark(root).expect("one synced clock");
