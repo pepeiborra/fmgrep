@@ -206,7 +206,7 @@ fn in_place_run_lists_files_only_some_rows_searched() {
     for name in ["a.txt", "ign.txt", ".w.txt"] {
         std::fs::write(root.join(name), &lines).unwrap();
     }
-    std::fs::write(root.join("p.txt"), format!("%PDF-\n{lines}")).unwrap();
+    std::fs::write(root.join("p.txt"), late_nul(&lines)).unwrap();
     std::fs::write(root.join(".gitignore"), "ign.txt\n!.w.txt\n").unwrap();
     std::os::unix::fs::symlink("a.txt", root.join("link.txt")).unwrap();
     let before = snapshot(&root);
@@ -223,11 +223,17 @@ fn in_place_run_lists_files_only_some_rows_searched() {
         "\n- files searched: rg 3, fmgrep 2 (non-empty)\n",
         "verify: OK, 2 rows agree on 44 queries\n",
         "queries print lines from files some rows did not search (not failures):",
-        ": fmgrep did not search binary 1 (`p.txt`)\n",
+        "fmgrep did not search binary 1 (`p.txt`)\n",
     ];
     for want in wants {
         assert!(md.contains(want), "{want:?} not in\n{md}");
     }
+}
+
+/// `lines` and a NUL past the 64 KiB that rg reads first: rg prints those
+/// lines and warns, fmgrep leaves the file out.
+fn late_nul(lines: &str) -> String {
+    format!("{lines}{}\0", "x\n".repeat(40_000))
 }
 
 /// An `eg` wrapping rg that prints nothing for `HscEnv`, beside an
@@ -311,7 +317,7 @@ impl Drop for Served {
     }
 }
 
-/// A git tree `dir/name` of `a.txt` and a `%PDF-` `p.txt`, indexed into
+/// A git tree `dir/name` of `a.txt` and a `p.txt` with a late NUL, indexed into
 /// `dir/name.idx` and served on an ephemeral port.
 fn served_tree(fmgrep: &Path, dir: &Path, name: &str) -> (std::path::PathBuf, Served) {
     use std::io::BufRead;
@@ -325,7 +331,7 @@ fn served_tree(fmgrep: &Path, dir: &Path, name: &str) -> (std::path::PathBuf, Se
     assert!(git.unwrap().success());
     let lines = literal_lines();
     std::fs::write(root.join("a.txt"), &lines).unwrap();
-    std::fs::write(root.join("p.txt"), format!("%PDF-\n{lines}")).unwrap();
+    std::fs::write(root.join("p.txt"), late_nul(&lines)).unwrap();
     let index = dir.join(format!("{name}.idx"));
     let fmgrep = |args: &[&std::ffi::OsStr]| {
         let mut cmd = Command::new(fmgrep);

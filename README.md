@@ -70,7 +70,9 @@ compiler/GHC/Driver/Main/Hsc.hs
   or binary file is an error, as is a PATH outside the indexed tree; `rg`
   searches them. A PATH that is a symlink into the tree is searched as its
   target. A search also finds
-  matches in a file edited or added since the index.
+  matches in a file edited or added since the index. A file with a NUL byte
+  is binary. When the NUL lies past the first 64 KiB, `rg` still prints, and
+  `-l` lists, the matches it read before it; `fmgrep` none.
 * **It does not search stdin or read a `RIPGREP_CONFIG_PATH` file.** `-` is a
   PATH like any other, not stdin. To filter a pipe, use `rg`.
 * **`--json` prints a counts report.** `--json --matches` prints the

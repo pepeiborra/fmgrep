@@ -207,9 +207,10 @@ The walk under PATH defines the document set:
 - a file starting with a UTF-16LE or UTF-16BE BOM is read as the UTF-8
   that rg decodes it to; a document is that text, else the file's bytes;
 - binary files are skipped, with one summary line on stderr (`-v` lists
-  them): a document holding a NUL byte, starting with `%PDF-`, or whose
-  first 8 KiB are over 5% control bytes. rg searches the last two and
-  prints their bytes as unreadable lines;
+  them): a document holding a NUL byte anywhere, and no other. rg reads a
+  file in 64 KiB parts and stops at the first NUL: it still prints the
+  matches of the parts before the part that holds it (and warns), but
+  `-c` prints nothing for such a file;
 - a file whose size or text is over 2^31-2 bytes (docfm's bound less a
   separator) is skipped, with a warning;
 - paths are stored as UTF-8, with `/` separators; a non-UTF-8 name is

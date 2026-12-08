@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::unified::UNIFIED_SEPARATOR;
 
-/// Leading bytes the control-byte rule inspects.
+/// Leading bytes of a file that [`sniff_text`] inspects for a NUL.
 const SNIFF_BYTES: usize = 8192;
 
 /// Longest document: its separator must fit docfm's text bound.
@@ -29,7 +29,7 @@ pub enum Skip {
 impl std::fmt::Display for Skip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Skip::Binary => f.write_str("looks binary"),
+            Skip::Binary => f.write_str("holds a NUL byte"),
             Skip::TooLarge => write!(f, "over {MAX_DOC_BYTES} bytes"),
         }
     }
@@ -57,7 +57,7 @@ pub fn text(raw: Vec<u8>) -> Result<Text, Skip> {
     Ok(text)
 }
 
-/// Whether the file's first bytes allow it to be text: `Ok(false)` implies
+/// Whether the file's first bytes hold no NUL, so it may be text: `Ok(false)` implies
 /// [`text`] of the whole file is `Err`. A file that is gone is not text,
 /// as rg would not see it; one that cannot be read, or is over
 /// [`MAX_DOC_BYTES`], is an `Err` that says why, for the caller to name.
@@ -127,7 +127,7 @@ fn holds_nul(path: &Path) -> std::io::Result<bool> {
 }
 
 /// The leading bytes of the file at `path` that [`sniff_text`] inspects:
-/// enough UTF-16 to decode to the control-byte window. None when it is
+/// enough UTF-16 to decode to [`SNIFF_BYTES`] of text. None when it is
 /// over [`MAX_DOC_BYTES`].
 fn head(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let file = std::fs::File::open(path)?;
@@ -163,18 +163,10 @@ fn utf16(raw: &[u8]) -> Option<Vec<u8>> {
     Some(text.into_bytes())
 }
 
-/// A NUL anywhere, a PDF, or over 5% control bytes in the first
-/// [`SNIFF_BYTES`].
+/// A NUL anywhere, as rg decides for a file it meets in a directory: no
+/// other byte makes a file binary.
 fn is_binary(text: &[u8]) -> bool {
-    if text.contains(&UNIFIED_SEPARATOR) || text.starts_with(b"%PDF-") {
-        return true;
-    }
-    let window = &text[..text.len().min(SNIFF_BYTES)];
-    let control = window
-        .iter()
-        .filter(|&&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r')) || b == 0x7f)
-        .count();
-    control * 20 > window.len()
+    text.contains(&UNIFIED_SEPARATOR)
 }
 
 /// `s` as UTF-16LE with a BOM.
@@ -201,7 +193,8 @@ mod tests {
         assert!(is_text(b"int x;\x0c\n"));
         assert!(is_text(b"caf\xe9 na\xefve soup\xe7on\n"));
         assert!(is_text(&[0x80u8; 64]));
-        assert!(is_text(b"\xef\xbb\xbf%PDF-1.4"), "a PDF starts the file");
+        assert!(is_text(b"%PDF-1.4 text"), "a PDF start is no NUL");
+        assert!(is_text(b"\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0e\x7fabc"));
         let mut mostly_text = vec![b'x'; 9000];
         mostly_text.extend_from_slice(b"printk(ctx);\n");
         mostly_text[8500] = 0x07;
@@ -209,15 +202,14 @@ mod tests {
     }
 
     #[test]
-    fn binary_predicate_drops_nul_pdf_and_soup() {
+    fn binary_predicate_drops_a_nul_only() {
         let mut late = vec![b'x'; 9000];
         late.extend_from_slice(b"printk(ctx);\n");
         late[8500] = 0;
         assert_eq!(text(late), Err(Skip::Binary));
-        assert!(!is_text(b"%PDF-1.4 binary"));
-        assert!(!is_text(b"\x1f\x8b\x08text"), "gzip, as control bytes");
-        assert!(!is_text(b"PK\x03\x04text"), "zip, as control bytes");
-        assert!(!is_text(b"\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0e\x7fabc"));
+        assert!(!is_text(b"%PDF-1.4\0binary"));
+        assert!(is_text(b"\x1f\x8b\x08text"), "gzip: control bytes, no NUL");
+        assert!(is_text(b"PK\x03\x04text"), "zip: control bytes, no NUL");
     }
 
     fn decoded(raw: &[u8]) -> Result<Text, Skip> {
@@ -259,8 +251,8 @@ mod tests {
             Err(Skip::Binary),
             "UTF-32LE"
         );
-        assert_eq!(decoded(&utf16le("\x01\x02\x03")), Err(Skip::Binary));
-        assert_eq!(decoded(&utf16le("%PDF-1.4")), Err(Skip::Binary));
+        assert!(decoded(&utf16le("\x01\x02\x03")).is_ok());
+        assert!(decoded(&utf16le("%PDF-1.4")).is_ok());
         assert_eq!(
             decoded(b"\xffhi"),
             Ok(Text {
@@ -281,7 +273,7 @@ mod tests {
         late[2 * SNIFF_BYTES + 3] = 0;
         assert!(sniff("late.c", &late) && !is_text(&late), "found on read");
         assert!(!sniff("nul.c", b"alpha\0beta"));
-        assert!(!sniff("gz.c", b"\x1f\x8btext"));
+        assert!(sniff("gz.c", b"\x1f\x8btext"), "no NUL");
         assert!(sniff("text.c", b"alpha\n") && sniff("empty.c", b""));
         assert!(sniff("le.c", &utf16le("alpha\n")));
         assert!(!sniff("le-nul.c", &utf16le("alpha\0")));
@@ -413,7 +405,7 @@ mod tests {
             "\x01".repeat(1000)
         ));
         assert!(whole("soup.c", &soup));
-        assert!(!whole("gz.c", b"\x1f\x8btext") && whole("empty.c", b""));
+        assert!(whole("gz.c", b"\x1f\x8btext") && whole("empty.c", b""));
         assert_eq!(whole_text(&dir.path().join("missing.c")), Ok(false));
     }
 
