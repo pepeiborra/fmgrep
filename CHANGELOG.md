@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New
+
+- `fmgrep serve --log-queries` prints one JSON line on stderr for each request: what it searched, how it ended, counts and timings.
+
 ### Fixed
 
 - `--stats` works with `-c`, `--count-matches` and `-l`, and prints rg's block after their lines. It was refused with exit 2.

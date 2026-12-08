@@ -145,6 +145,9 @@ pub struct ServeArgs {
     /// watchman nothing
     #[arg(long)]
     pub no_watch: bool,
+    /// Print one JSON line on stderr for each request: what it asked, how it ended, counts and timings
+    #[arg(long)]
+    pub log_queries: bool,
 }
 
 #[derive(Args)]

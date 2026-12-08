@@ -20,6 +20,8 @@ response line each, after any [frames](#streamed-output).
   one connection at a time, each until EOF, until a `shutdown`. A client
   that reads its answer slowly, or keeps its connection open, delays the
   other clients.
+- `--log-queries`: one JSON line on stderr per request answered; see
+  [tuning.md](tuning.md#logging-queries).
 - `--stdio`: requests on stdin, responses on stdout, ending at EOF.
 - A load that fails (no index, an old format, a damaged index) exits 2
   before the readiness line, with the message a search would print.

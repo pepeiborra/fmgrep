@@ -40,6 +40,37 @@ daemon, asks for no watch, uses no record of an earlier search and checks
 every file. `fmgrep serve` then refuses to start, unless given
 `--no-watch`. See [index-format.md](index-format.md#watchman).
 
+## Logging queries
+
+`fmgrep serve --log-queries` prints one JSON line on stderr for each
+request the server answers, when the answer ends. Other stderr lines
+(warnings) do not start with `{`. Nothing is printed without the flag.
+
+```json
+{"ts":"2026-11-27T14:30:37.804Z","peer":"127.0.0.1:60671","method":"query","query":{"terms":["printk"],"mode":"lines","stats":true,"stream":true},"outcome":"ok","files_searched":3,"bytes_searched":62,"files_with_matches":2,"matches":3,"matched_lines":2,"search_us":253,"bytes_sent":422,"total_us":451}
+```
+
+- `ts`: UTC, when the request was read. `peer`: the client's address
+  (absent under `--stdio`). `method`: the method as sent (`status`,
+  `query`, `shutdown`, ...), absent when the request was unreadable.
+- `query`: the params of a query as the client sent them, with a `skip` list
+  shown as its length.
+- `outcome`: `ok` or `error`. An error has `error.message`, and
+  `error.code` unless the client hung up before the answer was written.
+- `matches` and `files_with_matches`: the search's own totals. `matches`
+  is exact only with `--stats`, JSON output, `--count-matches` or `-o`;
+  in other modes a search stops counting a line or a file at its first
+  match, so it can be low.
+  `matched_lines`, `files_searched` and `bytes_searched` come only with
+  `--stats` or JSON matches, where the search counts them, and
+  `files_searched` is then the files the filters keep.
+- `search_us`: the search itself. `total_us`: from the request read to
+  the last byte written. Both in microseconds. `bytes_sent`: bytes
+  written to the client, frames and response.
+
+The lines hold the patterns and paths people search for: treat the log as
+private.
+
 ## Spans
 
 Under `FMGREP_VERBOSE=1` a search that a local index answers ends with
