@@ -433,10 +433,7 @@ fn corpus(
     paths: &Paths<'_>,
 ) -> Result<(usize, u64), String> {
     let m = req.manifest;
-    let stats = matches!(
-        req.output,
-        QueryOutput::Matches(matching::Print { stats: true, .. })
-    );
+    let stats = req.output.stats();
     let whole = docs.corpus(m, req.output.json() || stats)?;
     let json = req.output.json() && !stats;
     let f = match &req.filter {
@@ -803,7 +800,13 @@ impl TermCounts {
         Self {
             total: 0,
             docs: 0,
-            exact: output != QueryOutput::FilesWithMatches,
+            exact: !matches!(
+                output,
+                QueryOutput::Summary {
+                    kind: matching::Brief::Files,
+                    ..
+                }
+            ),
         }
     }
 
@@ -818,15 +821,23 @@ impl TermCounts {
 /// Whether a probe-exact literal count already is rg's, so a mode can report
 /// it without fetching the document.
 fn probe_count_is_rgs(output: QueryOutput, term: &[u8]) -> bool {
-    output == QueryOutput::CountMatches && matching::literal_counts_are_exact(term)
+    output == QueryOutput::summary(matching::Brief::CountMatches)
+        && matching::literal_counts_are_exact(term)
 }
 
 /// Whether this mode reads the probe-exact documents of `term`.
 fn reads_exact(output: QueryOutput, term: &[u8]) -> bool {
     match output {
-        QueryOutput::Counts | QueryOutput::FilesWithMatches => false,
-        QueryOutput::CountMatches => !probe_count_is_rgs(output, term),
-        QueryOutput::CountLines | QueryOutput::Matches(_) => true,
+        QueryOutput::Counts
+        | QueryOutput::Summary {
+            kind: matching::Brief::Files,
+            stats: false,
+        } => false,
+        QueryOutput::Summary {
+            kind: matching::Brief::CountMatches,
+            stats: false,
+        } => !probe_count_is_rgs(output, term),
+        QueryOutput::Summary { .. } | QueryOutput::Matches(_) => true,
     }
 }
 

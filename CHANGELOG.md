@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `--stats` works with `-c`, `--count-matches` and `-l`, and prints rg's block after their lines. It was refused with exit 2.
+
 ## 0.2.0 (2026-11-25)
 
 This release breaks the command line and the index of v0.1.0. Rebuild every

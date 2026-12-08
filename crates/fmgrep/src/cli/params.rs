@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::expr::Expr;
 use crate::filter::{PathFilter, SearchPath};
 use crate::manifest::Manifest;
-use crate::matching::{MatchMode, Print, QueryOutput};
+use crate::matching::{Brief, MatchMode, Print, QueryOutput};
 use crate::output::{Format, OutputConfig};
 use crate::query::QueryRequest;
 
@@ -72,7 +72,7 @@ pub struct QueryParams {
     /// server's output as it is has no use for the events.
     #[serde(default, skip_serializing_if = "is_false")]
     pub rendered: bool,
-    /// `lines` and `only`: print rg's statistics after each term's output.
+    /// Print rg's statistics after each term's output, in modes that print them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stats: bool,
     /// The manifest format the client reads: a server of another refuses.
@@ -103,6 +103,17 @@ pub enum Mode {
     CountMatches,
     Only,
     JsonMatches,
+}
+
+impl Mode {
+    /// The modes that print rg's `--stats`; `--json` and the index's
+    /// counts print what they print without it.
+    pub fn prints_stats(self) -> bool {
+        matches!(
+            self,
+            Self::Lines | Self::Only | Self::Files | Self::Count | Self::CountMatches
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,11 +264,20 @@ impl QueryParams {
                 color: self.color == Color::Always,
                 path: self.filename && !self.heading,
                 json: self.mode == Mode::JsonMatches,
-                stats: self.stats,
+                stats: self.stats && self.mode.prints_stats(),
             }),
-            Mode::Files => QueryOutput::FilesWithMatches,
-            Mode::Count => QueryOutput::CountLines,
-            Mode::CountMatches => QueryOutput::CountMatches,
+            Mode::Files => QueryOutput::Summary {
+                kind: Brief::Files,
+                stats: self.stats,
+            },
+            Mode::Count => QueryOutput::Summary {
+                kind: Brief::Count,
+                stats: self.stats,
+            },
+            Mode::CountMatches => QueryOutput::Summary {
+                kind: Brief::CountMatches,
+                stats: self.stats,
+            },
         }
     }
 
@@ -274,7 +294,7 @@ impl QueryParams {
             color: self.color == Color::Always,
             banner: self.terms.len() > 1,
             filename: self.filename,
-            stats: self.stats && matches!(self.mode, Mode::Lines | Mode::Only),
+            stats: self.stats && self.mode.prints_stats(),
         }
     }
 }

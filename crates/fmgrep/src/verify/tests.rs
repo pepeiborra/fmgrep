@@ -53,7 +53,11 @@ fn re(src: &str, mode: MatchMode) -> RegexMatcher {
 }
 
 fn scan(src: &str, mode: MatchMode, doc: &[u8]) -> bool {
-    let search = DocSearch::new(re(src, mode), QueryOutput::FilesWithMatches, mode);
+    let search = DocSearch::new(
+        re(src, mode),
+        QueryOutput::summary(crate::matching::Brief::Files),
+        mode,
+    );
     search.doc("", doc).unwrap().is_some()
 }
 

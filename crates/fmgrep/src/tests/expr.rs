@@ -78,7 +78,11 @@ fn leaf_search(leaf: &Expr, mode: MatchMode) -> Option<DocSearch> {
         _ => unreachable!(),
     };
     let m = m.unwrap()?;
-    Some(DocSearch::new(m, QueryOutput::FilesWithMatches, mode))
+    Some(DocSearch::new(
+        m,
+        QueryOutput::summary(crate::matching::Brief::Files),
+        mode,
+    ))
 }
 
 /// The member paths: each leaf's search per document, then the tree.

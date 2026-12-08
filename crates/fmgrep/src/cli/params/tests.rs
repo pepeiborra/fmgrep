@@ -122,11 +122,19 @@ fn text_modes_map_to_query_outputs() {
         (Mode::JsonMatches, json, Format::Lines),
         (
             Mode::Files,
-            QueryOutput::FilesWithMatches,
+            QueryOutput::summary(Brief::Files),
             Format::FilesWithMatches,
         ),
-        (Mode::Count, QueryOutput::CountLines, Format::Count),
-        (Mode::CountMatches, QueryOutput::CountMatches, Format::Count),
+        (
+            Mode::Count,
+            QueryOutput::summary(Brief::Count),
+            Format::Count,
+        ),
+        (
+            Mode::CountMatches,
+            QueryOutput::summary(Brief::CountMatches),
+            Format::Count,
+        ),
     ] {
         let p = QueryParams {
             mode,
