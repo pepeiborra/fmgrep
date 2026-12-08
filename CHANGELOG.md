@@ -11,6 +11,10 @@
 - `fmgrep serve --log-queries` prints one JSON line on stderr for each request: what it searched, how it ended, counts and timings.
 - A `.fmgrep` file holding `HOST:PORT` names the server for searches below it. It is used only for a host you trust with `fmgrep trust HOST[:PORT]` (loopback always), and then wins over `FMGREP_SERVER`; `fmgrep index` then needs `--output`. See [docs/shared-server.md](docs/shared-server.md#set-up-the-clients).
 
+### Changed
+
+- A later search of a tree that watchman watches asks it a clock and one query, which also gives the next token, over one connection: two commands where 0.2.0 sent five. The tokens and what they list are the same.
+
 ### Fixed
 
 - `--stats` works with `-c`, `--count-matches` and `-l`, and prints rg's block after their lines. It was refused with exit 2.

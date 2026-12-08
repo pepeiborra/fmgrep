@@ -408,24 +408,31 @@ mod watchman_tests {
         put(&root, "a.c");
         put(&root, "d/x.c");
         put(&watch, "beside.c");
-        let since = |root: &Path| at(&daemon).since(&marked, root);
+        let since = |root: &Path| {
+            at(&daemon)
+                .warm(&marked, root, None)
+                .map(|(_, files)| files)
+        };
         // Watchman lists the paths in no set order.
         let mut paths = since(&root).unwrap();
         paths.sort();
         assert_eq!(paths, ["a.c", "d", "d/x.c"]);
-        assert_eq!(daemon.sent(), ["query"]);
+        assert_eq!(daemon.sent(), ["clock", "query"]);
         let another = since(&watch).unwrap_err();
         assert_eq!(another, "the token watches another root");
         daemon.unwatch(&watch);
-        let gone = format!("watchman is not watching {}", root.display());
-        assert_eq!(since(&root), Err(gone), "the watch is gone");
+        let gone = since(&root).unwrap_err();
+        assert!(
+            gone.contains("added the watch again"),
+            "the watch is gone: {gone}"
+        );
         daemon.watch(&watch);
         let restarted = since(&root).unwrap_err();
         assert!(restarted.contains("restarted"), "{restarted}");
         let marked = at(&daemon).mark(&root).unwrap();
         daemon.restart();
         daemon.watch(&watch);
-        let restarted = at(&daemon).since(&marked, &root).unwrap_err();
+        let restarted = at(&daemon).warm(&marked, &root, None).unwrap_err();
         assert!(restarted.contains("restarted"), "{restarted}");
         daemon.stop();
         let none = at(&daemon);
@@ -468,7 +475,7 @@ mod watchman_tests {
             "clock",
         ];
         assert_eq!(daemon.sent(), asked);
-        assert!(at(&daemon).since(&marked, &root).is_ok());
+        assert!(at(&daemon).warm(&marked, &root, None).is_ok());
         daemon.unwatch(&root);
         // Inner first: watch-project takes a watch above, when there is one.
         for dir in [&top.join("w/subway"), &top.join("w"), &top] {
@@ -508,7 +515,7 @@ mod watchman_tests {
         daemon.hang();
         let start = Instant::now();
         let w = Watchman::at(daemon.sock.clone(), ASK_WAIT);
-        let got = w.mark(&root).and_then(|_| w.since(&old, &root));
+        let got = w.warm(&old, &root, None).map(drop);
         let took = start.elapsed();
         daemon.resume();
         assert!(took < ASK_WAIT + SLACK, "took {took:?}");
@@ -516,10 +523,11 @@ mod watchman_tests {
         assert!(w.late());
     }
 
-    /// The new token came and only the token question was late: the search
-    /// keeps the new token, to save with what its stat pass finds.
+    /// The token question was late, so no new token came: a search saves
+    /// none and checks every file; a server keeps the record's, to ask
+    /// since it at the next query.
     #[test]
-    fn a_late_answer_keeps_the_new_token() {
+    fn a_late_answer_gives_no_new_token() {
         let tmp = tempfile::tempdir().unwrap();
         crate::tests::CACHE.set(Some(tmp.path().join("cache")));
         let sock = fake(tmp.path()).sock().to_owned();
@@ -527,18 +535,19 @@ mod watchman_tests {
         save(root, &idx, faked(&sock), vec!["b.c".into()], 64).unwrap();
         let mut found = Vec::new();
         let asked = ask(root, &idx, 1000, false, &mut found);
-        let token = asked.token.expect("the new token");
-        assert_ne!(token.clock, faked(&sock).clock);
+        assert_eq!(asked.token, None, "nothing to save");
         assert!(asked.paths.is_none(), "every file is checked");
+        let served = ask(root, &idx, 1000, true, &mut Vec::new());
+        assert_eq!(served.token, Some(faked(&sock)), "the record's token stays");
         let late = "watchman cannot say what changed (watchman did not answer within 100 ms); \
                     checked every file";
         assert_eq!(found, [Diagnostic::Check(late.into())]);
     }
 
     /// Against a real daemon: files written while searches go on are each
-    /// listed by some search. Each search takes its token, then asks since
-    /// the last one, so a change that races with a token falls in the
-    /// question of this search or in the next.
+    /// listed by some search. Each search asks since the last token and
+    /// takes the next in the same question, so a change that races with it
+    /// falls in the question of this search or in the next.
     #[test]
     fn no_change_falls_between_two_tokens() {
         let Some(daemon) = live() else {
@@ -565,8 +574,8 @@ mod watchman_tests {
             while after < 2 {
                 after += usize::from(done.load(Ordering::Acquire));
                 let w = at(&daemon);
-                let next = w.mark(&root).unwrap();
-                listed.extend(w.since(&last, &root).unwrap());
+                let (next, files) = w.warm(&last, &root, None).unwrap();
+                listed.extend(files);
                 last = next;
             }
         });
@@ -603,7 +612,7 @@ mod watchman_tests {
         let root = canonical(tmp.path());
         let token = at(&daemon).mark(&root).expect("a token of the tree");
         std::fs::write(root.join("new.c"), b"new").unwrap();
-        let reported = |token: &Token| at(&daemon).since(token, &root).unwrap();
+        let reported = |token: &Token| at(&daemon).warm(token, &root, None).unwrap().1;
         assert!(reported(&token).iter().any(|p| p == "new.c"));
         for i in 0..10 {
             let token = at(&daemon).mark(&root).unwrap();

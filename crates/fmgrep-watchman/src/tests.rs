@@ -26,39 +26,46 @@ const NO_COOKIE: u8 = 2;
 const CRAWL: u8 = 3;
 const CRAWL_CLOCK: u8 = 4;
 const STUCK: u8 = 5;
-/// Each ask, from its watch-list on, may sync once; a second sync fails.
-const ONE_SYNC: u8 = 6;
+/// Answers the query with two files and a newer clock.
+const FILES: u8 = 6;
+/// Answers the query as a daemon that restarted.
+const FRESH: u8 = 7;
+/// Answers the clock as a daemon that does not watch the tree.
+const GONE: u8 = 8;
 
 const CRAWL_TEXT: &str = "synchronization failed: syncToNow: timed out waiting for cookie \
-                          file to be observed by watcher within 74 milliseconds: Timer \
-                          expired. (performing initial crawl)";
+    file to be observed by watcher within 74 milliseconds: Timer expired. \
+    (performing initial crawl)";
 
 /// A daemon on a socket in `dir` that watches `/w` and answers as `mode`
 /// says.
 fn daemon(dir: &Path, mode: Arc<AtomicU8>) -> Fake {
-    let (ticks, syncs) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let ticks = AtomicUsize::new(0);
     Fake::start(dir, move |cmd| {
         let mode = mode.load(Ordering::Relaxed);
         let tick = ticks.fetch_add(1, Ordering::Relaxed);
-        if cmd[0] == "watch-list" {
-            syncs.store(0, Ordering::Relaxed);
-        }
         let synced = cmd[2]["sync_timeout"].as_u64().is_some_and(|ms| ms > 0);
-        let syncs = syncs.fetch_add(usize::from(synced), Ordering::Relaxed) + usize::from(synced);
         match (cmd[0].as_str().unwrap(), mode) {
-            (_, ONE_SYNC) if syncs > 1 => json!({"error": "synced twice"}),
-            ("query", ONE_SYNC) => json!({"is_fresh_instance": false, "files": ["a.c"]}),
             ("watch-list", _) => json!({"roots": ["/w"]}),
             ("get-config", _) => json!({"config": {}}),
             ("clock", CRAWL_CLOCK) if synced => json!({"error": CRAWL_TEXT}),
+            ("clock", GONE) => {
+                json!({"error": "unable to resolve root /w/sub: directory /w/sub is not watched"})
+            }
             ("clock", STUCK) => json!({"clock": "c:1:2"}),
             ("clock", _) => json!({"clock": format!("c:1:{tick}")}),
+            ("query", FILES) => {
+                json!({"is_fresh_instance": false, "clock": format!("c:1:{tick}"),
+                       "files": ["a.c", "d/x.c"]})
+            }
+            ("query", FRESH) => json!({"is_fresh_instance": true, "clock": "c:1:9", "files": []}),
+            ("query", STUCK) => json!({"is_fresh_instance": false, "clock": "c:1:2", "files": []}),
             ("query", ERROR) => json!({"error": "bad"}),
-            ("query", SYNC_FAILED) => json!({"error": "synchronization failed: \\
-                syncToNow: timed out waiting for cookie file to be observed by \\
+            ("query", SYNC_FAILED) => json!({"error": "synchronization failed: \
+                syncToNow: timed out waiting for cookie file to be observed by \
                 watcher within 74 milliseconds: Timer expired."}),
-            ("query", NO_COOKIE) => json!({"error": "std::system_error: syncToNow: \\
-                timed out waiting for cookie file to be observed by watcher within 74 \\
+            ("query", NO_COOKIE) => json!({"error": "std::system_error: syncToNow: \
+                timed out waiting for cookie file to be observed by watcher within 74 \
                 milliseconds: Connection timed out"}),
             ("query", CRAWL | CRAWL_CLOCK) => json!({"error": CRAWL_TEXT}),
             (other, _) => panic!("unexpected {other}"),
@@ -93,7 +100,11 @@ fn an_error_text_is_the_reason() {
     ] {
         mode.store(m, Ordering::Relaxed);
         let w = Watchman::at(sock.clone(), Duration::from_secs(5));
-        assert_eq!(w.since(&faked(&sock), root), Err(want.into()), "mode {m}");
+        assert_eq!(
+            w.warm(&faked(&sock), root, None).map(drop),
+            Err(want.into()),
+            "mode {m}"
+        );
         assert_eq!(w.late(), late, "mode {m}");
     }
 }
@@ -134,7 +145,7 @@ fn a_search_says_why_watchman_was_late() {
     ] {
         mode.store(m, Ordering::Relaxed);
         let w = Watchman::at(sock.clone(), ASK_WAIT);
-        let got = w.mark(root).and_then(|_| w.since(&faked(&sock), root));
+        let got = w.warm(&faked(&sock), root, None).map(drop);
         assert_eq!(got, Err(want.into()), "mode {m}");
         assert!(w.late(), "mode {m}");
     }
@@ -155,23 +166,90 @@ fn a_clock_from_a_crawls_tail_is_no_token() {
     assert!(w.late());
 }
 
-/// An ask syncs once: its token's clock does, and the question after it
-/// to the same watch does not. A question to another watch syncs.
+/// A token question is a clock and a synced query on one connection; the
+/// answer's clock is the new token, and `exclude` is a `not` expression.
 #[test]
-fn an_ask_syncs_once() {
+fn a_warm_question_is_a_clock_and_a_query() {
     let tmp = tempfile::tempdir().unwrap();
-    let fake = daemon(tmp.path(), Arc::new(AtomicU8::new(ONE_SYNC)));
-    let sock = fake.sock().to_owned();
+    let fake = daemon(tmp.path(), Arc::new(AtomicU8::new(FILES)));
+    let w = Watchman::at(fake.sock().to_owned(), Duration::from_secs(5));
+    let old = faked(fake.sock());
+    let skip = json!(["dirname", "out"]);
+    let (token, files) = w.warm(&old, Path::new("/w/sub"), Some(&skip)).unwrap();
+    assert_eq!(files, ["a.c", "d/x.c"]);
+    assert_eq!(
+        (
+            token.clock.as_str(),
+            token.watch.as_str(),
+            token.sock.as_str()
+        ),
+        ("c:1:1", "/w", old.sock.as_str())
+    );
+    assert_eq!(fake.sent(), ["clock", "query"]);
+    assert_eq!(fake.accepts(), 1);
+    let query = &fake.commands()[1];
+    assert_eq!(query[1], "/w");
+    assert_eq!(query[2]["since"], "c:1:1");
+    assert_eq!(query[2]["relative_root"], "sub");
+    assert_eq!(query[2]["expression"], json!(["not", ["dirname", "out"]]));
+    assert!(query[2]["sync_timeout"].as_u64().unwrap() > 0);
+    let (again, _) = w.warm(&old, Path::new("/w/sub"), None).unwrap();
+    assert_eq!(again.clock, "c:1:3", "the new token, not the old one");
+    assert!(fake.commands()[3][2].get("expression").is_none());
+}
+
+/// A restart, the watch added again or deleted files pruned: no list.
+#[test]
+fn a_fresh_instance_gives_no_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = daemon(tmp.path(), Arc::new(AtomicU8::new(FRESH)));
     let root = Path::new("/w/sub");
-    let w = Watchman::at(sock.clone(), Duration::from_secs(5));
-    w.mark(root).expect("one synced clock");
-    assert_eq!(w.since(&faked(&sock), root), Ok(vec!["a.c".to_owned()]));
-    let above = Token {
-        watch: "/".into(),
-        relative: "w/sub".into(),
-        ..faked(&sock)
+    for (served, last) in [
+        (false, "the last search"),
+        (true, "the server last asked it"),
+    ] {
+        let w = Watchman::at(fake.sock().to_owned(), Duration::from_secs(5)).served(served);
+        let why = w.warm(&faked(fake.sock()), root, None).unwrap_err();
+        assert_eq!(
+            why,
+            format!(
+                "watchman restarted, added the watch again or pruned deleted files since {last}"
+            )
+        );
+        assert!(!w.late());
+    }
+    let w = Watchman::at(fake.sock().to_owned(), Duration::from_secs(5));
+    let other = tempfile::tempdir().unwrap();
+    let gone = daemon(other.path(), Arc::new(AtomicU8::new(GONE)));
+    let at_gone = Watchman::at(gone.sock().to_owned(), Duration::from_secs(5));
+    let why = at_gone.warm(&faked(gone.sock()), root, None).unwrap_err();
+    assert!(
+        why.starts_with("watchman restarted"),
+        "a gone watch is one: {why}"
+    );
+    assert_eq!(gone.sent(), ["clock"]);
+    let beside = Token {
+        watch: "/x".into(),
+        ..faked(fake.sock())
     };
-    assert_eq!(w.since(&above, root), Err("watchman: synced twice".into()));
+    assert_eq!(
+        w.warm(&beside, root, None).unwrap_err(),
+        "the token watches another root"
+    );
+}
+
+/// A query answered with the tick of the clock before it came in a crawl's
+/// tail: no token.
+#[test]
+fn a_warm_answer_from_a_crawls_tail_is_no_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = daemon(tmp.path(), Arc::new(AtomicU8::new(STUCK)));
+    let w = Watchman::at(fake.sock().to_owned(), Duration::from_secs(5));
+    let why = w
+        .warm(&faked(fake.sock()), Path::new("/w/sub"), None)
+        .unwrap_err();
+    assert_eq!(why, "watchman is still crawling /w/sub");
+    assert!(w.late());
 }
 
 #[test]

@@ -1,15 +1,15 @@
 //! A watchman daemon, started by its own client when none runs: a token is
-//! the daemon's socket plus a clock of a watch on the root or above it; a
-//! token question is a `since` query, synced by watchman's own cookies
-//! unless a token of its watch was just taken. Where no watch covers the
-//! root, `watch-project` adds one; watchman sends its answer once the
-//! crawl of the tree ends, so a short deadline gives up on the answer but
-//! not on the watch. A clock answered during a crawl, its tail included, is
-//! the crawl's tick, synced or not; files changed then get that tick too, so
-//! `since` it misses them. Each batch after a crawl ticks first, so a token
-//! is a synced clock past a clock read just before it, not synced; one equal
-//! to it, or a clock that does not sync in time, gives none. Connects and
-//! calls share one deadline, and each failure says why.
+//! the daemon's socket plus a clock of a watch on the root or above it. A
+//! later search asks one question, [`Watchman::warm`]: what changed since a
+//! token, answered with the next one. Where no watch covers the root,
+//! `watch-project` adds one; watchman sends its answer once the crawl of the
+//! tree ends, so a short deadline gives up on the answer but not on the
+//! watch. A clock answered during a crawl, its tail included, is the crawl's
+//! tick, synced or not; files changed then get that tick too, so a query
+//! since it misses them. Each batch after a crawl ticks first, so a new token
+//! is a synced clock past a clock read just before it; one equal to it, or a
+//! clock that does not sync in time, gives none. Connects and calls share
+//! one deadline, and each failure says why.
 
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead as _, BufReader};
@@ -32,8 +32,6 @@ pub struct Watchman {
     late: Cell<bool>,
     /// A server's: each reason speaks of its queries, not of searches.
     served: bool,
-    /// The watch of the token taken last: a question to it need not sync.
-    synced: RefCell<Option<String>>,
     /// The connection of this search, once it has made one.
     conn: RefCell<Option<Conn>>,
 }
@@ -47,7 +45,6 @@ impl Watchman {
             budget,
             late: Cell::new(false),
             served: false,
-            synced: RefCell::new(None),
             conn: RefCell::new(None),
         }
     }
@@ -198,53 +195,85 @@ impl Watchman {
             self.late.set(true);
             return Err(format!("watchman is still crawling {}", root.display()));
         }
-        *self.synced.borrow_mut() = Some(watch.clone());
-        let sock = self
-            .sock
-            .to_str()
-            .ok_or("the watchman socket is not UTF-8")?;
         Ok(Token {
-            sock: sock.to_owned(),
+            sock: self.sock_str()?,
             watch,
             relative,
             clock,
         })
     }
 
-    /// The paths under `root` changed since `token`'s clock; refused on a
-    /// fresh instance: a restart, the watch added again, or deleted files
-    /// pruned since. A recrawl is not one: it names what it statted. Not
-    /// synced after a token of the same watch: the list is made after that
-    /// token's synced clock was read, so it holds every change up to it.
-    pub fn since(&self, token: &Token, root: &Path) -> Result<Vec<String>, String> {
+    /// A new token for now, and the paths under `root` that changed since
+    /// `token`'s clock, in two calls on one connection: a clock, then a
+    /// synced query, whose own clock is the new token. `exclude`, a watchman
+    /// expression, names the paths the answer leaves out. Refused on a fresh
+    /// instance (a restart, the watch added again, or deleted files pruned
+    /// since; a recrawl is not one, it names what it statted), and when the
+    /// query's clock shares the tick of the one before it (a crawl's tail).
+    pub fn warm(
+        &self,
+        token: &Token,
+        root: &Path,
+        exclude: Option<&Value>,
+    ) -> Result<(Token, Vec<String>), String> {
         let watched = Path::new(&token.watch).join(&token.relative);
         if watched.components().ne(root.components()) {
             return Err("the token watches another root".to_owned());
         }
-        let synced = self.synced.borrow().as_deref() == Some(token.watch.as_str());
+        // A watch that is gone is as good as a restart: the caller takes a
+        // token, which adds it again.
+        let first = self.clock(&token.watch, root, false);
+        let first = first.map_err(|e| match e == not_watching(root) {
+            true => self.restarted(),
+            false => e,
+        })?;
         let mut query = json!({
             "since": token.clock,
             "fields": ["name"],
             "empty_on_fresh_instance": true,
-            "sync_timeout": if synced { 0 } else { self.sync_ms() },
+            "sync_timeout": self.sync_ms(),
         });
         if !token.relative.is_empty() {
             query["relative_root"] = json!(token.relative);
         }
+        if let Some(exclude) = exclude {
+            query["expression"] = json!(["not", exclude]);
+        }
         let reply = self.call(&json!(["query", token.watch, query]), root)?;
         if reply.get("is_fresh_instance").and_then(Value::as_bool) != Some(false) {
-            let last = match self.served {
-                true => "the server last asked it",
-                false => "the last search",
-            };
-            return Err(format!(
-                "watchman restarted, added the watch again or pruned deleted files since {last}"
-            ));
+            return Err(self.restarted());
+        }
+        let clock = reply.get("clock").and_then(Value::as_str);
+        let clock = clock.ok_or("watchman sent no clock")?;
+        if !ticked(&first, clock) {
+            self.late.set(true);
+            return Err(format!("watchman is still crawling {}", root.display()));
         }
         let files = reply.get("files").and_then(Value::as_array);
-        files
+        let files = files
             .and_then(|f| f.iter().map(|f| f.as_str().map(str::to_owned)).collect())
-            .ok_or_else(|| "watchman sent a malformed file list".to_owned())
+            .ok_or("watchman sent a malformed file list")?;
+        let next = Token {
+            sock: self.sock_str()?,
+            clock: clock.to_owned(),
+            ..token.clone()
+        };
+        Ok((next, files))
+    }
+
+    /// Why a token cannot be used again.
+    fn restarted(&self) -> String {
+        let last = match self.served {
+            true => "the server last asked it",
+            false => "the last search",
+        };
+        format!("watchman restarted, added the watch again or pruned deleted files since {last}")
+    }
+
+    fn sock_str(&self) -> Result<String, String> {
+        let sock = self.sock.to_str();
+        sock.map(str::to_owned)
+            .ok_or_else(|| "the watchman socket is not UTF-8".to_owned())
     }
 
     /// A failed call's reason. Watchman words a sync that timed out as

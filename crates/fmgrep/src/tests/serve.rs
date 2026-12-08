@@ -1099,7 +1099,7 @@ fn serve_starts_while_watchman_hangs() {
     assert_eq!(super::watched::notes(), [once]);
     std::fs::write(corpus.join("d.c"), b"printk\n").unwrap();
     assert_eq!(ask(&["printk"]), [5]);
-    assert_eq!(daemon.sent(), [&takes[..], &["query"]].concat(), "asked");
+    assert_eq!(daemon.sent(), ["clock", "query"], "asked");
     let again = "each query re-checks only what watchman reports again";
     assert_eq!(super::watched::notes(), [again]);
     client(&addr, &["--shutdown"]).unwrap();

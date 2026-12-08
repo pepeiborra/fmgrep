@@ -251,7 +251,7 @@ fn a_first_search_takes_a_token_then_checks_every_file() {
     assert_eq!(token["watch"], record["root"]);
     assert_eq!(record["baseline"], serde_json::json!(["b.c"]));
     assert_eq!(found(&daemon, &output, &["-l"], &["printk"]), ab);
-    let asked = ["watch-list", "get-config", "clock", "clock", "query"];
+    let asked = ["clock", "query"];
     assert_eq!(daemon.sent(), asked, "the token question");
     assert!(notes().is_empty(), "the second search asks watchman");
 }
@@ -491,8 +491,9 @@ fn a_restarted_watchman_or_a_lost_watch_makes_a_new_baseline() {
     let ab = "a.c\nb.c\n";
     assert_eq!(found(&daemon, &output, &["-l"], &["printk"]), ab);
     assert_eq!(notes(), [once], "restarted");
-    let asked = ["watch-list", "get-config", "clock", "clock", "query"];
-    assert_eq!(daemon.sent(), asked, "the token just taken is kept");
+    let asked = ["clock", "query"];
+    let taken = [&asked[..], &TAKES[..]].concat();
+    assert_eq!(daemon.sent(), taken, "the question, then a token taken");
     assert_ne!(clock(tmp.path()), before);
     assert_eq!(baseline(tmp.path()), serde_json::json!(["b.c"]));
     assert_eq!(found(&daemon, &output, &["-l"], &["printk"]), ab);
@@ -506,6 +507,11 @@ fn a_restarted_watchman_or_a_lost_watch_makes_a_new_baseline() {
     assert_eq!(answer, ab);
     assert!(lates.iter().all(|late| late == ab));
     let mut sent = daemon.sent();
+    assert_eq!(
+        sent.remove(0),
+        "clock",
+        "the token question first: no watch"
+    );
     // The watch is added again by this search, or by a late try before it.
     let added = sent.get(1).map(String::as_str) == Some("watch-project");
     if added {
@@ -513,8 +519,10 @@ fn a_restarted_watchman_or_a_lost_watch_makes_a_new_baseline() {
     }
     let added = added || !lates.is_empty();
     let got = notes();
+    let want;
     if got == [once] {
         assert!(added, "the watch is added again: {sent:?}");
+        want = TAKES.to_vec();
     } else {
         let root = std::fs::canonicalize(&folder).unwrap();
         let root = root.display();
@@ -533,8 +541,9 @@ fn a_restarted_watchman_or_a_lost_watch_makes_a_new_baseline() {
         assert_eq!(found(&daemon, &output, &["-l"], &["printk"]), ab);
         assert_eq!(notes(), [once], "the watch is gone: added again");
         sent = daemon.sent();
+        want = [&asked[..], &TAKES[..]].concat();
     }
-    assert_eq!(sent, asked, "a new token, then the token question");
+    assert_eq!(sent, want, "a new token after the question");
     assert_ne!(clock(tmp.path()), kept["token"]["clock"]);
     assert_eq!(found(&daemon, &output, &["-l"], &["printk"]), ab);
     assert!(notes().is_empty(), "watched again: the record is used");
@@ -782,7 +791,7 @@ fn the_baseline_carries_what_differs_between_searches() {
     std::fs::write(folder.join("n.c"), b"printk new\n").unwrap();
     let an = "a.c\nn.c\n";
     assert_eq!(found(&daemon, &output, &["-l"], &["printk"]), an);
-    let asked = ["watch-list", "get-config", "clock", "clock", "query"];
+    let asked = ["clock", "query"];
     assert_eq!(daemon.sent(), asked);
     assert_eq!(baseline(tmp.path()), serde_json::json!(["a.c", "n.c"]));
     std::fs::remove_file(folder.join("n.c")).unwrap();
@@ -1173,7 +1182,7 @@ fn status_takes_a_token_then_asks_watchman_and_leaves_a_search_warm() {
     ] {
         assert!(first.contains(&line), "{line:?} in {first}");
     }
-    let asked = ["watch-list", "get-config", "clock", "clock", "query"];
+    let asked = ["clock", "query"];
     let second = status_by(&daemon, &output);
     assert_eq!(daemon.sent(), asked, "the token question");
     assert!(notes().is_empty(), "{second}");
