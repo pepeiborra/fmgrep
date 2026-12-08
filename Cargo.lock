@@ -242,6 +242,7 @@ version = "0.2.0"
 dependencies = [
  "clap",
  "docfm",
+ "fmgrep-vcs",
  "fmgrep-watchman",
  "globset",
  "grep-matcher",
@@ -262,6 +263,13 @@ dependencies = [
  "tracing",
  "typed-index-collections",
  "zerocopy",
+]
+
+[[package]]
+name = "fmgrep-vcs"
+version = "0.2.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

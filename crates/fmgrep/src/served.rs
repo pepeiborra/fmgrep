@@ -4,9 +4,9 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use super::{Entry, entries, git, records};
 use crate::manifest::{Commit, DOCS_SHARD};
 use crate::walk::WalkNotes;
+use fmgrep_vcs::{Entry, entries, git, records};
 
 /// What `git status` says of a checkout before the index walks it.
 pub type Before = Result<String, String>;
@@ -16,10 +16,11 @@ pub type Before = Result<String, String>;
 pub fn before(folder: &Path) -> Before {
     let folder = std::fs::canonicalize(folder)
         .map_err(|e| format!("cannot resolve {} ({e})", folder.display()))?;
-    let top = super::top(&folder).map_err(|why| match why.contains("not a git repository") {
-        true => format!("{} is in no git checkout", folder.display()),
-        false => why,
-    })?;
+    let top =
+        fmgrep_vcs::top(&folder).map_err(|why| match why.contains("not a git repository") {
+            true => format!("{} is in no git checkout", folder.display()),
+            false => why,
+        })?;
     if top != folder {
         return Err(format!(
             "{} is not the top of its git checkout, {}",
@@ -52,7 +53,7 @@ fn clean_head(folder: &Path) -> Result<String, String> {
             None if r.starts_with("# ") => {}
             // A rename's second path is its own record; the first stops here.
             None => {
-                let path = super::status_path(&r).unwrap_or(&r);
+                let path = fmgrep_vcs::status_path(&r).unwrap_or(&r);
                 return Err(format!("{path} differs from HEAD"));
             }
         }
@@ -207,7 +208,7 @@ fn ignores_are_tracked(folder: &Path, listed: &[u8], walk: &WalkNotes) -> Result
     outside_hides(folder, listed, &outside)?;
     // A filter can change an ignore file on checkout while git status
     // shows no change.
-    super::blobs(folder, &oids, |i, blob| {
+    fmgrep_vcs::blobs(folder, &oids, |i, blob| {
         let (rel, stamp) = read[i];
         let path = folder.join(rel);
         let now = std::fs::read(&path).ok();
@@ -235,7 +236,7 @@ fn is_outside(rel: &str) -> bool {
 /// The checkout's `info/exclude`, wherever git keeps it: a linked
 /// worktree shares its repository's.
 fn exclude_file(folder: &Path) -> Result<PathBuf, String> {
-    let exclude = super::line(git(folder, &["rev-parse", "--git-path", "info/exclude"])?)?;
+    let exclude = fmgrep_vcs::line(git(folder, &["rev-parse", "--git-path", "info/exclude"])?)?;
     Ok(folder.join(exclude))
 }
 
@@ -403,7 +404,7 @@ fn same_text(
     // Documents that equal the `eol=crlf` form of their blob, and whether
     // `text=auto` would convert it: what the attributes must allow.
     let mut converted: Vec<(usize, bool)> = Vec::new();
-    super::blobs(folder, oids, |i, blob| {
+    fmgrep_vcs::blobs(folder, oids, |i, blob| {
         stored.resize(lens[i] as usize, 0);
         shard.read_exact(&mut stored).map_err(failed)?;
         // A document with CRs may be the blob under `eol=crlf`.
@@ -463,11 +464,11 @@ fn fixed(
     ];
     let env = [("GIT_ATTR_NOSYSTEM", "1")];
     // A git older than 2.40 has no `--source`: today's refusal.
-    let Ok(out) = super::git_with_input(folder, &args, &env, &paths) else {
+    let Ok(out) = fmgrep_vcs::git_with_input(folder, &args, &env, &paths) else {
         return differs(first);
     };
     // `<path>`, `<attribute>`, `<value>`, for each attribute, in order.
-    let fields: Vec<&[u8]> = super::records(&out).collect();
+    let fields: Vec<&[u8]> = fmgrep_vcs::records(&out).collect();
     for (&(i, auto), got) in converted.iter().zip(fields.chunks(18)) {
         let value = |n: usize| got.get(3 * n + 2).copied().unwrap_or(b"?");
         let text = matches!(value(0), b"set" | b"unspecified") || (value(0) == b"auto" && auto);
@@ -520,7 +521,7 @@ fn auto_converts(blob: &[u8]) -> bool {
 /// out the file of `files`: a filter can make a text blob binary on
 /// checkout, while git status shows no change.
 fn left_out_too(folder: &Path, oids: &[&str], files: &[&String]) -> Result<(), String> {
-    super::blobs(folder, oids, |i, blob| match crate::binary::text(blob) {
+    fmgrep_vcs::blobs(folder, oids, |i, blob| match crate::binary::text(blob) {
         Err(_) => Ok(()),
         Ok(_) => Err(format!("{} differs from its blob in HEAD", files[i])),
     })

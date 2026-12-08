@@ -521,7 +521,7 @@ fn unfixed(
         || get("attr.tree")? != "false";
     let has_info = || -> Result<bool, String> {
         let info = vcs::git(top, &["rev-parse", "--git-path", "info/attributes"])?;
-        Ok(vcs::served::has_pattern(&top.join(vcs::line(info)?)))
+        Ok(crate::served::has_pattern(&top.join(vcs::line(info)?)))
     };
     let names = ["text", "eol", "crlf", "ident"];
     let ask = |before: &[&str], env: &[(&str, &str)]| {
@@ -614,7 +614,7 @@ fn outer_ignores(top: &Path) -> Result<(), String> {
     for dir in top.ancestors().skip(1) {
         for name in [".ignore", ".rgignore"] {
             let path = dir.join(name);
-            if vcs::served::reaches(&path, top) {
+            if crate::served::reaches(&path, top) {
                 return Err(format!(
                     "an ignore file above the checkout applies ({})",
                     path.display()
@@ -637,7 +637,7 @@ fn excluded(top: &Path, held: Option<&str>) -> Result<Vec<String>, String> {
     // The last file passed wins; `info/exclude` wins in the walk.
     let from: Vec<String> = (global.into_iter())
         .chain([top.join(exclude)])
-        .filter(|p| vcs::served::has_pattern(p))
+        .filter(|p| crate::served::has_pattern(p))
         .map(|p| format!("--exclude-from={}", p.display()))
         .collect();
     if from.is_empty() {
