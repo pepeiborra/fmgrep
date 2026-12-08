@@ -19,6 +19,23 @@ pub struct Run {
     pub files: usize,
     pub bytes: u64,
     pub stamps: Stamps,
+    pub failed: Vec<Failed>,
+}
+
+/// A row that did not finish, shown in its place in the run order.
+pub struct Failed {
+    /// How many rows had finished before it.
+    pub at: usize,
+    pub name: RowName,
+    pub reason: String,
+}
+
+impl Failed {
+    /// The table cell: `failed: ` followed by up to 60 characters of the reason.
+    fn cell(&self) -> String {
+        let short: String = self.reason.replace('\n', " ").chars().take(60).collect();
+        format!("failed: {}", short.replace('|', "\\|"))
+    }
 }
 
 /// What verify found.
@@ -193,7 +210,17 @@ pub fn markdown(run: &Run, rows: &[Row], found: &Found) -> String {
         stamps.versions,
         stamps.date,
     );
-    for r in rows {
+    let failed_at = |i: usize| run.failed.iter().filter(move |f| f.at == i);
+    let dashes = "- | ".repeat(16);
+    for (i, r) in rows.iter().enumerate() {
+        for f in failed_at(i) {
+            md += &format!(
+                "| {} | {} | {}\n",
+                label(f.name),
+                f.cell(),
+                dashes.trim_end()
+            );
+        }
         let mut cells = vec![
             label(r.name).to_string(),
             opt(r.index_time, ms),
@@ -217,10 +244,25 @@ pub fn markdown(run: &Run, rows: &[Row], found: &Found) -> String {
         ]);
         md += &format!("| {} |\n", cells.join(" | "));
     }
+    for f in failed_at(rows.len()) {
+        md += &format!(
+            "| {} | {} | {}\n",
+            label(f.name),
+            f.cell(),
+            dashes.trim_end()
+        );
+    }
     let notes = rows
         .iter()
-        .flat_map(|r| r.notes.iter().map(|n| (label(r.name), n)));
-    let notes: String = notes.map(|(row, n)| format!("- {row}: {n}\n")).collect();
+        .flat_map(|r| r.notes.iter().map(|n| (label(r.name), n.clone())));
+    let failures = run.failed.iter().map(|f| {
+        let reason = f.reason.replace('\n', " ");
+        (label(f.name), format!("failed: {reason}"))
+    });
+    let notes: String = notes
+        .chain(failures)
+        .map(|(row, n)| format!("- {row}: {n}\n"))
+        .collect();
     if !notes.is_empty() {
         md += &format!("\n{notes}");
     }
@@ -399,6 +441,16 @@ pub fn trace(run: &Run, rows: &[Row], found: &Found) -> String {
             "notes": r.notes,
         }));
     }
+    for f in &run.failed {
+        lines.push(json!({
+            "type": "failed",
+            "index_name": f.name.to_string(),
+            "corpus": run.corpus,
+            "corpus_revision": run.revision,
+            "fixture": run.fixture,
+            "reason": f.reason,
+        }));
+    }
     lines.iter().map(|l| format!("{l}\n")).collect()
 }
 
@@ -431,6 +483,7 @@ mod tests {
             files: 9,
             bytes: 9,
             stamps,
+            failed: Vec::new(),
         };
         let (mut rg, mut docs) = (Row::new(RowKind::Rg), Row::new(RowKind::FmgrepStoreDocs));
         (rg.searched, docs.searched) = (vec![0, 1], vec![0]);
@@ -523,6 +576,52 @@ mod tests {
                 "\n- tgrep: not found on PATH\n",
                 " 1.00->4.50! |\n\n- rg: n\n\nLatency is",
                 "verify: OK, 2 rows agree on 4 queries",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_failed_row_keeps_its_place_and_the_others_their_lines() {
+        let (mut run, rows) = run_of(false, PIN);
+        let paths = paths();
+        let found = Found {
+            diffs: &[],
+            unsearched: &[],
+            deviations: &[],
+            paths: &paths,
+        };
+        let (md0, trace0) = (markdown(&run, &rows, &found), trace(&run, &rows, &found));
+        let reason = "fmgrep --server \"a|b\": not a known path\nsecond line";
+        let name = RowKind::Fmgrep.into();
+        run.failed = vec![Failed {
+            at: 1,
+            name,
+            reason: reason.into(),
+        }];
+        let md = markdown(&run, &rows, &found);
+        let dashes = " - |".repeat(16);
+        let want = format!(
+            "\n| fmgrep | failed: fmgrep --server \"a\\|b\": not a known path second line |{dashes}\n| fmgrep `--store-docs` |"
+        );
+        assert_has(
+            &md,
+            &[
+                &want,
+                "\n- fmgrep: failed: fmgrep --server \"a|b\": not a known path second line\n",
+            ],
+        );
+        let (rg, _) = md0.split_once("| fmgrep `--store-docs`").unwrap();
+        assert!(md.starts_with(rg), "{md}");
+        let trace = trace(&run, &rows, &found);
+        let lines: Vec<&str> = trace.lines().collect();
+        let (last, kept) = lines.split_last().unwrap();
+        assert_eq!(format!("{}\n", kept.join("\n")), trace0);
+        assert_has(
+            last,
+            &[
+                r#""type":"failed""#,
+                r#""index_name":"fmgrep""#,
+                "not a known path",
             ],
         );
     }

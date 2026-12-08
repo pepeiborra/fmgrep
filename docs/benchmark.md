@@ -32,7 +32,10 @@ counted in the query footprint or RSS, then times every query; the
 prints each query's matching lines, and the harness exits 1 if an fmgrep
 row prints other lines than rg from a file both searched; a tgrep or
 elgrep row that does is noted under the table, and files only some rows
-searched are listed in the results. Arguments after `--` go to the
+searched are listed in the results. A row that fails (its build, its
+server, a query) shows `failed: ...` in place of its numbers, with its full
+reason under the table and on stderr; the other rows still run, and the
+harness exits 1 once the results are written. Arguments after `--` go to the
 harness;
 `target/release/bench --help` lists them. The corpus checkout is
 `FMGREP_CORPUS_GHC`, `FMGREP_CORPUS_LINUX`, `FMGREP_CORPUS_CHROMIUM` or

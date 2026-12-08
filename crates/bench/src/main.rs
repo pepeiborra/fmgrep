@@ -38,8 +38,10 @@ prints the results as markdown; tgrep and elgrep differences are notes.
                  also query the fmgrep serve already running there, as
                  row fmgrep@LABEL (default fmgrep@HOST:PORT); repeatable
 
-Exits 1 when a row fails or an fmgrep row differs from rg, 2 on a usage or
-corpus error.";
+A row that fails is shown as `failed: REASON` and the others still run.
+Exits 1 when a row fails or an fmgrep row differs from rg, after writing
+every row; 130 or 143 when interrupted by SIGINT or SIGTERM, after writing
+what it has; 2 on a usage or corpus error.";
 
 /// A row's kind, named in kebab-case by `--rows`; rows run and print in
 /// this order, `--server` rows in place of `fmgrep-server`.
@@ -316,7 +318,7 @@ fn fmgrep_bin() -> Option<PathBuf> {
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err((code, e)) => {
             eprintln!("{e}");
             ExitCode::from(code)
@@ -324,7 +326,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), Fail> {
+fn run() -> Result<u8, Fail> {
     let (mut corpus, mut rows, mut fixture, mut trace) = ("ghc", None, false, None);
     let mut specs = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -333,7 +335,7 @@ fn run() -> Result<(), Fail> {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{USAGE}");
-                return Ok(());
+                return Ok(0);
             }
             "--corpus" => {
                 let id = value()?;
@@ -389,7 +391,18 @@ fn run() -> Result<(), Fail> {
 
     let terms = &set.queries;
     let mut results = Vec::new();
+    let mut failed_rows = Vec::new();
+    rows::on_signals();
     for &name in &rows {
+        if let Some((sig, _)) = rows::interrupted() {
+            let reason = format!("not run: interrupted by {sig}");
+            failed_rows.push(report::Failed {
+                at: results.len(),
+                name,
+                reason,
+            });
+            continue;
+        }
         eprintln!("running {name}");
         let before = rows::load1();
         let row = match (name.kind, &fmgrep, &tgrep, &elgrep) {
@@ -414,7 +427,18 @@ fn run() -> Result<(), Fail> {
             }
             _ => unreachable!("rows are checked above"),
         };
-        let mut row = row.map_err(|e| failed(format!("row {name}: {e}")))?;
+        let mut row = match row {
+            Ok(row) => row,
+            Err(reason) => {
+                eprintln!("error: row {name}: {reason}");
+                failed_rows.push(report::Failed {
+                    at: results.len(),
+                    name,
+                    reason,
+                });
+                continue;
+            }
+        };
         row.load1 = before.zip(rows::load1());
         results.push(row);
     }
@@ -428,6 +452,7 @@ fn run() -> Result<(), Fail> {
         bytes: docs.iter().map(|d| d.len).sum(),
         stamps: report::stamps(fmgrep.as_deref(), &tgrep, &elgrep),
         set,
+        failed: failed_rows,
     };
     if eg_dropped {
         let note = "elgrep: not run by default, its index answers only on Linux";
@@ -448,14 +473,26 @@ fn run() -> Result<(), Fail> {
         let written = std::fs::write(path, report::trace(&run, &results, &found));
         written.map_err(|e| failed(format!("{}: {e}", path.display())))?;
     }
-    if !verdict.fatal.is_empty() {
-        return Err((1, format!("verify: FAILED\n{}", verdict.fatal.join("\n"))));
+    let mut code = 0;
+    if verdict.fatal.is_empty() {
+        match deviations::count(&verdict.deviations) {
+            0 => eprintln!("verify: OK"),
+            k => eprintln!("verify: OK ({})", deviations::differences(k)),
+        }
+    } else {
+        eprintln!("verify: FAILED\n{}", verdict.fatal.join("\n"));
+        code = 1;
     }
-    match deviations::count(&verdict.deviations) {
-        0 => eprintln!("verify: OK"),
-        k => eprintln!("verify: OK ({})", deviations::differences(k)),
+    if !run.failed.is_empty() {
+        let names: Vec<_> = run.failed.iter().map(|f| f.name.to_string()).collect();
+        let (k, s) = (names.len(), if names.len() == 1 { "" } else { "s" });
+        eprintln!("error: {k} row{s} failed: {}", names.join(", "));
+        code = 1;
     }
-    Ok(())
+    if let Some((_, sig)) = rows::interrupted() {
+        code = 128 + sig;
+    }
+    Ok(code)
 }
 
 #[cfg(test)]
