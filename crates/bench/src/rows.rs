@@ -177,7 +177,7 @@ pub fn fmgrep_args(term: &str) -> Vec<String> {
 pub const LINES: [&str; 4] = ["-n", "--no-heading", "--color", "never"];
 
 /// The non-empty files of the walk, sorted: what an index of it searches.
-fn searched(paths: &Paths, docs: &[fmgrep::DocMeta]) -> Vec<u32> {
+fn searched(paths: &Paths, docs: &[fmgrep_index::DocMeta]) -> Vec<u32> {
     let searched = docs.iter().filter(|d| d.len > 0);
     let mut searched: Vec<u32> = searched.filter_map(|d| paths.id(&d.path)).collect();
     searched.sort_unstable();
@@ -249,7 +249,7 @@ pub fn server(
     bin: &Path,
     paths: &Paths,
     root: &Path,
-    docs: &[fmgrep::DocMeta],
+    docs: &[fmgrep_index::DocMeta],
     server: &Server,
     terms: &[String],
 ) -> Result<Row, String> {
@@ -271,7 +271,7 @@ pub fn server(
 /// process per query.
 pub fn fmgrep(
     bin: &Path,
-    (paths, root, docs): (&Paths, &Path, &[fmgrep::DocMeta]),
+    (paths, root, docs): (&Paths, &Path, &[fmgrep_index::DocMeta]),
     name: RowKind,
     terms: &[String],
 ) -> Result<Row, String> {

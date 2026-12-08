@@ -377,7 +377,7 @@ fn run() -> Result<u8, Fail> {
     };
     let root =
         std::fs::canonicalize(&root).map_err(|e| usage(format!("{}: {e}", root.display())))?;
-    let docs = fmgrep::discover_index_meta(&root);
+    let docs = fmgrep_index::discover_index_meta(&root);
     let docs = docs.map_err(|e| usage(e.trim_start_matches("error: ")))?;
     for (spec, s) in specs.iter().zip(&servers) {
         let bin = fmgrep.as_deref().expect("server rows need fmgrep");

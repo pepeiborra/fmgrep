@@ -99,7 +99,7 @@ fn split_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 impl Paths {
     /// `rg --files`, `rg --files --no-ignore` and `docs`, relative to `root`.
-    pub fn new(root: &Path, docs: &[fmgrep::DocMeta]) -> Result<Self, String> {
+    pub fn new(root: &Path, docs: &[fmgrep_index::DocMeta]) -> Result<Self, String> {
         let list = |no_ignore: Option<&str>| {
             let mut cmd = rg();
             cmd.arg("--files").args(no_ignore).arg("--").arg(root);
@@ -117,7 +117,7 @@ impl Paths {
         root: &Path,
         walk: &[u8],
         unignored: &[u8],
-        docs: &[fmgrep::DocMeta],
+        docs: &[fmgrep_index::DocMeta],
     ) -> Self {
         let mut root = root.as_os_str().as_encoded_bytes().to_vec();
         root.push(b'/');
@@ -377,8 +377,8 @@ mod tests {
         }
     }
 
-    fn doc(path: &str) -> fmgrep::DocMeta {
-        fmgrep::DocMeta {
+    fn doc(path: &str) -> fmgrep_index::DocMeta {
+        fmgrep_index::DocMeta {
             path: path.to_string(),
             len: 1,
         }
