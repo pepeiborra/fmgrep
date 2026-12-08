@@ -12,6 +12,9 @@
 #[cfg(unix)]
 mod watchman;
 
+#[cfg(all(unix, any(test, feature = "fake")))]
+pub mod fake;
+
 #[cfg(unix)]
 pub use watchman::{Watchman, hides, late_find, ticked};
 

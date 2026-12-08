@@ -42,4 +42,5 @@ typed-index-collections = "3.5"
 zerocopy = { version = "0.8", features = ["derive"] }
 
 [dev-dependencies]
+fmgrep-watchman = { path = "../fmgrep-watchman", version = "0.2.0", features = ["fake"] }
 tempfile = "3"
