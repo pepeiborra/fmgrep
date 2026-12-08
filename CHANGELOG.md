@@ -13,6 +13,16 @@
 
 ### Changed
 
+- A search from a git checkout asks git less. It finds the repository, HEAD, git's settings, the index and the attributes by reading their files, and keeps git for `status`, `diff-tree` and what must read git objects. Git processes of the first search of a checkout, without watchman, in a repository that converts nothing (counted with a `git` shim on `PATH`):
+
+  | | 0.2.0 | now |
+  |---|---|---|
+  | `cat-file`, `config`, `rev-parse` | 3 | 0 |
+  | `ls-files` | 3 | 0 |
+  | `status` | 1 | 1 |
+
+  A repository with reftable refs still asks git for HEAD and its settings. On macOS with Apple's git, the first read of the installation's config file runs `git config` once, and a global excludes file with a pattern adds `ls-files -c -i`: two processes more than the table shows.
+
 - A later search of a tree that watchman watches asks it a clock and one query, which also gives the next token, over one connection: two commands where 0.2.0 sent five. The tokens and what they list are the same.
 
 - On Linux, fmgrep tells a network filesystem (NFS, CIFS, 9p, Ceph and the like) by `statfs(2)`, once for each device, and reads `/proc/self/mountinfo` only for a FUSE tree, to tell `virtiofs` from bindfs or EdenFS. 0.2.0 parsed the mount table at every search. A tree on a network filesystem is still refused.
