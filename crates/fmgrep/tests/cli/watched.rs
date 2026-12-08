@@ -532,14 +532,14 @@ fn one_ask_of_git_runs_few_processes() {
     let sock = r.s.path("no-daemon");
     let (out, runs) = unwatched(&r, &log, &path, &sock, &[], &["-l", "printk"]);
     assert_eq!(stdout(&out), "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n");
-    let want = ["status", "ls-files", "ls-files"];
+    let want = ["status"];
     assert_eq!(commands(&runs), want, "without watchman: {runs:?}");
     if r.daemon.is_none() {
         return;
     }
     let (out, runs) = logged(&r, &log, &path, &["-l", "printk"]);
     assert_eq!(stdout(&out), "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n");
-    let want = ["status", "ls-files", "ls-files"];
+    let want = ["status"];
     assert_eq!(commands(&runs), want, "with watchman: {runs:?}");
 }
 

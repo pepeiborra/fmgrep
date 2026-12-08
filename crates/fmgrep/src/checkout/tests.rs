@@ -1,4 +1,4 @@
-use super::{Plan, plan, short, unopened};
+use super::{Plan, plan, same_answers, short, unopened};
 use crate::diagnostic::Diagnostic;
 use crate::remote::Server;
 use crate::wire::ServeStatus;
@@ -299,4 +299,47 @@ fn a_directory_name_with_a_newline_is_read_whole() {
             denied("nd/")
         ]
     );
+}
+
+/// Every file of a repository with `* eol=crlf` is a hit: the comparison
+/// with the answers of the own files is linear in them.
+#[test]
+fn the_answers_of_many_hits_are_compared_at_once() {
+    use fmgrep_vcs::{Value, Values};
+    let values = |eol: &str| Values {
+        eol: Value::Text(eol.to_owned()),
+        ..Values::default()
+    };
+    let files = |eol: &str| -> Vec<(String, Values)> {
+        (0..200_000)
+            .map(|i| (format!("d/{i}.c"), values(eol)))
+            .collect()
+    };
+    let (all, own) = (files("crlf"), files("crlf"));
+    let hits: Vec<_> = all.iter().collect();
+    assert!(same_answers(&hits, &own));
+    assert!(!same_answers(&hits, &files("lf")));
+    assert!(!same_answers(&hits, &own[1..]));
+}
+
+#[test]
+fn attr_tree_ignores_non_converting_attributes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(tmp.path()).unwrap();
+    crate::vcs::git(&top, &["init", "-q"]).unwrap();
+    std::fs::write(
+        top.join(".gitattributes"),
+        "*.bin binary\n*.lf eol=lf\n*.txt text\n*.raw filter=unconfigured\n",
+    )
+    .unwrap();
+    for name in ["a.bin", "b.lf", "c.txt", "d.raw"] {
+        std::fs::write(top.join(name), "x\n").unwrap();
+    }
+    crate::vcs::git(&top, &["add", "."]).unwrap();
+    let ident = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    let args = [&ident[..], &["commit", "-q", "-m", "init"]].concat();
+    crate::vcs::git(&top, &args).unwrap();
+    let head = crate::vcs::line(crate::vcs::git(&top, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+    crate::vcs::git(&top, &["config", "attr.tree", "HEAD"]).unwrap();
+    assert_eq!(super::converts(&top, None, false, true, &head), Ok(()));
 }

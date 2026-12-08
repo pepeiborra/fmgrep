@@ -315,8 +315,8 @@ checkout, a rebase), git lists its settings once, as `includeIf
 "onbranch:..."` can change them with no file changed: settings other
 than the record's make it ask git. A reftable repository never rewrites
 HEAD, so there a move of a `reftable/tables.list` counts as a move of
-HEAD, and a commit lists the settings too. When the index moved, it runs
-`git ls-files -s -v` once: the same `entries` as in the record means no
+HEAD, and a commit lists the settings too. When the index moved, it reads
+the index file once (no git run): the same `entries` as in the record means no
 ask; other entries are checked for what git would convert, and for a
 hidden entry or a submodule; only those make it ask git, which then
 refuses. With `GIT_ATTR_SOURCE` set, a move of HEAD, a ref or a ref table asks too,
@@ -607,14 +607,14 @@ differs, and search those itself. The index runs git (with the
 repository variables of its environment removed, no optional locks, no
 replace refs and no fetch) and records HEAD only when all of these hold:
 
-1. the indexed folder is the top of its work tree (`git rev-parse
-   --show-toplevel`);
+1. the indexed folder is the top of its work tree (found from the files, as
+   `git rev-parse --show-toplevel` does);
 2. `git status --porcelain=v2 --untracked-files=no
    --ignore-submodules=none` shows no change, before the walk and after
    the build, with the same HEAD, and then no folder that the walk listed
    has changed since it listed it: a file moved away from the walk and
    put back is missing from the index, though git status shows no change;
-3. no entry of `git ls-files -v` is skip-worktree or assume-unchanged:
+3. no entry of the index (`git ls-files -v` lists the same) is skip-worktree or assume-unchanged:
    git status does not see such a file, and a sparse checkout leaves it
    out of the tree, so the index would lack it;
 4. every indexed file is a regular file (mode 100644 or 100755) of
@@ -626,7 +626,7 @@ replace refs and no fetch) and records HEAD only when all of these hold:
    tree. Those are the `.ignore` and `.rgignore` files of the ancestors
    (a `.gitignore` above the checkout is no rule for it: rg and git stop
    reading it at the top of a repository), the global excludes file, and
-   the checkout's `info/exclude`, where `git rev-parse --git-path` puts it
+   the checkout's `info/exclude`, where git puts it
    (a linked worktree shares its repository's). A checkout of the commit
    elsewhere would not have them, so they may hold patterns, but none that
    hides a file of the tree (one that a tracked `.gitignore` ignores stays
