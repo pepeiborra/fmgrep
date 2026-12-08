@@ -10,8 +10,9 @@ use super::*;
 use crate::fetch::DocStore;
 use crate::source::Learned;
 
-/// The requests of an ask with a token: a new token, the token question.
-const ASKS: [&str; 5] = ["watch-list", "get-config", "clock", "clock", "query"];
+/// The requests of an ask with a token: the clock, then one query that gives
+/// the new token and what changed.
+const ASKS: [&str; 2] = ["clock", "query"];
 
 const AGAIN: &str = "each query re-checks only what watchman reports again";
 
@@ -243,7 +244,12 @@ fn a_restart_makes_one_query_check_every_file() {
     assert_eq!(served.read_asked(&daemon), ["b.c", "c.c"]);
     let again: &[&str] = if taken { &[] } else { &[AGAIN] };
     assert_eq!(notes(), again);
-    assert_eq!(daemon.sent(), [&ASKS[..], &ASKS].concat());
+    let taken = [&ASKS[..], &TAKES[..], &ASKS[..]].concat();
+    assert_eq!(
+        daemon.sent(),
+        taken,
+        "the question, a new token, the question"
+    );
 }
 
 /// A late daemon leaves the token as it was: once it answers, the next

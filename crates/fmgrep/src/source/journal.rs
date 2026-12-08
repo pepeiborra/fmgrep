@@ -533,10 +533,10 @@ pub fn ask(
                 let w = Watchman::at(sock, ASK_WAIT).served(served);
                 match later(&w, &record, root, docs, left_out) {
                     Ok(asked) => return asked,
-                    Err((why, token)) if w.late() => {
+                    Err((why, _)) if w.late() => {
                         let kept = served.then(|| record.token.clone());
                         return Asked {
-                            token: token.or(kept),
+                            token: kept,
                             why: Some(cannot_answer(&why, left_out)),
                             ..Asked::default()
                         };
@@ -574,8 +574,9 @@ fn unaskable(root: &Path) -> Result<&str, String> {
     Ok(root_str)
 }
 
-/// Before a served query on canonical `root`: a new token, then what
-/// changed since `last`, the token taken for the query before. Without
+/// Before a served query on canonical `root`: what changed since `last`,
+/// the token taken for the query before, and a new token from the same
+/// query. Without
 /// `last`, or when its daemon is gone, the daemon is found again and a
 /// first token taken; every file is checked then. A late daemon keeps
 /// `last`. Nothing is printed.
@@ -592,27 +593,24 @@ pub fn again(root: &Path, last: Option<&Token>) -> Again {
             return renew(root, "no token from an earlier query");
         };
         let w = Watchman::at(last.sock.clone().into(), ASK_WAIT).served(true);
-        let token = match w.mark(root) {
-            Ok(token) => token,
-            Err(why) if w.late() => {
-                return Again {
-                    keep: true,
-                    why: Some(cannot(&why)),
-                    ..Again::default()
-                };
-            }
-            Err(why) => return renew(root, &why),
-        };
-        let (paths, why) = match w.since(last, root) {
-            Ok(paths) => (Some(paths), None),
-            Err(why) if w.late() => (None, Some(cannot(&why))),
-            Err(why) => (None, Some(once(&why, true))),
-        };
-        Again {
-            token: Some(token),
-            keep: false,
-            paths,
-            why,
+        match warm(&w, last, root) {
+            Ok((token, paths)) => Again {
+                token: Some(token),
+                keep: false,
+                paths: Some(paths),
+                why: None,
+            },
+            Err((why, _)) if w.late() => Again {
+                keep: true,
+                why: Some(cannot(&why)),
+                ..Again::default()
+            },
+            Err((why, Some(token))) => Again {
+                token: Some(token),
+                why: Some(once(&why, true)),
+                ..Again::default()
+            },
+            Err((why, None)) => renew(root, &why),
         }
     }
     #[cfg(not(unix))]
@@ -650,8 +648,8 @@ fn same_socket(record: Record) -> Result<Record, String> {
     }
 }
 
-/// A search with `record`: a newer token, then the token question, plus
-/// the baseline; or why not, with the token if it was taken.
+/// A search with `record`: the token question, which gives a newer token
+/// too, plus the baseline; or why not, with a token taken instead.
 #[cfg(unix)]
 fn later(
     w: &Watchman,
@@ -660,24 +658,37 @@ fn later(
     docs: usize,
     left_out: &mut Vec<Diagnostic>,
 ) -> Result<Asked, (String, Option<Token>)> {
-    let token = w.mark(root).map_err(|why| (why, None))?;
     let Some(baseline) = &record.baseline else {
+        let token = w.mark(root).map_err(|why| (why, None))?;
         left_out.push(Diagnostic::Check(over(reported_cap(docs))));
         return Ok(Asked {
             token: Some(token),
             ..Asked::default()
         });
     };
-    let mut paths = match w.since(&record.token, root) {
-        Ok(paths) => paths,
-        Err(why) => return Err((why, Some(token))),
-    };
+    let (token, mut paths) = warm(w, &record.token, root)?;
     paths.extend(baseline.iter().cloned());
     Ok(Asked {
         token: Some(token),
         paths: Some(paths),
         ..Asked::default()
     })
+}
+
+/// The token question: a newer token, and what changed since `last`. When
+/// watchman cannot answer it but is there (a restart, a watch gone), a token
+/// taken instead goes with the reason; a late daemon gives none.
+#[cfg(unix)]
+fn warm(
+    w: &Watchman,
+    last: &Token,
+    root: &Path,
+) -> Result<(Token, Vec<String>), (String, Option<Token>)> {
+    match w.warm(last, root, None) {
+        Ok(asked) => Ok(asked),
+        Err(why) if w.late() => Err((why, None)),
+        Err(why) => Err((why, w.mark(root).ok())),
+    }
 }
 
 /// For a search that cannot use a record: find the daemon and take a
@@ -766,24 +777,23 @@ fn look(root: &Path, of: &Of) -> Remembered {
         let why = match Record::read(root_str, of).and_then(same_socket) {
             Ok(record) => {
                 let w = Watchman::at(record.token.sock.clone().into(), CHECKOUT_WAIT);
-                match w.mark(root) {
-                    Ok(token) => {
-                        let (baseline, extra) = (record.baseline, record.extra);
-                        return match (w.since(&record.token, root), baseline, extra) {
-                            (Ok(changed), Some(baseline), Some(extra)) => Remembered::Since {
+                match warm(&w, &record.token, root) {
+                    Ok((token, changed)) => {
+                        return match (record.baseline, record.extra) {
+                            (Some(baseline), Some(extra)) => Remembered::Since {
                                 token,
                                 baseline,
                                 extra,
                                 changed,
                             },
-                            (Err(why), _, _) => Remembered::Fresh { token, why },
                             _ => Remembered::Fresh {
                                 token,
                                 why: "the record holds no baseline".to_owned(),
                             },
                         };
                     }
-                    Err(why) => why,
+                    Err((why, Some(token))) => return Remembered::Fresh { token, why },
+                    Err((why, None)) => why,
                 }
             }
             Err(why) => why,
