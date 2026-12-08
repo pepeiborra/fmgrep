@@ -106,12 +106,16 @@ fn walk_agrees_with_a_naive_case_insensitive_scan() {
 fn surviving_offsets_are_exactly_the_folded_match_starts() {
     let plan = plan_of("printk").expect("plan");
     let text = b"printk PRINTK print\xe2\x84\xaa Printk".as_slice();
-    let mut offsets = fold_locate(ScanCursor::from(text), &plan).expect("under the cap");
+    let mut offsets = fold_locate(ScanCursor::from(text), &plan)
+        .unwrap()
+        .expect("under the cap");
     offsets.sort_unstable();
     assert_eq!(offsets, [0, 7, 14, 23]);
     // Nothing matches: an empty offset list, not a give-up.
     assert_eq!(
-        fold_locate(ScanCursor::from(b"nothing".as_slice()), &plan).map(|o| o.len()),
+        fold_locate(ScanCursor::from(b"nothing".as_slice()), &plan)
+            .unwrap()
+            .map(|o| o.len()),
         Some(0)
     );
 }
@@ -122,7 +126,10 @@ fn live_cap_gives_up_instead_of_answering_no() {
     // Two case variants of the last position survive, so a cap of 1 is hit.
     let text = b"printk PRINTK".as_slice();
     assert_eq!(fold_any_capped(ScanCursor::from(text), &plan, 1), None);
-    assert_eq!(fold_locate_capped(ScanCursor::from(text), &plan, 1), None);
+    assert_eq!(
+        fold_locate_capped(ScanCursor::from(text), &plan, 1).unwrap(),
+        None
+    );
     // A doc that matches nowhere still answers `false` under the same cap:
     // giving up is about branch count, not about the answer.
     assert_eq!(
@@ -137,7 +144,10 @@ fn fold_count_sums_every_variant_and_bounds_a_give_up() {
     let text = b"printk PRINTK print\xe2\x84\xaa Printk".as_slice();
     assert_eq!(fold_count(ScanCursor::from(text), &plan), 4);
     let two = b"printk PRINTK".as_slice();
-    assert_eq!(fold_locate_capped(ScanCursor::from(two), &plan, 1), None);
+    assert_eq!(
+        fold_locate_capped(ScanCursor::from(two), &plan, 1).unwrap(),
+        None
+    );
     assert!(fold_count_capped(ScanCursor::from(two), &plan, 1) >= 2);
     assert_eq!(
         fold_count(ScanCursor::from(b"nothing".as_slice()), &plan),

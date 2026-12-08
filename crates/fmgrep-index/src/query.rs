@@ -602,7 +602,7 @@ fn answer_terms(
                 costs,
                 req.plans,
                 left_out,
-            );
+            )?;
             failed.map_or(Ok(reads), Err)?
         }
         _ => probes.iter().map(|_| None).collect(),
@@ -613,7 +613,7 @@ fn answer_terms(
         .collect();
     let mut got = match located.is_empty() {
         true => Vec::new(),
-        false => index.probe_all(&located, cover.as_deref()),
+        false => index.probe_all(&located, cover.as_deref())?,
     }
     .into_iter();
     let reading: Vec<bool> = reads.iter().map(Option::is_some).collect();

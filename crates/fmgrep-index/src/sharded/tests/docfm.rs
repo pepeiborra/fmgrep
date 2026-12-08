@@ -20,7 +20,7 @@ fn docs() -> Vec<Document> {
 }
 
 fn hits(idx: &DocfmIndex, term: &[u8]) -> Vec<(usize, u64)> {
-    idx.probe_literal(term, None, &Default::default())
+    idx.probe_literal(term, None, &Default::default()).unwrap()
 }
 
 fn build(docs: &[Document], cap: u64) -> DocfmIndex {
@@ -146,6 +146,7 @@ fn regex_candidates_prune_via_locate() {
     let nullable = PreparedPattern::prepare("a*").unwrap();
     assert!(
         idx.regex_candidates(&nullable, None, &Default::default())
+            .unwrap()
             .is_none()
     );
     for pattern in [
@@ -158,7 +159,10 @@ fn regex_candidates_prune_via_locate() {
         "printk.*hello",
     ] {
         let prepared = PreparedPattern::prepare(pattern).unwrap();
-        let Some(got) = idx.regex_candidates(&prepared, None, &Default::default()) else {
+        let Some(got) = idx
+            .regex_candidates(&prepared, None, &Default::default())
+            .unwrap()
+        else {
             panic!("{pattern} narrows");
         };
         for (i, d) in docs.iter().enumerate() {
@@ -170,7 +174,8 @@ fn regex_candidates_prune_via_locate() {
     }
     let absent = PreparedPattern::prepare("\u{00fe}+z").unwrap();
     assert_eq!(
-        idx.regex_candidates(&absent, None, &Default::default()),
+        idx.regex_candidates(&absent, None, &Default::default())
+            .unwrap(),
         Some(Vec::new())
     );
 }
@@ -199,7 +204,10 @@ fn fold_candidates_are_exact() {
         ] {
             let prepared = PreparedPattern::prepare_with(pattern, ci).unwrap();
             assert!(prepared.fold().is_some(), "{pattern:?} must plan");
-            let Some(got) = idx.regex_candidates(&prepared, None, &Default::default()) else {
+            let Some(got) = idx
+                .regex_candidates(&prepared, None, &Default::default())
+                .unwrap()
+            else {
                 panic!("{pattern} has a fold plan");
             };
             assert_eq!(got, want, "cap={cap} pattern={pattern:?}");
@@ -311,4 +319,92 @@ fn built_and_loaded_report_identical_size_and_coverage() {
             "cap={cap}"
         );
     }
+}
+
+/// The error of a locate that finds a shard damaged says what to do.
+#[test]
+fn a_damaged_shard_error_says_what_to_do() {
+    let docs = docs();
+    let mut idx = build(&docs, 1);
+    let slot = idx.blob_slots() - 1;
+    let mut blob = Vec::new();
+    idx.encode_into(slot, &mut blob).unwrap();
+    let term = b"aa";
+    let failing = (0..blob.len()).find_map(|at| {
+        let mut b = blob.clone();
+        b[at] ^= 0xff;
+        let shard = ::docfm::FmIndex::view(Blob::Owned(b)).ok()?;
+        let broken = idx.metas[slot].counts(&shard, term).is_err();
+        broken.then_some(shard)
+    });
+    idx.shards[slot] = failing.expect("some flip views and fails a locate");
+    let err = idx.probe_literal(term, None, &Default::default());
+    let err = err.expect_err("the damaged shard fails the probe");
+    assert!(err.ends_with("; re-run `fmgrep index`"), "{err}");
+}
+
+/// With two damaged shards the error always names the first, not the one
+/// that a thread of the pool happens to finish first.
+#[test]
+fn the_error_names_the_first_of_two_damaged_shards() {
+    let docs = vec![
+        doc(0, "a.c", b"aaaa aaaa aaaa"),
+        doc(1, "b.c", b"aaaa aaaa"),
+        doc(2, "c.c", b"aaaa aaaa aaaa aaaa"),
+    ];
+    let mut idx = build(&docs, 1);
+    let term = b"aa";
+    for slot in 0..idx.blob_slots() {
+        let mut blob = Vec::new();
+        idx.encode_into(slot, &mut blob).unwrap();
+        let failing = (0..blob.len()).find_map(|at| {
+            let mut b = blob.clone();
+            b[at] ^= 0xff;
+            let shard = ::docfm::FmIndex::view(Blob::Owned(b)).ok()?;
+            let broken = idx.metas[slot].counts(&shard, term).is_err();
+            broken.then_some(shard)
+        });
+        idx.shards[slot] = failing.expect("some flip views and fails a locate");
+    }
+    let first = shard_label(&idx.metas[0].docs);
+    for _ in 0..200 {
+        let err = idx.probe_literal(term, None, &Default::default());
+        let err = err.expect_err("the damaged shards fail the probe");
+        assert!(err.contains(&first), "{err}");
+    }
+}
+
+/// A damaged blob that still views fails a probe with an error naming its
+/// shard, and the shards beside it still answer.
+#[test]
+fn a_damaged_shard_fails_a_probe_with_its_label() {
+    let docs = docs();
+    let mut idx = build(&docs, 1);
+    let slot = idx.blob_slots() - 1;
+    let mut blob = Vec::new();
+    idx.encode_into(slot, &mut blob).unwrap();
+    let label = shard_label(&idx.metas[slot].docs);
+    let term = b"aa";
+    let failing = (0..blob.len()).find_map(|at| {
+        let mut b = blob.clone();
+        b[at] ^= 0xff;
+        let shard = ::docfm::FmIndex::view(Blob::Owned(b)).ok()?;
+        idx.metas[slot]
+            .counts(&shard, term)
+            .is_err()
+            .then_some(shard)
+    });
+    idx.shards[slot] = failing.expect("some flip views and fails a locate");
+    let err = idx.probe_literal(term, None, &Default::default());
+    let err = err.expect_err("the damaged shard fails the probe");
+    assert!(
+        err.contains(&label) && err.contains("corrupt docfm blob"),
+        "{err}"
+    );
+    // A search that stays out of the shard is not affected.
+    let outside = [idx.metas[0].docs.clone()];
+    assert!(
+        idx.probe_literal(term, Some(&outside), &Default::default())
+            .is_ok()
+    );
 }

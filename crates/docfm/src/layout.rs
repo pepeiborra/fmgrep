@@ -120,7 +120,7 @@ pub struct Header {
     pub blob_len: usize,
 }
 
-fn corrupt(why: String) -> Error {
+pub(crate) fn corrupt(why: String) -> Error {
     Error::Corrupt(why)
 }
 

@@ -4,11 +4,11 @@ use super::*;
 /// resolved that way.
 fn at_depth(cursor: &Cursor<'_>, depth: usize) -> (Vec<usize>, usize) {
     let mut got = Vec::new();
-    cursor.locate_at(depth, &mut |d| got.push(d));
+    cursor.locate_at(depth, &mut |d| got.push(d)).unwrap();
     got.sort_unstable();
     let resolved = match cursor.count() {
         0 => None,
-        _ => cursor.resolve(depth, &mut |_| ()),
+        _ => cursor.resolve(depth, &mut |_| ()).unwrap(),
     };
     let forward = resolved.map_or(0, |bits| bits.iter().map(|w| w.count_ones() as usize).sum());
     (got, forward)
@@ -16,7 +16,7 @@ fn at_depth(cursor: &Cursor<'_>, depth: usize) -> (Vec<usize>, usize) {
 
 fn gated(cursor: &Cursor<'_>) -> Vec<usize> {
     let mut got = Vec::new();
-    cursor.locate(&mut |d| got.push(d));
+    cursor.locate(&mut |d| got.push(d)).unwrap();
     got.sort_unstable();
     got
 }
@@ -143,7 +143,11 @@ fn mark_gate_matches_naive() {
             let marked = naive_marked(&text, sampling);
             for pattern in patterns.iter().filter(|p| count(&index, p) > 0) {
                 assert_eq!(
-                    index.cursor().extend_front(pattern).forward_depth(),
+                    index
+                        .cursor()
+                        .extend_front(pattern)
+                        .forward_depth()
+                        .unwrap(),
                     naive_depth(&text, pattern, sampling, &marked),
                     "{sampling:?} {pattern:?}"
                 );
@@ -152,7 +156,11 @@ fn mark_gate_matches_naive() {
     });
     let depth = |text: &[u8], pattern: &[u8], rate| {
         let index = build_with(text.to_vec(), gaps(rate, rate, rate)).unwrap();
-        index.cursor().extend_front(pattern).forward_depth()
+        index
+            .cursor()
+            .extend_front(pattern)
+            .forward_depth()
+            .unwrap()
     };
     let text = [b"x a b c d\0".repeat(4), b" b c d\0".repeat(4)].concat();
     assert_eq!(depth(&text, b"c d\0x a", 32), 2, "capped at the separator");
@@ -180,7 +188,10 @@ fn forward_resolves_occurrences() {
                 let (docs, forward) = at_depth(&cursor, forward::MAX_DEPTH);
                 assert!(forward <= docs.len(), "{sampling:?} {pattern:?}");
                 deepest.fetch_add(forward as u64, Relaxed);
-                gate.fetch_add(at_depth(&cursor, cursor.forward_depth()).1 as u64, Relaxed);
+                gate.fetch_add(
+                    at_depth(&cursor, cursor.forward_depth().unwrap()).1 as u64,
+                    Relaxed,
+                );
             }
         }
     });
@@ -254,7 +265,11 @@ fn cursor_chunking_does_not_change_locates() {
                     chained(&index, pattern, None),
                     chained(&index, pattern, Some(&mut *fate)),
                 ] {
-                    assert_eq!(cursor.forward_depth(), whole.forward_depth(), "{pattern:?}");
+                    assert_eq!(
+                        cursor.forward_depth().unwrap(),
+                        whole.forward_depth().unwrap(),
+                        "{pattern:?}"
+                    );
                     for depth in [0, 3, forward::MAX_DEPTH] {
                         assert_eq!(
                             at_depth(&cursor, depth),
@@ -283,7 +298,11 @@ fn rows_drops_the_ancestors() {
                         narrowed.extend_front(&pattern[..1.min(pattern.len())]),
                     ] {
                         let (want, _) = at_depth(&extended, 0);
-                        assert_eq!(extended.forward_depth(), 0, "{pattern:?} rows {within:?}");
+                        assert_eq!(
+                            extended.forward_depth().unwrap(),
+                            0,
+                            "{pattern:?} rows {within:?}"
+                        );
                         assert_eq!(
                             at_depth(&extended, forward::MAX_DEPTH),
                             (want.clone(), 0),

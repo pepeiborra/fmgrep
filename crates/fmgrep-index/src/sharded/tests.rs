@@ -204,7 +204,10 @@ fn shape(answers: Vec<Answer>, num_docs: usize) -> Answers {
 }
 
 fn answers_of(index: &DocfmIndex, qs: &[Query<'_>]) -> Answers {
-    shape(index.probe_all(qs, None), index.num_files_indexed())
+    shape(
+        index.probe_all(qs, None).unwrap(),
+        index.num_files_indexed(),
+    )
 }
 
 fn panic_message(f: impl FnOnce()) -> String {
@@ -217,13 +220,17 @@ fn panic_message(f: impl FnOnce()) -> String {
 }
 
 fn hits(index: &DocfmIndex, term: &str) -> Vec<(usize, u64)> {
-    index.probe_literal(term.as_bytes(), None, &Default::default())
+    index
+        .probe_literal(term.as_bytes(), None, &Default::default())
+        .unwrap()
 }
 
 fn candidates(index: &DocfmIndex, pattern: &str, num_docs: usize) -> Vec<usize> {
     let prepared = PreparedPattern::prepare(pattern).expect("valid pattern");
     candidate_docs(
-        index.regex_candidates(&prepared, None, &Default::default()),
+        index
+            .regex_candidates(&prepared, None, &Default::default())
+            .unwrap(),
         num_docs,
     )
 }
@@ -292,8 +299,8 @@ fn a_batch_within_skips_other_shards() {
             .collect();
         assert!(kept.len() < index.blob_slots(), "{within:?}");
         let inside = |d: usize| kept.iter().any(|r| r.contains(&d));
-        let all = index.probe_all(&qs, None);
-        let got = index.probe_all(&qs, Some(&within));
+        let all = index.probe_all(&qs, None).unwrap();
+        let got = index.probe_all(&qs, Some(&within)).unwrap();
         for (a, g) in all.into_iter().zip(got) {
             let mut exact = a.exact;
             exact.retain(|&(d, _)| inside(d));
@@ -528,15 +535,16 @@ impl Scan {
         crate::pattern::count_overlapping(&self.text, &memchr::memmem::Finder::new(term))
     }
 
-    fn locate(&self, term: &[u8], visit: &mut dyn FnMut(usize)) {
+    fn locate(&self, term: &[u8], visit: &mut dyn FnMut(usize)) -> Result<(), ::docfm::Error> {
         if term.is_empty() || self.text.len() < term.len() {
-            return;
+            return Ok(());
         }
         for at in 0..=self.text.len() - term.len() {
             if &self.text[at..at + term.len()] == term {
                 visit(self.text[..at].iter().filter(|&&b| b == 0).count());
             }
         }
+        Ok(())
     }
 }
 
@@ -557,8 +565,12 @@ fn self_check_rejects_a_mislocating_locate() {
         if !t.is_empty() {
             v(0);
         }
+        Ok(())
     };
     assert!(!self_check(&count, &lying, docs.len(), &probes));
+    // A locate that fails is a failed check, not a panic.
+    let failing = |_: &[u8], _: &mut dyn FnMut(usize)| Err(::docfm::Error::Corrupt("test".into()));
+    assert!(!self_check(&count, &failing, docs.len(), &probes));
     // A hit past the shard's documents is stray.
     let stray = |t: &[u8], v: &mut dyn FnMut(usize)| scan.locate(t, &mut |d| v(d + docs.len()));
     assert!(!self_check(&count, &stray, docs.len(), &probes));
@@ -590,11 +602,12 @@ fn common_probes_locate_within_budget() {
     let count = |t: &[u8]| scan.count(t);
     let bounded = |t: &[u8], v: &mut dyn FnMut(usize)| {
         let mut hits = 0;
-        scan.locate(t, &mut |d| {
+        let located = scan.locate(t, &mut |d| {
             hits += 1;
             v(d)
         });
         assert!(hits <= 1024, "{hits} hits located for {t:?}");
+        located
     };
     assert!(self_check(&count, &bounded, docs.len(), &probes_of(&docs)));
     DocfmIndex::build_with_cap(&docs, 1 << 20);
@@ -818,7 +831,7 @@ fn walk_fixture() -> DocfmIndex {
 fn a_walk_that_gave_up_keeps_the_whole_shard() {
     let index = walk_fixture();
     let (meta, shard) = (&index.metas[0], &index.shards[0]);
-    assert_eq!(meta.docs_at(shard, None, None), vec![0, 1, 2, 3]);
+    assert_eq!(meta.docs_at(shard, None, None).unwrap(), vec![0, 1, 2, 3]);
 }
 
 /// With a required literal in hand, give-up prunes with it instead of
@@ -827,8 +840,11 @@ fn a_walk_that_gave_up_keeps_the_whole_shard() {
 fn a_walk_that_gave_up_falls_back_to_the_anchor() {
     let index = walk_fixture();
     let (meta, shard) = (&index.metas[0], &index.shards[0]);
-    assert_eq!(meta.docs_at(shard, None, Some(b"kk")), vec![0, 2]);
-    assert_eq!(meta.docs_at(shard, None, Some(b"zz")), Vec::<usize>::new());
+    assert_eq!(meta.docs_at(shard, None, Some(b"kk")).unwrap(), vec![0, 2]);
+    assert_eq!(
+        meta.docs_at(shard, None, Some(b"zz")).unwrap(),
+        Vec::<usize>::new()
+    );
 }
 
 /// One pass answers every query as the per-query probes do.
@@ -844,13 +860,17 @@ fn probe_all_matches_per_query_probes() {
             .iter()
             .map(|q| match *q {
                 Query::Literal(term) => (
-                    index.probe_literal(term, None, &Default::default()),
+                    index
+                        .probe_literal(term, None, &Default::default())
+                        .unwrap(),
                     Vec::new(),
                 ),
                 Query::Regex(p) => (
                     Vec::new(),
                     candidate_docs(
-                        index.regex_candidates(p, None, &Default::default()),
+                        index
+                            .regex_candidates(p, None, &Default::default())
+                            .unwrap(),
                         docs.len(),
                     ),
                 ),

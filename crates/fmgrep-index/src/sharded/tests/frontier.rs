@@ -13,12 +13,12 @@ fn walked(
 ) -> (u64, Vec<usize>) {
     let (plan, anchor) = (p.automaton().expect("a walk"), crate::pattern::anchor(p));
     let with = anchor.filter(|_| frontier);
-    let hits = crate::automaton::automaton_locate(s.cursor(), plan, with);
+    let hits = crate::automaton::automaton_locate(s.cursor(), plan, with).unwrap();
     let rows = match &hits {
         Some(hits) => hits.len() as u64,
         None => anchor.map_or(0, |a| meta.count(s, a)),
     };
-    (rows, meta.docs_at(s, hits, anchor))
+    (rows, meta.docs_at(s, hits, anchor).unwrap())
 }
 
 /// [`walked`] summed over every shard of `index`: with the frontier, then
@@ -133,7 +133,9 @@ fn the_frontier_never_locates_more_rows_or_keeps_more_docs() {
                 let what = format!("round {round} cap {cap} {pattern:?}");
                 let [(rows, got), (anchor_rows, anchor)] = both(&index, &p);
                 let found = candidate_docs(
-                    index.regex_candidates(&p, None, &Default::default()),
+                    index
+                        .regex_candidates(&p, None, &Default::default())
+                        .unwrap(),
                     docs.len(),
                 );
                 assert_eq!(found, got, "{what}");

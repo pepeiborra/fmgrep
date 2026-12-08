@@ -31,7 +31,7 @@ fn every_shape_builds_the_same_index() {
 }
 
 #[test]
-fn tampered_kary_blobs_never_panic_outside_locate() {
+fn tampered_kary_blobs_never_panic() {
     for d in [2u32, 4] {
         let config = layout::Config {
             d,
@@ -44,22 +44,9 @@ fn tampered_kary_blobs_never_panic_outside_locate() {
             let Ok(index) = FmIndex::view(b.as_slice()) else {
                 continue;
             };
-            let walk = std::panic::catch_unwind(|| {
-                for pattern in [b"printk".as_slice(), b"p", b"\0", b"k p"] {
-                    let _ = count(&index, pattern);
-                    index.locate(pattern, &mut |_| {});
-                }
-            });
-            if let Err(panic) = walk {
-                let msg = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_default();
-                assert!(
-                    msg.contains("corrupt docfm index"),
-                    "d {d} flip at {i}: {msg}"
-                );
+            for pattern in [b"printk".as_slice(), b"p", b"\0", b"k p"] {
+                let _ = count(&index, pattern);
+                let _ = index.locate(pattern, &mut |_| {});
             }
         }
     }

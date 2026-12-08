@@ -188,7 +188,7 @@ pub fn plan<'i>(
     expr: &Expr,
     leaves: &[Leaf<'_>],
     within: Option<&[Range<usize>]>,
-) -> (Plan, Vec<Option<Walk<'i>>>) {
+) -> Result<(Plan, Vec<Option<Walk<'i>>>), String> {
     let n = leaves.len();
     let terms: Vec<Option<Query<'_>>> = leaves
         .iter()
@@ -236,7 +236,7 @@ pub fn plan<'i>(
     if !queries.is_empty() {
         for (i, a) in (0..n)
             .filter(|&i| counted[i] && terms[i].is_some())
-            .zip(index.probe_all(&queries, within))
+            .zip(index.probe_all(&queries, within)?)
         {
             probe_us += a.probe_us;
             counts[i] = a.counts;
@@ -253,7 +253,7 @@ pub fn plan<'i>(
     }
     let mut plan = arrange(&groups, counts, &counted, &demotable, &exact, &narrowed);
     plan.probe_us = probe_us;
-    (plan, walks)
+    Ok((plan, walks))
 }
 
 fn ranges(counts: &[(Range<usize>, u64)]) -> Vec<Range<usize>> {

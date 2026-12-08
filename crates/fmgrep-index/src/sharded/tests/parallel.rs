@@ -69,7 +69,11 @@ fn large_locates_equal_a_scan() {
     let three = DocfmIndex::build_with_cap(&docs, bytes / 3 + longest);
     assert_eq!((one.blob_slots(), three.blob_slots()), (1, 3));
     for s in &three.shards {
-        let stats = s.cursor().extend_front(b"ull").locate_stats(&mut |_| ());
+        let stats = s
+            .cursor()
+            .extend_front(b"ull")
+            .locate_stats(&mut |_| ())
+            .unwrap();
         let walked = stats.occurrences - stats.zero_step - stats.forward;
         assert!(walked >= WALKED, "{walked} rows of ull walked back");
     }
@@ -98,11 +102,13 @@ fn large_locates_equal_a_scan() {
         let ull = PreparedPattern::prepare_with("ull;", ci()).unwrap();
         let want = matching(&docs, &ull);
         let got = candidate_docs(
-            index.regex_candidates(&ull, None, &Default::default()),
+            index
+                .regex_candidates(&ull, None, &Default::default())
+                .unwrap(),
             docs.len(),
         );
         assert_eq!(got, want, "-i ull;");
         let walk = index.walk(&ull, None).expect("a fold plan");
-        assert_eq!(walk.docs(None), want, "-i ull; walked");
+        assert_eq!(walk.docs(None).unwrap(), want, "-i ull; walked");
     }
 }

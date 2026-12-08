@@ -272,7 +272,7 @@ pub fn answer_expr(
         Some(f) => f.cover(&manifest.files)?,
         None => None,
     };
-    let (mut plan, walks) = demote::plan(index, expr, &leaves, cover.as_deref());
+    let (mut plan, walks) = demote::plan(index, expr, &leaves, cover.as_deref())?;
     let probed = |i: usize, plan: &demote::Plan| {
         !plan.demoted[i] && !matches!(leaves[i].probe, Probe::Never)
     };
@@ -298,7 +298,7 @@ pub fn answer_expr(
     let first: Vec<usize> = (0..leaves.len())
         .filter(|&i| probed(i, &plan) && !plan.candidate[i])
         .collect();
-    let got = index.probe_all(&queries(&leaves, &plan, &walks, &first), cover.as_deref());
+    let got = index.probe_all(&queries(&leaves, &plan, &walks, &first), cover.as_deref())?;
     store(&first, got, &mut answers)?;
     let mut sample_us = 0u64;
     if !plan.groups.is_empty() {
@@ -347,7 +347,7 @@ pub fn answer_expr(
         .filter(|&i| plan.candidate[i] && probed(i, &plan))
         .collect();
     if !second.is_empty() {
-        let got = index.probe_all(&queries(&leaves, &plan, &walks, &second), cover.as_deref());
+        let got = index.probe_all(&queries(&leaves, &plan, &walks, &second), cover.as_deref())?;
         store(&second, got, &mut answers)?;
     }
     let start = Instant::now();

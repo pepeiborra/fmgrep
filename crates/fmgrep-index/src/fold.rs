@@ -180,16 +180,19 @@ fn fold_count_capped<C: BackwardCursor>(root: C, plan: &FoldPlan, cap: usize) ->
 }
 
 /// Every occurrence of the intervals `live`.
-pub fn locate_intervals<C: LocatingCursor>(live: &[C]) -> Vec<C::Hit> {
+pub fn locate_intervals<C: LocatingCursor>(live: &[C]) -> Result<Vec<C::Hit>, docfm::Error> {
     let mut hits = Vec::new();
-    C::locate_all(live, &mut |hit| hits.push(hit));
-    hits
+    C::locate_all(live, &mut |hit| hits.push(hit))?;
+    Ok(hits)
 }
 
 /// Located folded matches, or `None` when the live-interval cap
 /// was hit. Each surviving interval is a whole match, so no term is searched
 /// a second time.
-pub fn fold_locate<C: LocatingCursor>(root: C, plan: &FoldPlan) -> Option<Vec<C::Hit>> {
+pub fn fold_locate<C: LocatingCursor>(
+    root: C,
+    plan: &FoldPlan,
+) -> Result<Option<Vec<C::Hit>>, docfm::Error> {
     fold_locate_capped(root, plan, MAX_LIVE)
 }
 
@@ -197,9 +200,11 @@ fn fold_locate_capped<C: LocatingCursor>(
     root: C,
     plan: &FoldPlan,
     cap: usize,
-) -> Option<Vec<C::Hit>> {
-    let live = fold_walk(root, plan, cap).ok()?;
-    Some(locate_intervals(&live))
+) -> Result<Option<Vec<C::Hit>>, docfm::Error> {
+    let Ok(live) = fold_walk(root, plan, cap) else {
+        return Ok(None);
+    };
+    locate_intervals(&live).map(Some)
 }
 
 #[cfg(test)]

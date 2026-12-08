@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 use crate::build::word_start;
+use crate::layout::corrupt;
 use crate::marks::Marks;
 use crate::row::Row;
-use crate::{Cursor, DOC_END, LocateStats, RING, View};
+use crate::{Cursor, DOC_END, Error, LocateStats, RING, View};
 
 /// A tail is used while it holds at most `RATIO * count / d` marks, `d` the
 /// text bytes per mark: fewer than `RATIO / 2` candidates per occurrence over
@@ -26,15 +27,14 @@ pub const MAX_DEPTH: usize = 15;
 pub(crate) const GRAIN: usize = 8192;
 
 /// Marks in `from..to`; decreasing ranks or more marks than rows mean a corrupt blob.
-fn marks_in(marks: &Marks<'_>, from: Row, to: Row) -> usize {
+fn marks_in(marks: &Marks<'_>, from: Row, to: Row) -> Result<usize, Error> {
     let inside = (marks.get_rank(to.get()).1)
         .checked_sub(marks.get_rank(from.get()).1)
-        .expect("corrupt docfm index: mark ranks decrease");
-    assert!(
-        inside <= to - from,
-        "corrupt docfm index: more marks than rows"
-    );
-    inside
+        .ok_or_else(|| corrupt("mark ranks decrease".into()))?;
+    if inside > to - from {
+        return Err(corrupt("more marks than rows".into()));
+    }
+    Ok(inside)
 }
 
 impl Cursor<'_> {
@@ -56,31 +56,36 @@ impl Cursor<'_> {
 
     /// The depth a locate uses, stopping before the first probed tail failing
     /// the [`RATIO`] gate over the rows without their own mark.
-    pub(super) fn forward_depth(&self) -> usize {
+    pub(super) fn forward_depth(&self) -> Result<usize, Error> {
         let header = self.view.header;
         let limit = self.depth_cap().min(header.depth_limit());
         let marks = header.marks(self.view.bytes);
-        let own = marks_in(&marks, self.lo, self.hi);
+        let own = marks_in(&marks, self.lo, self.hi)?;
         let count = self.count() - own as u64;
         if count == 0 {
-            return 0;
+            return Ok(0);
         }
         let (num, den) = header.density();
         let budget = u128::from(RATIO * count) * u128::from(den);
-        (1..=limit)
-            .filter(|&i| self.probed(i))
-            .take_while(|&i| {
-                let (from, to) = self.tail(i);
-                let inside = marks_in(&marks, from, to);
-                inside as u128 * u128::from(num) <= budget
-            })
-            .last()
-            .unwrap_or(0)
+        let mut depth = 0;
+        for i in (1..=limit).filter(|&i| self.probed(i)) {
+            let (from, to) = self.tail(i);
+            let inside = marks_in(&marks, from, to)?;
+            if inside as u128 * u128::from(num) > budget {
+                break;
+            }
+            depth = i;
+        }
+        Ok(depth)
     }
 
     /// [`Cursor::locate_from`] counted, untimed.
     #[cfg(test)]
-    pub(super) fn locate_at(&self, depth: usize, visit: &mut dyn FnMut(usize)) -> LocateStats {
+    pub(super) fn locate_at(
+        &self,
+        depth: usize,
+        visit: &mut dyn FnMut(usize),
+    ) -> Result<LocateStats, Error> {
         self.locate_from::<true>(depth, visit, None)
     }
 
@@ -92,18 +97,18 @@ impl Cursor<'_> {
         depth: usize,
         visit: &mut dyn FnMut(usize),
         start: Option<Instant>,
-    ) -> LocateStats {
+    ) -> Result<LocateStats, Error> {
         let mut stats = LocateStats::default();
         if self.root || self.lo == self.hi {
-            return stats;
+            return Ok(stats);
         }
-        let left = self.resolve_marks::<STATS>(depth, &mut stats.probes, visit);
+        let left = self.resolve_marks::<STATS>(depth, &mut stats.probes, visit)?;
         let walk_start = if STATS {
             start.map(|_| Instant::now())
         } else {
             None
         };
-        let (steps, longest) = walk_back::<STATS>(self.view, std::slice::from_ref(&left), visit);
+        let (steps, longest) = walk_back::<STATS>(self.view, std::slice::from_ref(&left), visit)?;
         if STATS {
             stats.occurrences = self.count();
             stats.zero_step = left.own as u64;
@@ -115,7 +120,7 @@ impl Cursor<'_> {
                 stats.walk_ns = walk_start.elapsed().as_nanos() as u64;
             }
         }
-        stats
+        Ok(stats)
     }
 
     /// Visits the doc of each row its own mark or a probed tail `1..=depth`
@@ -127,40 +132,47 @@ impl Cursor<'_> {
         depth: usize,
         probes: &mut u64,
         visit: &mut dyn FnMut(usize),
-    ) -> Left {
+    ) -> Result<Left, Error> {
         let (lo, hi, view) = (self.lo, self.hi, self.view);
         let mut resolved = vec![0u64; (hi - lo).div_ceil(64)];
         let mut own = 0;
         for (row, rank) in view.header.marks(view.bytes).range(lo.get(), hi.get()) {
             let at = Row::new(row) - lo;
             resolved[at / 64] |= 1 << (at % 64);
-            visit(view.sampled(rank));
+            visit(view.sampled(rank)?);
             own += 1;
         }
         let tails =
-            own < hi - lo && self.resolve_into::<STATS>(depth, &mut resolved, probes, visit);
+            own < hi - lo && self.resolve_into::<STATS>(depth, &mut resolved, probes, visit)?;
         let ones = match tails {
             true => resolved.iter().map(|w| w.count_ones() as usize).sum(),
             false => own,
         };
-        Left {
+        Ok(Left {
             lo,
             hi,
             filtered: tails || own > 0,
             resolved,
             own,
-            count: hi - lo - ones,
-        }
+            count: (hi - lo)
+                .checked_sub(ones)
+                .ok_or_else(|| corrupt("more marks than rows".into()))?,
+        })
     }
 
     /// Visits the doc of each occurrence a probed tail `1..=depth` (clamped
     /// to the cap) resolves, once; returns those rows as a bitmap over
     /// `lo..hi`, `None` at depth 0.
     #[cfg(test)]
-    pub(super) fn resolve(&self, depth: usize, visit: &mut dyn FnMut(usize)) -> Option<Vec<u64>> {
+    pub(super) fn resolve(
+        &self,
+        depth: usize,
+        visit: &mut dyn FnMut(usize),
+    ) -> Result<Option<Vec<u64>>, Error> {
         let mut resolved = vec![0u64; (self.hi - self.lo).div_ceil(64)];
-        self.resolve_into::<false>(depth, &mut resolved, &mut 0, visit)
-            .then_some(resolved)
+        Ok(self
+            .resolve_into::<false>(depth, &mut resolved, &mut 0, visit)?
+            .then_some(resolved))
     }
 
     /// [`Cursor::resolve`] into `resolved`, skipping rows set there and,
@@ -171,11 +183,11 @@ impl Cursor<'_> {
         resolved: &mut [u64],
         probes: &mut u64,
         visit: &mut dyn FnMut(usize),
-    ) -> bool {
+    ) -> Result<bool, Error> {
         let (lo, hi, view) = (self.lo, self.hi, self.view);
         let depth = depth.min(self.depth_cap());
         if depth == 0 {
-            return false;
+            return Ok(false);
         }
         let codes: [u8; MAX_DEPTH] =
             std::array::from_fn(|j| view.header.code_of[usize::from(self.path(j))].unwrap_or(0));
@@ -189,18 +201,17 @@ impl Cursor<'_> {
                 let Some(at) = view.back(Row::new(row), &codes[..i]) else {
                     continue;
                 };
-                assert!(
-                    (lo..hi).contains(&at),
-                    "corrupt docfm index: a forward walk left the interval"
-                );
+                if !(lo..hi).contains(&at) {
+                    return Err(corrupt("a forward walk left the interval".into()));
+                }
                 let (word, bit) = ((at - lo) / 64, 1u64 << ((at - lo) % 64));
                 if resolved[word] & bit == 0 {
                     resolved[word] |= bit;
-                    visit(view.sampled(rank));
+                    visit(view.sampled(rank)?);
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     /// The rows of `path[i..]`, `1 <= i < min(len, RING)`.
@@ -242,9 +253,9 @@ impl Left {
         &self,
         view: View<'_>,
         visit: &mut dyn FnMut(usize),
-    ) -> (u64, usize) {
+    ) -> Result<(u64, usize), Error> {
         if self.count == 0 {
-            (0, 0)
+            Ok((0, 0))
         } else if !self.filtered {
             view.docs::<STATS>(Row::range(self.lo, self.hi), visit)
         } else {
@@ -254,13 +265,16 @@ impl Left {
 }
 
 /// [`Cursor::locate_all`].
-pub(super) fn locate_all(cursors: &[Cursor<'_>], visit: &mut dyn FnMut(usize)) {
+pub(super) fn locate_all(
+    cursors: &[Cursor<'_>],
+    visit: &mut dyn FnMut(usize),
+) -> Result<(), Error> {
     let Some(first) = cursors.first() else {
-        return;
+        return Ok(());
     };
     let rows: u64 = cursors.iter().filter(|c| !c.root).map(Cursor::count).sum();
     if rows < 2 * GRAIN as u64 {
-        return cursors.iter().for_each(|c| c.locate(visit));
+        return cursors.iter().try_for_each(|c| c.locate(visit));
     }
     assert!(
         cursors
@@ -270,9 +284,10 @@ pub(super) fn locate_all(cursors: &[Cursor<'_>], visit: &mut dyn FnMut(usize)) {
     );
     let lefts: Vec<Left> = (cursors.iter())
         .filter(|c| !c.root && c.lo != c.hi)
-        .map(|c| c.resolve_marks::<false>(c.forward_depth(), &mut 0, visit))
-        .collect();
-    walk_back::<false>(first.view, &lefts, visit);
+        .map(|c| c.resolve_marks::<false>(c.forward_depth()?, &mut 0, visit))
+        .collect::<Result<_, _>>()?;
+    walk_back::<false>(first.view, &lefts, visit)?;
+    Ok(())
 }
 
 /// [`View::docs`] of the rows `lefts` leave, all of `view`: on the caller's
@@ -283,13 +298,13 @@ fn walk_back<const STATS: bool>(
     view: View<'_>,
     lefts: &[Left],
     visit: &mut dyn FnMut(usize),
-) -> (u64, usize) {
+) -> Result<(u64, usize), Error> {
     let join = |(s, m): (u64, usize), (t, n): (u64, usize)| (s + t, m.max(n));
     let rows: usize = lefts.iter().map(|l| l.count).sum();
     if rows < 2 * GRAIN {
-        return (lefts.iter())
-            .map(|l| l.walk::<STATS>(view, visit))
-            .fold((0, 0), join);
+        return lefts.iter().try_fold((0, 0), |sum, l| {
+            Ok(join(sum, l.walk::<STATS>(view, visit)?))
+        });
     }
     let cuts = cuts(lefts);
     #[cfg(test)]
@@ -301,16 +316,16 @@ fn walk_back<const STATS: bool>(
             let task = Instant::now();
             let mut docs = Vec::with_capacity(GRAIN);
             let rows = between(lefts, span[0], span[1]);
-            let walked = view.docs::<STATS>(rows, &mut |d| docs.push(d));
-            (docs, walked, task.elapsed())
+            let walked = view.docs::<STATS>(rows, &mut |d| docs.push(d))?;
+            Ok((docs, walked, task.elapsed()))
         })
-        .collect();
+        .collect::<Result<_, Error>>()?;
     let work: Duration = parts.iter().map(|p| p.2).sum();
     SAVED.with(|s| s.set(s.get() + work.saturating_sub(start.elapsed())));
-    parts.into_iter().fold((0, 0), |sum, (docs, walked, _)| {
+    Ok(parts.into_iter().fold((0, 0), |sum, (docs, walked, _)| {
         docs.into_iter().for_each(&mut *visit);
         join(sum, walked)
-    })
+    }))
 }
 
 /// A place among the rows of `lefts`: row `.1` of `lefts[.0]`.

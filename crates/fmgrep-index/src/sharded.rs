@@ -84,7 +84,8 @@ fn build_one(cut: &Cut, docs: Cow<'_, [Document]>) -> Shard {
 
 /// µs per occurrence locating `rows` rows of `shard`'s commonest capital, in
 /// chunks spread through its rows; fastest of 3 passes over the same rows.
-/// Capitals mostly start words, as the literals a search locates do.
+/// Capitals mostly start words, as the literals a search locates do. None
+/// when the shard fails a locate: the search reports it.
 fn sample_locate(shard: &Structure, rows: u64) -> Option<f64> {
     let root = shard.cursor();
     let byte = (b'A'..=b'Z').max_by_key(|&b| root.extend_front(&[b]).count())?;
@@ -102,7 +103,10 @@ fn sample_locate(shard: &Structure, rows: u64) -> Option<f64> {
         let start = Instant::now();
         for chunk in 0..chunks {
             let at = chunk * stride;
-            cursor.rows(at..at + len).locate(&mut |d| docs.push(d));
+            cursor
+                .rows(at..at + len)
+                .locate(&mut |d| docs.push(d))
+                .ok()?;
         }
         fastest = fastest.min(start.elapsed().as_secs_f64());
     }
@@ -134,6 +138,15 @@ pub struct DocfmIndex {
     metas: Vec<ShardMeta>,
     shards: Vec<Structure>,
     total_docs: usize,
+}
+
+/// `e`, a failed locate, as the search's error line: the label of the
+/// shard in `blobs.shard` first, then what to do.
+fn in_shard(meta: &ShardMeta, e: docfm::Error) -> String {
+    format!(
+        "error: {}: {e}; re-run `fmgrep index`",
+        shard_label(&meta.docs)
+    )
 }
 
 /// One shard's fold walk: the intervals of its matches, or the bound the
@@ -186,25 +199,29 @@ impl Walk<'_> {
     /// [`Query::Regex`]'s candidates, located from the intervals, for the
     /// walked shards overlapping `within`. A shard's time counts what its
     /// parallel walks saved: it is its work.
-    fn docs(&self, within: Option<&[Range<usize>]>) -> Vec<usize> {
+    fn docs(&self, within: Option<&[Range<usize>]>) -> Result<Vec<usize>, String> {
         let docs = |(meta, s, walk): &ShardWalk<'_>| match within.is_none_or(|w| meta.overlaps(w)) {
             true => {
                 let start = Instant::now();
                 let (docs, saved) = docfm::saved_by_tasks(|| {
                     let hits = walk.as_ref().ok().map(|live| locate_intervals(live));
+                    let hits = hits.transpose()?;
                     meta.docs_at(s, hits, self.anchor.as_deref())
                 });
                 let ns = (start.elapsed() + saved).as_nanos().max(1) as u64;
                 self.slowest_ns.fetch_max(ns, Ordering::Relaxed);
                 (self.saved_us).fetch_max(saved.as_micros() as u64, Ordering::Relaxed);
-                docs
+                docs.map_err(|e| in_shard(meta, e))
             }
-            false => Vec::new(),
+            false => Ok(Vec::new()),
         };
-        match self.shards.len() <= 1 {
-            true => self.shards.iter().flat_map(docs).collect(),
-            false => self.shards.par_iter().flat_map_iter(docs).collect(),
-        }
+        // The first error in shard order, whichever shard failed first.
+        let docs: Vec<Result<Vec<usize>, String>> = match self.shards.len() <= 1 {
+            true => self.shards.iter().map(docs).collect(),
+            false => self.shards.par_iter().map(docs).collect(),
+        };
+        let docs: Vec<Vec<usize>> = docs.into_iter().collect::<Result<_, _>>()?;
+        Ok(docs.concat())
     }
 }
 
@@ -293,34 +310,37 @@ impl DocfmIndex {
 
     /// Per-shard hits of the shards overlapping `within` (all when None),
     /// concatenated in shard order, so the result stays ascending. Raises
-    /// `saved` to the most a shard's parallel walks saved, µs.
+    /// `saved` to the most a shard's parallel walks saved, µs. A shard that
+    /// fails fails the call, named.
     fn map_shards<T, F>(
         &self,
         within: Option<&[Range<usize>]>,
         saved: &AtomicU64,
         hits: F,
-    ) -> Vec<T>
+    ) -> Result<Vec<T>, String>
     where
         T: Send,
-        F: Fn(&Structure, &ShardMeta) -> Vec<T> + Sync,
+        F: Fn(&Structure, &ShardMeta) -> Result<Vec<T>, docfm::Error> + Sync,
     {
         let hits = |(s, m): (&Structure, &ShardMeta)| match within.is_none_or(|w| m.overlaps(w)) {
             true => {
                 let (hits, by_tasks) = docfm::saved_by_tasks(|| hits(s, m));
                 saved.fetch_max(by_tasks.as_micros() as u64, Ordering::Relaxed);
-                hits
+                hits.map_err(|e| in_shard(m, e))
             }
-            false => Vec::new(),
+            false => Ok(Vec::new()),
         };
         let shards = self.shards.iter().zip(&self.metas);
-        if self.shards.len() <= 1 {
-            return shards.flat_map(hits).collect();
-        }
-        self.shards
-            .par_iter()
-            .zip(&self.metas)
-            .flat_map_iter(hits)
-            .collect()
+        // The results first, then the first error in shard order: which
+        // damaged shard a failing search names does not depend on timing.
+        let hits: Vec<Result<Vec<T>, String>> = match self.shards.len() <= 1 {
+            true => shards.map(hits).collect(),
+            false => (self.shards.par_iter().zip(&self.metas))
+                .map(hits)
+                .collect(),
+        };
+        let hits: Vec<Vec<T>> = hits.into_iter().collect::<Result<_, _>>()?;
+        Ok(hits.into_iter().flatten().collect())
     }
 
     /// Each shard's nonzero `count`, for the shards overlapping `within`.
@@ -378,10 +398,10 @@ impl DocfmIndex {
         term: &[u8],
         within: Option<&[Range<usize>]>,
         saved: &AtomicU64,
-    ) -> Vec<(usize, u64)> {
+    ) -> Result<Vec<(usize, u64)>, String> {
         match literal_term(term) {
             Some(term) => self.map_shards(within, saved, |s, meta| meta.counts(s, term)),
-            None => Vec::new(),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -391,16 +411,22 @@ impl DocfmIndex {
         pattern: &PreparedPattern,
         within: Option<&[Range<usize>]>,
         saved: &AtomicU64,
-    ) -> Option<Vec<usize>> {
+    ) -> Result<Option<Vec<usize>>, String> {
         if !crate::pattern::narrows(pattern) {
-            return None;
+            return Ok(None);
         }
-        Some(self.map_shards(within, saved, |s, meta| meta.regex_docs(s, pattern)))
+        let docs = self.map_shards(within, saved, |s, meta| meta.regex_docs(s, pattern))?;
+        Ok(Some(docs))
     }
 
     /// One answer per query, in order; shards outside ascending disjoint
-    /// `within` answer nothing.
-    pub fn probe_all(&self, queries: &[Query<'_>], within: Option<&[Range<usize>]>) -> Vec<Answer> {
+    /// `within` answer nothing. An error names the shard whose blob a locate
+    /// found damaged.
+    pub fn probe_all(
+        &self,
+        queries: &[Query<'_>],
+        within: Option<&[Range<usize>]>,
+    ) -> Result<Vec<Answer>, String> {
         queries
             .iter()
             .map(|q| {
@@ -410,15 +436,15 @@ impl DocfmIndex {
                 let mut counts = Vec::new();
                 let (exact, candidates) = match *q {
                     Query::Literal(term) => {
-                        (self.probe_literal(term, within, &saved), Some(Vec::new()))
+                        (self.probe_literal(term, within, &saved)?, Some(Vec::new()))
                     }
                     Query::LiteralWithin { term, within: w } => {
                         let exact = match literal_term(term) {
                             Some(term) => {
                                 self.map_shards(within, &saved, |s, meta| match meta.overlaps(w) {
                                     true => meta.counts(s, term),
-                                    false => Vec::new(),
-                                })
+                                    false => Ok(Vec::new()),
+                                })?
                             }
                             None => Vec::new(),
                         };
@@ -431,21 +457,21 @@ impl DocfmIndex {
                         (Vec::new(), Some(Vec::new()))
                     }
                     Query::Regex(pattern) => {
-                        (Vec::new(), self.regex_candidates(pattern, within, &saved))
+                        (Vec::new(), self.regex_candidates(pattern, within, &saved)?)
                     }
                     Query::Walked(walk) => {
-                        let docs = walk.docs(within);
+                        let docs = walk.docs(within)?;
                         saved.fetch_max(walk.saved_us.load(Ordering::Relaxed), Ordering::Relaxed);
                         (Vec::new(), Some(docs))
                     }
                 };
-                Answer {
+                Ok(Answer {
                     exact,
                     candidates,
                     probe_us: start.elapsed().as_micros() as u64,
                     saved_us: saved.into_inner(),
                     counts,
-                }
+                })
             })
             .collect()
     }
