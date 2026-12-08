@@ -1728,3 +1728,79 @@ fn an_ignore_file_written_just_before_index_is_not_called_changed() {
     assert_eq!(stderr(&out), "");
     assert_eq!(leaf_totals(&out.stdout), [3, 1], "b.bin searched again");
 }
+
+/// A file is left out when it holds a NUL byte and for nothing else, as rg
+/// decides for the files of a directory. rg still prints the lines it read
+/// before a NUL past its first 64 KiB, which an index cannot reproduce.
+#[test]
+fn a_file_is_binary_for_a_nul_only_as_for_rg() {
+    if Command::new("rg").arg("--version").output().is_err() {
+        eprintln!("skipped: rg is not on PATH");
+        return;
+    }
+    let line = b"static int x;\n";
+    let big = |nul: Option<usize>| {
+        let mut bytes = line.repeat(200_000 / line.len() + 1);
+        if let Some(at) = nul {
+            bytes[at] = 0;
+        }
+        bytes
+    };
+    let mut ctl = line.repeat(20);
+    ctl.extend((1..=8u8).cycle().take(4_000));
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    pdf.extend_from_slice(line);
+    let mut wide = vec![0xff, 0xfe];
+    wide.extend("static\0x\n".encode_utf16().flat_map(u16::to_le_bytes));
+    let nul = |at| big(Some(at));
+    let files: Vec<(String, Vec<u8>)> = vec![
+        ("ctl.pb".into(), ctl),
+        ("pdf.txt".into(), pdf),
+        ("wide.c".into(), wide),
+        ("nul0.c".into(), nul(0)),
+        ("nul8191.c".into(), nul(8191)),
+        ("nul8192.c".into(), nul(8192)),
+        ("nul65535.c".into(), nul(65_535)),
+        ("nul100000.c".into(), nul(100_000)),
+        ("none.c".into(), big(None)),
+    ];
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), &b[..])).collect();
+    let (_tmp, docs) = stage_files(&files);
+    let index = do_index(&docs, false).display().to_string();
+    let sorted = |out: &Output| {
+        let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    let both = |args: &[&str]| {
+        let got = run(&[&["--index", &index][..], args, &["static"]].concat());
+        let want = Command::new("rg")
+            .env_remove("RIPGREP_CONFIG_PATH")
+            .current_dir(&docs)
+            .args(args)
+            .arg("static")
+            .output()
+            .unwrap();
+        (sorted(&got), sorted(&want))
+    };
+    // -c: rg prints nothing for a file with a NUL, early or late.
+    let (got, want) = both(&["-c"]);
+    assert_eq!(got, want);
+    let names: Vec<_> = got.iter().map(|l| l.split(':').next().unwrap()).collect();
+    assert_eq!(names, ["ctl.pb", "none.c", "pdf.txt"]);
+    // -l and plain output: the same, except for the lines rg read before
+    // the late NUL, and the file they make it list.
+    let (got, mut want) = both(&["-l"]);
+    assert!(want.contains(&"nul100000.c".to_owned()), "{want:?}");
+    want.retain(|l| l != "nul100000.c");
+    assert_eq!(got, want);
+    let (got, want) = both(&["--no-line-number"]);
+    let (late, rest): (Vec<_>, Vec<_>) = want
+        .into_iter()
+        .partition(|l| l.starts_with("nul100000.c") || l.contains("WARNING"));
+    assert!(!late.is_empty());
+    assert_eq!(got, rest);
+}

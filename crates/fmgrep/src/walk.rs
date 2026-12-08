@@ -740,11 +740,11 @@ mod tests {
         std::fs::write(all_nul.join("y.bin"), b"\x00").unwrap();
         assert!(discover_index_docs(&all_nul).is_err());
         let _ = std::fs::remove_dir_all(&all_nul);
-        // Same when every file is binary-but-NUL-free (density soup).
+        // Same when every file is control bytes around a NUL.
         let all_bin = scratch_dir("all-bin");
         std::fs::write(
             all_bin.join("x.bin"),
-            b"\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0e\x7fabc",
+            b"\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0e\x7f\x00abc",
         )
         .unwrap();
         assert!(discover_index_docs(&all_bin).is_err());
@@ -769,7 +769,7 @@ mod tests {
             b"\xff\xfe#\x00i\x00n\x00c\x00l\x00u\x00d\x00e\x00",
         )
         .unwrap();
-        // NUL-free control soup.
+        // Control bytes with no NUL are text, as for rg.
         std::fs::write(
             dir.join("soup.bin"),
             b"\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0e\x7fabc",
@@ -777,8 +777,11 @@ mod tests {
         .unwrap();
         let docs = discover_index_docs(&dir).unwrap();
         let paths: Vec<&str> = docs.iter().map(|d| d.path.as_str()).collect();
-        assert_eq!(paths, vec!["a.c", "empty.c", "formfeed.c", "utf16.c"]);
-        assert_eq!(docs[3].bytes, b"#include");
+        assert_eq!(
+            paths,
+            vec!["a.c", "empty.c", "formfeed.c", "soup.bin", "utf16.c"]
+        );
+        assert_eq!(docs[4].bytes, b"#include");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -919,7 +922,7 @@ mod tests {
         std::fs::write(dir.join("nul.bin"), b"has\x00nul").unwrap();
         std::fs::write(
             dir.join("soup.bin"),
-            b"\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0e\x7fabc",
+            b"\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0e\x7f\x00abc",
         )
         .unwrap();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -1137,7 +1140,7 @@ mod tests {
             ("nul.bin", b"has\x00nul"),
             (
                 "soup.bin",
-                b"\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0e\x7fabc",
+                b"\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0e\x7f\x00abc",
             ),
             ("sub/b.c", b"keep"),
             ("sub/deep/c.c", b"keep"),

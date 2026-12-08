@@ -832,6 +832,8 @@ printf 'Alpha One\nBETA\nalpha one\nbeta\n' > "$CORPUS/i.txt"
 printf '\xef\xbb\xbf' > "$CORPUS/e1.txt"
 printf '\xef\xbb\xbfalpha bom\nsecond line\n' > "$CORPUS/e2.txt"
 printf '\xef\xbb\xbfalpha crlf\r\nbeta\r\n' > "$CORPUS/e3.txt"
+# Control bytes and no NUL: text to rg.
+printf 'alpha \x01\x02\x03 ctl\n' > "$CORPUS/ctl.txt"
 # UTF-16 with a BOM: rg decodes it to UTF-8, then strips one more BOM.
 { printf '\xff\xfe'; printf '\xef\xbb\xbfalpha utf16\r\nbeta \xc3\xbc\r\nALPHA up\r\n' | iconv -f UTF-8 -t UTF-16LE; } > "$CORPUS/u.txt"
 # Consecutive matching lines: under -U rg prints one block per RUN of them.
