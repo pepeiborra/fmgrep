@@ -374,7 +374,7 @@ fn what_a_new_ask_refuses_is_still_refused() {
         refused(&out, &runs, "the checkout holds a submodule (sub)");
     }
     let mut files = FILES.to_vec();
-    files.push((".gitattributes", "*.txt text\n"));
+    files.push((".gitattributes", "*.txt ident\n"));
     let untracked = |r: &Remote, c: &Path| r.s.write(c, &[("n.txt", "printk n\n")]);
     let r = Remote::new(&files);
     if let Some(daemon) = &r.daemon {
@@ -385,7 +385,7 @@ fn what_a_new_ask_refuses_is_still_refused() {
         r.s.git(c, &["add", "n.txt"]);
         daemon.watch(c);
         let (out, runs) = logged(&r, &log, &path, &["-l", "printk"]);
-        let why = "git converts files (the attribute text applies to n.txt)";
+        let why = "git converts files (the attribute ident applies to n.txt)";
         refused(&out, &bare(runs), why);
     }
 }
@@ -662,9 +662,9 @@ fn a_config_file_without_settings_is_stamped() {
     r.s.git(&r.client, &["config", "core.attributesFile", &attributes]);
     assert!(search(&r).0, "the baseline");
     assert!(!search(&r).0, "the record");
-    std::fs::write(&attributes, "*.c text\n").unwrap();
+    std::fs::write(&attributes, "*.c ident\n").unwrap();
     let (asked, text) = search(&r);
-    let applies = "warning: local changes are ignored (git converts files (the attribute text \
+    let applies = "warning: local changes are ignored (git converts files (the attribute ident \
                    applies to a.c))";
     assert!(asked && text.starts_with(applies), "{text}");
 }

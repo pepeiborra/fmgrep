@@ -150,7 +150,7 @@ pub fn after(
         return Err(format!("{file} is not tracked by git"));
     }
     ignores_are_tracked(&folder, &listed, walk)?;
-    same_text(&folder, output, &oids, files, lens)?;
+    same_text(&folder, output, &oids, files, lens, &head)?;
     left_out_too(&folder, &left_oids, &left_out)?;
     Ok(Commit {
         vcs: "git".to_owned(),
@@ -385,27 +385,135 @@ fn names_below(p: &[u8], dir: &Path, root: &Path) -> bool {
 }
 
 /// Whether each stored document is the text of its blob, as the index
-/// reads a file: one `git cat-file --batch`, `docs.shard` read in order.
+/// reads a file (or its `eol=crlf` checkout form when fixed by HEAD's
+/// attributes): one `git cat-file --batch`, `docs.shard` read in order.
 fn same_text(
     folder: &Path,
     output: &Path,
     oids: &[&str],
     files: &[String],
     lens: &[u64],
+    oid: &str,
 ) -> Result<(), String> {
     let path = output.join(DOCS_SHARD);
     let failed = |e: std::io::Error| format!("cannot read {} ({e})", path.display());
     let mut shard =
         std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&path).map_err(failed)?);
     let mut stored = Vec::new();
+    // Documents that equal the `eol=crlf` form of their blob, and whether
+    // `text=auto` would convert it: what the attributes must allow.
+    let mut converted: Vec<(usize, bool)> = Vec::new();
     super::blobs(folder, oids, |i, blob| {
         stored.resize(lens[i] as usize, 0);
         shard.read_exact(&mut stored).map_err(failed)?;
+        // A document with CRs may be the blob under `eol=crlf`.
+        let form = stored.contains(&b'\r').then(|| crlf_form(&blob));
+        let auto = form.as_ref().is_some_and(|f| f.is_some()) && auto_converts(&blob);
         match crate::binary::text(blob) {
             Ok(text) if text.bytes == stored => Ok(()),
-            _ => Err(format!("{} differs from its blob in HEAD", files[i])),
+            _ => match form.flatten().map(crate::binary::text) {
+                Some(Ok(text)) if text.bytes == stored => {
+                    converted.push((i, auto));
+                    Ok(())
+                }
+                _ => Err(format!("{} differs from its blob in HEAD", files[i])),
+            },
         }
-    })
+    })?;
+    fixed(folder, oid, files, &converted)
+}
+
+/// Whether the commit alone fixes the conversion of each document that
+/// equals the `eol=crlf` form of its blob: one `git check-attr` on the
+/// attributes of the commit's tree, with no global or system file.
+/// `info/attributes` outranks the tree's files and no clone has it, so
+/// it must hold no pattern. Else the first such file differs.
+fn fixed(
+    folder: &Path,
+    oid: &str,
+    files: &[String],
+    converted: &[(usize, bool)],
+) -> Result<(), String> {
+    let Some(&(first, _)) = converted.first() else {
+        return Ok(());
+    };
+    let differs = |i: usize| Err(format!("{} differs from its blob in HEAD", files[i]));
+    if has_pattern(&exclude_file(folder)?.with_file_name("attributes")) {
+        return differs(first);
+    }
+    let paths: Vec<u8> = (converted.iter())
+        .flat_map(|&(i, _)| [files[i].as_bytes(), b"\0"])
+        .flatten()
+        .copied()
+        .collect();
+    let args = [
+        "-c",
+        "core.attributesFile=/dev/null",
+        "check-attr",
+        "--source",
+        oid,
+        "-z",
+        "--stdin",
+        "text",
+        "eol",
+        "crlf",
+        "filter",
+        "ident",
+        "working-tree-encoding",
+    ];
+    let env = [("GIT_ATTR_NOSYSTEM", "1")];
+    // A git older than 2.40 has no `--source`: today's refusal.
+    let Ok(out) = super::git_with_input(folder, &args, &env, &paths) else {
+        return differs(first);
+    };
+    // `<path>`, `<attribute>`, `<value>`, for each attribute, in order.
+    let fields: Vec<&[u8]> = super::records(&out).collect();
+    for (&(i, auto), got) in converted.iter().zip(fields.chunks(18)) {
+        let value = |n: usize| got.get(3 * n + 2).copied().unwrap_or(b"?");
+        let text = matches!(value(0), b"set" | b"unspecified") || (value(0) == b"auto" && auto);
+        let others = (2..6).all(|n| value(n) == b"unspecified");
+        if !(text && value(1) == b"crlf" && others) {
+            return differs(i);
+        }
+    }
+    Ok(())
+}
+
+/// The checkout form of `blob` under `eol=crlf`: each LF that no CR
+/// precedes becomes CRLF, whatever else the blob holds. None when there is
+/// no such LF.
+fn crlf_form(blob: &[u8]) -> Option<Vec<u8>> {
+    let mut form = Vec::with_capacity(blob.len() + blob.len() / 16);
+    let mut before = 0u8;
+    for &b in blob {
+        if b == b'\n' && before != b'\r' {
+            form.push(b'\r');
+        }
+        form.push(b);
+        before = b;
+    }
+    (form.len() != blob.len()).then_some(form)
+}
+
+/// Whether `text=auto eol=crlf` converts `blob`, as git decides: no CR and
+/// no NUL, and not mostly unprintable (git's `convert_is_binary`).
+fn auto_converts(blob: &[u8]) -> bool {
+    let (mut printable, mut other) = (0usize, 0usize);
+    for &c in blob {
+        match c {
+            b'\r' | 0 => return false,
+            b'\n' => {}
+            127 => other += 1,
+            8 | 9 | 12 | 27 => printable += 1,
+            0..=31 => other += 1,
+            _ => printable += 1,
+        }
+    }
+    // A final ^Z does not count.
+    if blob.last() == Some(&26) {
+        other -= 1;
+    }
+    (printable >> 7) >= other
 }
 
 /// Whether the index would leave out each blob of `oids` too, as it left
@@ -429,6 +537,28 @@ pub fn note(commit: &Result<Commit, String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `eol=crlf` turns each LF that no CR precedes into CRLF, and leaves
+    /// a lone CR, a NUL and a last line with no LF as they are.
+    #[test]
+    fn crlf_form_adds_a_cr_before_each_bare_lf() {
+        let form = |b: &[u8]| crlf_form(b).map(|f| f.escape_ascii().to_string());
+        assert_eq!(form(b"a\nb\n").as_deref(), Some("a\\r\\nb\\r\\n"));
+        assert_eq!(form(b"a\r\nb\n").as_deref(), Some("a\\r\\nb\\r\\n"));
+        assert_eq!(form(b"a\rb\n").as_deref(), Some("a\\rb\\r\\n"));
+        assert_eq!(form(b"a\r\nb\r\n"), None);
+        assert_eq!(form(b"no newline"), None);
+    }
+
+    /// `text=auto` leaves alone a blob with a CR or a NUL, or mostly
+    /// unprintable.
+    #[test]
+    fn auto_converts_text_without_cr_or_nul() {
+        assert!(auto_converts(b"a\nb\n\ttab\n"));
+        assert!(!auto_converts(b"a\r\nb\n"));
+        assert!(!auto_converts(b"a\0b\n"));
+        assert!(!auto_converts(&[1, 2, 3, b'\n']));
+    }
 
     /// A tracked path that is not UTF-8 cannot be checked against the
     /// rules, so an outside ignore file with a pattern refuses the commit.

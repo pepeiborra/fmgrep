@@ -183,6 +183,65 @@ fn a_converted_file_records_no_commit() {
     }
 }
 
+/// A file that the commit's own `.gitattributes` converts to CRLF is the
+/// same in every checkout of the commit: the index records it. The same
+/// attribute from `info/attributes` or a global attributes file is not the
+/// commit's, and `ident` converts more than line endings.
+#[test]
+fn an_eol_attribute_of_the_commit_records_its_head() {
+    let s = Sandbox::new();
+    let checkout = |repo: &std::path::Path| {
+        std::fs::remove_file(repo.join("run.bat")).unwrap();
+        s.git(repo, &["checkout", "--", "run.bat"]);
+        assert_eq!(
+            std::fs::read(repo.join("run.bat")).unwrap(),
+            b"echo a\r\nexit\r\n"
+        );
+        assert_eq!(s.git(repo, &["status", "--porcelain"]), "");
+    };
+    let no = |index: &std::path::Path, stderr: &str, name: &str| {
+        assert_eq!(
+            note(stderr),
+            "note: the index records no served commit (run.bat differs from its blob in HEAD)",
+            "{name}"
+        );
+        unrecorded(index, stderr, name);
+    };
+    for (name, line, yes) in [
+        ("eol", "*.bat eol=crlf\n", true),
+        ("text", "*.bat text eol=crlf\n", true),
+        ("ident", "*.bat eol=crlf ident\n", false),
+    ] {
+        let repo = s.repo(name, &FILES);
+        s.write(
+            &repo,
+            &[("run.bat", "echo a\nexit\n"), (".gitattributes", line)],
+        );
+        s.commit(&repo, "attributes");
+        checkout(&repo);
+        let (index, stderr) = s.index(&repo, &format!("idx-{name}"));
+        // A git before 2.40 cannot ask the commit's attributes: it refuses.
+        if yes && s.has_check_attr_source() {
+            assert_eq!(commit_of(&index), Some(s.head(&repo)), "{name}: {stderr}");
+        } else {
+            no(&index, &stderr, name);
+        }
+    }
+    let plain = s.repo("plain", &FILES);
+    s.write(&plain, &[("run.bat", "echo a\nexit\n")]);
+    s.commit(&plain, "bat");
+    for (name, dir, rel) in [
+        ("info", &plain, ".git/info/attributes"),
+        ("global", &s.path("config"), "git/attributes"),
+    ] {
+        s.write(dir, &[(rel, "*.bat eol=crlf\n")]);
+        checkout(&plain);
+        let (index, stderr) = s.index(&plain, &format!("idx-{name}"));
+        no(&index, &stderr, name);
+        std::fs::remove_file(dir.join(rel)).unwrap();
+    }
+}
+
 /// An ignore rule that a checkout of the commit would not have: an
 /// untracked ignore file in the tree, or a pattern above it (in an
 /// `.ignore` or `.rgignore`, not a `.gitignore`), in the global excludes

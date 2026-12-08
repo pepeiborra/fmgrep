@@ -9,6 +9,7 @@
 - A PATH that is a symlink to a file or directory inside the indexed tree is searched as its target and printed under the name you typed, as in rg. This holds for a local index and through a server. It used to fail with `not in the index`, exit 2.
 - `fmgrep index --store-docs` records the served commit when the global git ignore file, `.git/info/exclude` or an `.ignore` or `.rgignore` above the checkout hides no tracked file. Any pattern there refused it. The reason now names the tracked file that is hidden.
 - A file with control bytes and no NUL byte (a protobuf, a text file starting with `%PDF-`) is indexed and found, as rg finds it. It was skipped as binary: `rg -c static` printed 4 for a 20 KB protobuf file and `fmgrep -c static` printed nothing.
+- A repository with `eol=crlf` in its own `.gitattributes` (`*.bat eol=crlf`: LF in the commit, CRLF on disk, git status clean) can now record its commit, and a clone of it merges its changes; 0.2.0 refused both.
 
 ## 0.2.0 (2026-11-25)
 

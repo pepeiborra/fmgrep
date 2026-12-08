@@ -113,6 +113,19 @@ impl Sandbox {
         self.git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
     }
 
+    /// Whether git has `check-attr --source` (git 2.40). Without it, a
+    /// commit whose conversions only its own attributes fix records no
+    /// commit, and a client cannot compare an attributes file that differs.
+    pub fn has_check_attr_source(&self) -> bool {
+        let dir = self.path("probe-source");
+        std::fs::create_dir_all(&dir).unwrap();
+        self.git(&dir, &["init", "-q"]);
+        let empty = "--source=4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        (self.git_output(&dir, &["check-attr", empty, "eol", "--", "x"]))
+            .status
+            .success()
+    }
+
     /// fmgrep in `dir`, in this sandbox's environment.
     pub fn fmgrep(&self, dir: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fmgrep"));

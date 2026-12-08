@@ -698,8 +698,8 @@ fn each_unsound_checkout_gets_the_servers_answer_and_the_reason() {
             "git converts files (core.autocrlf=input)",
         ),
         (
-            |r, c| r.s.write(c, &[(".git/info/attributes", "*.c text=auto\n")]),
-            "git converts files (the attribute text=auto applies to .hidden.c)",
+            |r, c| r.s.write(c, &[(".git/info/attributes", "*.c eol=crlf\n")]),
+            "git converts files (the attribute eol=crlf applies to .hidden.c)",
         ),
         (
             |r, _| {
@@ -778,6 +778,112 @@ fn each_unsound_checkout_gets_the_servers_answer_and_the_reason() {
     let _ = std::fs::remove_file(r.client.join(".git/info/exclude"));
     let _ = std::fs::remove_file(r.s.tmp.path().join(".ignore"));
     r.s.git(&r.client, &["config", "filter.up.smudge", "cat"]);
+    r.same("", &["-l", "printk"]);
+}
+
+/// A repository whose commit converts `*.bat` to CRLF on checkout: the blob
+/// holds LF and every checkout CRLF, so git status is clean. The client
+/// merges its changes as a local index of its checkout does, `\r` and `$`
+/// included, and refuses when `.gitattributes`, global `-text`, or
+/// `info/attributes` changes or suppresses the conversion.
+#[test]
+fn files_that_the_commit_converts_to_crlf_are_compared() {
+    let files = [
+        (".gitattributes", "*.bat eol=crlf\n"),
+        ("b.c", "printk b\n"),
+        ("run.bat", "echo printk one\nexit\n"),
+    ];
+    let checkout = |s: &Sandbox, origin: &Path| {
+        std::fs::remove_file(origin.join("run.bat")).unwrap();
+        s.git(origin, &["checkout", "--", "run.bat"]);
+    };
+    // A git before 2.40 cannot ask the commit's attributes: the index
+    // records no commit, and nothing here is compared.
+    let s = Sandbox::new();
+    if !s.has_check_attr_source() {
+        let origin = s.repo("origin", &files);
+        checkout(&s, &origin);
+        let (_, stderr) = s.index(&origin, "idx");
+        assert!(
+            stderr.contains("run.bat differs from its blob in HEAD"),
+            "{stderr}"
+        );
+        return;
+    }
+    let r = Remote::built(&[], &files, checkout);
+    assert_eq!(
+        std::fs::read(r.client.join("run.bat")).unwrap(),
+        b"echo printk one\r\nexit\r\n"
+    );
+    assert_eq!(r.s.git(&r.client, &["status", "--porcelain"]), "");
+    let all = [
+        &["printk"][..],
+        &["-e", r"\r"],
+        &["one$"],
+        &["-c", r"one\r$"],
+    ];
+    for edit in [
+        None,
+        Some("echo printk two\r\nexit\r\n"),
+        Some("echo printk three\nexit\n"),
+    ] {
+        if let Some(edit) = edit {
+            r.s.write(&r.client, &[("run.bat", edit), ("b.c", "none\n")]);
+        }
+        for args in all {
+            r.same("", args);
+        }
+    }
+    reset(&r);
+    // The commit's attributes differ here: the server's answer alone.
+    r.s.write(
+        &r.client,
+        &[(".gitattributes", "*.bat eol=crlf\n*.c eol=lf\n")],
+    );
+    let out = r.search(&r.client, &["-l", "printk"]);
+    assert_eq!(
+        stderr(&out),
+        crate::remote::ignored("git converts files (the attribute eol=crlf applies to run.bat)")
+    );
+    assert_eq!(stdout(&out), "b.c\nrun.bat\n");
+    reset(&r);
+    // A clone that holds LF where the commit has CRLF gets the server's answer.
+    let lf = |path: &str, attr: &str| {
+        std::fs::remove_file(r.client.join("run.bat")).unwrap();
+        r.s.git(&r.client, &["checkout", "--", "run.bat"]);
+        let out = r.search(&r.client, &["-c", r"\r"]);
+        let why = format!("git converts files (the attribute {attr} applies to {path})");
+        assert_eq!(stderr(&out), crate::remote::ignored(&why));
+        assert_eq!(stdout(&out), "run.bat:2\n");
+    };
+    let none = "text or eol or ident or working-tree-encoding";
+    r.s.write(&r.s.path("config"), &[("git/attributes", "*.bat -text\n")]);
+    lf("run.bat", "eol=crlf");
+    std::fs::remove_file(r.s.path("config/git/attributes")).unwrap();
+    for line in ["*.bat eol=lf\n", "*.bat -eol\n"] {
+        r.s.write(&r.client, &[(".git/info/attributes", line)]);
+        lf(".gitattributes", none);
+        assert_eq!(r.s.git(&r.client, &["status", "--porcelain"]), "");
+    }
+    std::fs::remove_file(r.client.join(".git/info/attributes")).unwrap();
+    reset(&r);
+    r.s.write(&r.client, &[(".gitattributes", "")]);
+    lf("run.bat", none);
+    r.s.commit(&r.client, "dropped");
+    lf("run.bat", none);
+}
+
+/// `text` converts nothing on checkout where the platform's line ending is
+/// LF: a repository with `* text` and LF files is compared.
+#[test]
+fn a_text_attribute_that_changes_nothing_is_compared() {
+    let r = Remote::new(&[
+        (".gitattributes", "* text\n"),
+        ("a.c", "printk a\n"),
+        ("b.c", "b\n"),
+    ]);
+    r.s.write(&r.client, &[("a.c", "none\n"), ("b.c", "printk b\n")]);
+    r.same("", &["printk"]);
     r.same("", &["-l", "printk"]);
 }
 
