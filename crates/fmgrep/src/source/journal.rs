@@ -480,6 +480,8 @@ pub fn ask(
                             ..Asked::default()
                         };
                     }
+                    // A poisoned daemon is no use: do not find it again.
+                    Err((why, _)) if w.fatal() => return fail(why, true, left_out),
                     Err(not_used) => not_used,
                 }
             }
@@ -539,7 +541,7 @@ pub fn again(root: &Path, last: Option<&Token>) -> Again {
                 paths: Some(paths),
                 why: None,
             },
-            Err((why, _)) if w.late() => Again {
+            Err((why, _)) if w.late() || w.fatal() => Again {
                 keep: true,
                 why: Some(cannot(&why)),
                 ..Again::default()
@@ -625,8 +627,12 @@ fn warm(
 ) -> Result<(Token, Vec<String>), (String, Option<Token>)> {
     match w.warm(last, root, None) {
         Ok(asked) => Ok(asked),
-        Err(why) if w.late() => Err((why, None)),
-        Err(why) => Err((why, w.mark(root).ok())),
+        Err(why) if w.late() || w.fatal() => Err((why, None)),
+        Err(why) => match w.mark(root) {
+            Ok(token) => Err((why, Some(token))),
+            Err(mark_why) if w.late() || w.fatal() => Err((mark_why, None)),
+            Err(_) => Err((why, None)),
+        },
     }
 }
 
@@ -732,6 +738,7 @@ fn look(root: &Path, of: &Of) -> Remembered {
                         };
                     }
                     Err((why, Some(token))) => return Remembered::Fresh { token, why },
+                    Err((why, None)) if w.fatal() || w.late() => return Remembered::Cannot(why),
                     Err((why, None)) => why,
                 }
             }

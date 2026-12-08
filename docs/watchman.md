@@ -64,6 +64,23 @@ search without watchman checks every file the same way.
 `fmgrep serve` without watchman exits 2 at its start and says why. Give
 it `--no-watch` or a `--store-docs` index to serve without watchman.
 
+## A poisoned watchman, or too many watches
+
+Watchman stops answering when it runs out of a resource: open files, or
+the inotify instances and watches that Linux allows a user. fmgrep asks it
+once, prints watchman's own words with what to do, checks every file, and
+does not ask again in that search:
+
+```
+warning: watchman cannot say what changed (this watchman daemon is poisoned: it hit a non-recoverable condition; run `watchman shutdown-server` once the cause is fixed); checked every file
+```
+
+On Linux, fmgrep does not ask watchman to watch a tree when it already
+holds nearly as many watches as `fs.inotify.max_user_instances` allows,
+because the next one could poison it for every tool. Remove the watches
+no other tool uses (`watchman watch-list`, `watchman watch-del`), or raise
+the limit.
+
 ## Keeping fmgrep away from watchman
 
 Set `WATCHMAN_SOCK` to a path where no daemon listens. Then fmgrep
