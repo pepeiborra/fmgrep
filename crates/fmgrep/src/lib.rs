@@ -34,53 +34,24 @@
 //! The library items serve the binary and its benchmark harness; they are
 //! not a stable API.
 
-mod automaton;
 mod base64;
 mod baseline;
-mod binary;
-mod blobs;
 mod checkout;
 mod cli;
-mod cursor;
-mod diagnostic;
-mod docs;
-mod env;
 mod events;
-mod expr;
-mod fetch;
-mod filter;
-mod fold;
-mod index;
-mod manifest;
-mod matching;
 mod merge;
 mod output;
-mod pattern;
-mod plan;
-mod probe;
-mod query;
 mod remote;
-mod served;
-mod sharded;
-mod sink;
-mod source;
-mod term;
 #[cfg(test)]
 mod tests;
-mod unified;
-mod verbose;
-mod verify;
-mod walk;
-mod wire;
 
+#[cfg(test)]
+use fmgrep_index::Stamp;
+use fmgrep_index::{
+    binary, diagnostic, expr, fetch, filter, index, manifest, matching, pattern, query, served,
+    sharded, sink, source, verbose, walk, wire,
+};
 use fmgrep_vcs as vcs;
 
 pub use cli::run;
-pub use pattern::plain_literal;
-pub use walk::{DocMeta, discover_index_meta};
-
-use term::RegexError;
-use unified::UNIFIED_SEPARATOR;
-#[cfg(test)]
-use walk::for_each_index_doc;
-use walk::{Document, Stamp};
+pub use fmgrep_index::{DocMeta, discover_index_meta, plain_literal};

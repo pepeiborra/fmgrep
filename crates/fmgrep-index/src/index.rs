@@ -85,13 +85,13 @@ pub fn run_index(req: &IndexRequest<'_>) -> Result<IndexSummary, String> {
         });
         let mut sink = create_sink(output)?;
         let cap = shard_bytes()?;
-        #[cfg(test)]
-        let hooks = crate::tests::Hooks::here();
+        #[cfg(any(test, feature = "test-support"))]
+        let hooks = crate::hooks::Hooks::here();
         // On the stream's thread, once the walk has listed the files: the
         // reads wait for the request, which has its own time limits, and
         // this thread's test hooks go with it.
         let listed = |files: usize| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             hooks.apply();
             if !req.store_docs {
                 request_watch(req.folder, files);

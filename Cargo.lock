@@ -356,6 +356,24 @@ name = "fmgrep"
 version = "0.2.0"
 dependencies = [
  "clap",
+ "fmgrep-index",
+ "fmgrep-vcs",
+ "fmgrep-watchman",
+ "grep-printer",
+ "ignore",
+ "memchr",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "fmgrep-index"
+version = "0.2.0"
+dependencies = [
  "docfm",
  "fmgrep-vcs",
  "fmgrep-watchman",

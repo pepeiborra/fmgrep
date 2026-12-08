@@ -1,0 +1,43 @@
+[package]
+name = "fmgrep-index"
+description = "The index of fmgrep: building, loading and searching a sharded FM-index of a tree"
+readme = "../../README.md"
+keywords = ["grep", "search", "fm-index", "index"]
+categories = ["text-processing"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# The thread hooks and helpers that the tests of fmgrep set and call.
+test-support = []
+
+[dependencies]
+docfm = { path = "../docfm", version = "0.2.0" }
+fmgrep-vcs = { path = "../fmgrep-vcs", version = "0.2.0" }
+fmgrep-watchman = { path = "../fmgrep-watchman", version = "0.2.0" }
+globset = { version = "0.4", default-features = false }
+grep-matcher = "0.1.9"
+grep-printer = "0.3.1"
+grep-regex = "0.1.14"
+grep-searcher = "0.1.17"
+ignore = "0.4.33"
+memchr = "2"
+memmap2 = "0.9"
+rayon = "1"
+regex = "1"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "unicode", "nfa-thompson", "dfa-build", "dfa-search"] }
+regex-syntax = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+termcolor = "1.4"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+typed-index-collections = "3.5"
+zerocopy = { version = "0.8", features = ["derive"] }
+
+[dev-dependencies]
+fmgrep-watchman = { path = "../fmgrep-watchman", version = "0.2.0", features = ["fake"] }
+tempfile = "3"

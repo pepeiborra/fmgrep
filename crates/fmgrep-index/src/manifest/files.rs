@@ -151,6 +151,8 @@ impl PartialEq for FileTable {
 impl Eq for FileTable {}
 
 impl FileTable {
+    // A table is never empty when built.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -262,6 +264,8 @@ pub struct Checked<'a> {
 }
 
 impl<'a> Checked<'a> {
+    // A table is never empty when built.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.ends.len()
     }
@@ -370,8 +374,8 @@ impl Serialize for FileTable {
 
 /// The table of `text` cut at ascending `ends`, as a manifest at
 /// `idx/manifest.bin` whose path text is damaged would give it.
-#[cfg(test)]
-pub(crate) fn damaged(ends: &[u64], text: &[u8]) -> FileTable {
+#[cfg(any(test, feature = "test-support"))]
+pub fn damaged(ends: &[u64], text: &[u8]) -> FileTable {
     let mut bytes: Vec<u8> = ends.iter().flat_map(|e| e.to_le_bytes()).collect();
     let text_at = bytes.len();
     bytes.extend_from_slice(text);

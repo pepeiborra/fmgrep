@@ -18,7 +18,6 @@ use termcolor::{Buffer, ColorSpec, WriteColor};
 
 use crate::RegexError;
 use crate::fetch::fetch_threads;
-use crate::output::path_field;
 
 /// Leading bytes rg's BOM sniffing removes before searching.
 const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
@@ -212,7 +211,7 @@ enum Printer {
 /// files of 46,000 to 97,000 matched lines. So 1,000 lines cost a file under
 /// a millisecond. Terminals keep 1,000 to 10,000 lines by default (xterm,
 /// iTerm2, tmux, GNOME Terminal); past these, colour is not what anyone reads.
-pub(crate) const COLORED_LINES: u64 = 1_000;
+pub const COLORED_LINES: u64 = 1_000;
 
 impl DocSearch {
     pub fn new(matcher: RegexMatcher, output: QueryOutput, mode: MatchMode) -> Self {
@@ -569,6 +568,17 @@ fn self_overlapping(term: &[u8]) -> bool {
 /// overlapping count already is the non-overlapping one.
 pub fn literal_counts_are_exact(term: &[u8]) -> bool {
     !term.is_empty() && !term.contains(&b'\n') && !self_overlapping(term)
+}
+
+/// `path` in rg's path colour.
+pub fn path_field(out: &mut Vec<u8>, path: &str, color: bool) {
+    if color {
+        out.extend_from_slice(b"\x1b[0m\x1b[35m");
+    }
+    out.extend_from_slice(path.as_bytes());
+    if color {
+        out.extend_from_slice(b"\x1b[0m");
+    }
 }
 
 #[cfg(test)]

@@ -148,8 +148,8 @@ pub fn load(
     let (docs, blobs) =
         tracing::info_span!("open").in_scope(|| open(index_dir, manifest, corpus_root, ask))?;
     let (files, docs_ref) = (&manifest.files, &docs);
-    #[cfg(test)]
-    let hooks = crate::tests::Hooks::here();
+    #[cfg(any(test, feature = "test-support"))]
+    let hooks = crate::hooks::Hooks::here();
     let load_id = load.id();
     // Plain threads: fixed blocking passes that overlap the load.
     let (index, fresh, wait, found) = std::thread::scope(|scope| {
@@ -157,7 +157,7 @@ pub fn load(
             // A new thread is in no span: name the parent.
             let check = tracing::info_span!(parent: load_id, "check");
             let _span = check.enter();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             hooks.apply();
             let mut found = Vec::new();
             let fresh = check_changes(scope, &check, docs_ref, files, checked, &mut found);
@@ -267,7 +267,7 @@ pub fn listed(root: &Path, files: &[String]) -> Result<(DocfmIndex, Loaded), Str
 }
 
 /// [`load`], [`note_stale`], then [`answer`]; what they leave out is dropped.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn run_query(req: &QueryRequest<'_>, sink: &mut dyn MatchSink) -> Result<OutputReport, String> {
     let mut left_out = Vec::new();
     let (index, mut loaded) = load(
