@@ -205,6 +205,36 @@ impl FileTable {
         Ok(Checked { text, ends })
     }
 
+    /// The paths of `range`, checked as [`Self::checked`] checks them all,
+    /// but over their bytes only: one UTF-8 pass over the contiguous text of
+    /// the range, then one boundary check of each end. Ids past the last
+    /// path are ignored.
+    pub fn check_range(&self, range: Range<usize>) -> Result<(), String> {
+        let range = range.start.min(self.len)..range.end.min(self.len);
+        if range.is_empty() {
+            return Ok(());
+        }
+        let ends = self.ends();
+        let at = |id: usize| usize::try_from(ends[id].get()).ok();
+        let lo = match range.start {
+            0 => Some(0),
+            first => at(first - 1),
+        };
+        let bytes = lo
+            .zip(at(range.end - 1))
+            .and_then(|(lo, hi)| self.text().get(lo..hi).map(|bytes| (lo, bytes)));
+        let not_utf8 = || self.refusal("holds a path that is not UTF-8");
+        let (lo, bytes) = bytes.ok_or_else(not_utf8)?;
+        let text = std::str::from_utf8(bytes).map_err(|_| not_utf8())?;
+        match range
+            .clone()
+            .find(|&id| at(id).is_none_or(|end| !text.is_char_boundary(end.wrapping_sub(lo))))
+        {
+            Some(id) => Err(self.refusal(&format!("cuts path {id} inside a character"))),
+            None => Ok(()),
+        }
+    }
+
     /// The first id in `range` whose path fails `pred`, as
     /// [`slice::partition_point`]; a path read on the way is checked.
     pub fn partition_point(
@@ -392,6 +422,35 @@ mod tests {
     }
 
     use super::damaged as raw_table;
+
+    #[test]
+    fn a_range_is_checked_as_the_whole_table_is() {
+        let ok = table(&["a", "é/ü", "😀", "z"]);
+        assert_eq!(ok.check_range(0..4), Ok(()));
+        assert_eq!(ok.check_range(2..9), Ok(()));
+        assert_eq!(ok.check_range(3..3), Ok(()));
+        // "a", then "\xFF", then "z".
+        let bad = raw_table(&[1, 2, 3], b"a\xFFz");
+        assert_eq!(bad.check_range(0..1), Ok(()));
+        assert_eq!(bad.check_range(2..3), Ok(()));
+        for range in [0..3, 1..2, 1..3, 0..2] {
+            assert_eq!(bad.check_range(range), Err(NOT_UTF8.to_owned()));
+        }
+        // "é" is cut between its bytes: the text is UTF-8, the ends are not.
+        let cut = raw_table(&[1, 2, 3], b"\xC3\xA9z");
+        assert_eq!(cut.check_range(0..1), Err(NOT_UTF8.to_owned()));
+        assert_eq!(cut.check_range(1..2), Err(NOT_UTF8.to_owned()));
+        assert_eq!(cut.check_range(2..3), Ok(()));
+        let inner = raw_table(&[1, 2, 3], "aé".as_bytes());
+        assert_eq!(
+            inner
+                .check_range(0..3)
+                .err()
+                .as_deref()
+                .map(|e| e.contains("cuts path 1")),
+            Some(true)
+        );
+    }
 
     #[test]
     fn paths_read_back_by_id() {

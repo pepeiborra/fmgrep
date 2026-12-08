@@ -479,14 +479,14 @@ fn the_no_files_check_visits_only_covered_ids_and_includes_added_files() {
         checked.borrow_mut().push(id);
         id == 2
     };
-    assert_eq!(scoped(&[]).excludes_all(&paths, gone), Ok(false));
+    assert_eq!(scoped(&[]).excludes_all(&paths, false, gone), Ok(false));
     assert_eq!(checked.into_inner(), [2, 3]);
 
     let added = scoped(&["/fresh.added"]);
-    assert_eq!(added.excludes_all(&paths, |_| false), Ok(false));
-    assert_eq!(added.excludes_all(&paths, |id| id == 7), Ok(true));
+    assert_eq!(added.excludes_all(&paths, false, |_| false), Ok(false));
+    assert_eq!(added.excludes_all(&paths, false, |id| id == 7), Ok(true));
     assert_eq!(
-        scoped(&["*.txt"]).excludes_all(&paths, |id| id < 4),
+        scoped(&["*.txt"]).excludes_all(&paths, false, |id| id < 4),
         Ok(true)
     );
 }
@@ -500,11 +500,11 @@ fn an_added_doc_in_scope_is_a_file_searched_when_the_covered_ids_are_gone() {
     let scoped = || from("/r/p", &[], &[("p", "")]);
     // Ids 1 and 2 are covered; 4 is the added doc in scope, 5 the other.
     assert_eq!(
-        scoped().excludes_all(&paths, |id| id < 3 || id == 5),
+        scoped().excludes_all(&paths, true, |id| id < 3 || id == 5),
         Ok(false)
     );
     assert_eq!(
-        scoped().excludes_all(&paths, |id| id != 0 && id != 3),
+        scoped().excludes_all(&paths, true, |id| id != 0 && id != 3),
         Ok(true)
     );
 }
@@ -609,13 +609,123 @@ fn a_cover_follows_the_path_the_globs_see() {
     assert_eq!(at("/r/sub", &[], &[("sub", "")]), Some(vec![(6, 9)]));
 }
 
+/// The ids of `paths` as a table, with the first byte of path `bad` damaged.
+fn damaged_at(paths: &[&str], bad: usize) -> FileTable {
+    let (mut ends, mut text) = (Vec::new(), Vec::new());
+    for (id, p) in paths.iter().enumerate() {
+        let at = text.len();
+        text.extend_from_slice(p.as_bytes());
+        if id == bad {
+            text[at] = 0xFF;
+        }
+        ends.push(text.len() as u64);
+    }
+    crate::manifest::damaged(&ends, &text)
+}
+
+const WHY_DAMAGED: &str = "error: idx/manifest.bin holds a path that is not UTF-8; re-run `index`";
+
+/// After a miss, a search that nothing has checked the manifest for refuses
+/// a damaged path of its cover, wherever the binary searches of the cover
+/// did not look; a path outside the cover is not read. A checked search
+/// (a server) does not repeat the check.
+#[test]
+fn a_miss_checks_the_paths_of_the_cover() {
+    let names = [
+        "a", "a2", "a3", "sub/1", "sub/2", "sub/3", "sub/4", "sub/5", "sub/6", "z", "z2", "z3",
+    ];
+    let sub = || from("/r/sub", &[], &[("sub", "")]);
+    let gone = |_| true;
+    let (mut inside, mut outside) = (0, 0);
+    for bad in 0..names.len() {
+        let files = damaged_at(&names, bad);
+        let paths = crate::fetch::Paths::of(&files, &[]);
+        if sub().cover(&files).is_err() {
+            continue; // A probe read the damage: the cover stops.
+        }
+        assert_eq!(
+            sub().cover(&files),
+            Ok(Some(std::iter::once(3..9).collect())),
+            "{bad}"
+        );
+        let (checked, unchecked) = (
+            sub().excludes_all(&paths, true, gone),
+            sub().excludes_all(&paths, false, gone),
+        );
+        assert_eq!(unchecked, Ok(true), "{bad}");
+        match (3..9).contains(&bad) {
+            true => {
+                inside += 1;
+                assert_eq!(checked, Err(WHY_DAMAGED.to_owned()), "{bad}");
+            }
+            false => {
+                outside += 1;
+                assert_eq!(checked, Ok(true), "{bad}");
+            }
+        }
+    }
+    assert!(inside >= 2 && outside >= 1, "{inside} {outside}");
+}
+
+/// A PATH that names a folder keeps the check: whether a damaged path of
+/// the folder is refused does not depend on how the folder is spelled.
+#[test]
+fn a_miss_with_a_path_checks_the_paths_of_its_cover() {
+    let names = [
+        "a", "a2", "a3", "sub/1", "sub/2", "sub/3", "sub/4", "sub/5", "sub/6", "z", "z2", "z3",
+    ];
+    let (mut inside, mut outside) = (0, 0);
+    for bad in 0..names.len() {
+        let files = damaged_at(&names, bad);
+        let paths = crate::fetch::Paths::of(&files, &[]);
+        let sub = || filter(&[], &[], false, &["sub"]);
+        if sub().cover(&files).is_err() {
+            continue; // A probe read the damage: the cover stops.
+        }
+        let checked = sub().excludes_all(&paths, true, |_| true);
+        assert_eq!(
+            sub().excludes_all(&paths, false, |_| true),
+            Ok(false),
+            "{bad}"
+        );
+        if (3..9).contains(&bad) {
+            inside += 1;
+            assert_eq!(checked, Err(WHY_DAMAGED.to_owned()), "{bad}");
+        } else {
+            outside += 1;
+            assert_eq!(checked, Ok(false), "{bad}");
+        }
+    }
+    assert!(inside >= 2 && outside >= 1, "{inside} {outside}");
+}
+
+/// From the root the cover is every id: a miss does not check the whole
+/// table up front, only the paths its walk reads.
+#[test]
+fn a_miss_from_the_root_reads_only_the_paths_it_walks() {
+    let names = ["a", "b", "c"];
+    let root = || from("/r", &[], &[("", "")]);
+    let files = damaged_at(&names, 1);
+    let paths = crate::fetch::Paths::of(&files, &[]);
+    assert_eq!(root().excludes_all(&paths, true, |_| true), Ok(true));
+    let glob = || from("/r", &["*.rs"], &[("", "")]);
+    assert_eq!(
+        glob().excludes_all(&paths, true, |_| false),
+        Err(WHY_DAMAGED.to_owned())
+    );
+    let files = table(&names);
+    let paths = crate::fetch::Paths::of(&files, &[]);
+    assert_eq!(root().excludes_all(&paths, true, |_| true), Ok(true));
+    assert_eq!(root().excludes_all(&paths, true, |id| id == 0), Ok(false));
+}
+
 /// A path that cannot be read stops the filter that reads it, in the
 /// manifest's words: it is never counted as excluded.
 #[test]
 fn a_damaged_path_stops_the_filter() {
     // "a.txt", "sub/\xFF.txt", "sub/c.txt".
     let files = crate::manifest::damaged(&[5, 14, 23], b"a.txtsub/\xFF.txtsub/c.txt");
-    let why = "error: idx/manifest.bin holds a path that is not UTF-8; re-run `index`";
+    let why = WHY_DAMAGED;
     let paths = crate::fetch::Paths::of(&files, &[]);
     let txt = filter(&["*.txt"], &[], false, &[]);
     // Each binary search of the cover reads path 1 first.
@@ -633,5 +743,8 @@ fn a_damaged_path_stops_the_filter() {
     let kept: Vec<usize> = txt.kept(&paths, 0..3, &mut failed).collect();
     assert_eq!((kept, failed.as_deref()), (vec![0], Some(why)));
     let rs = filter(&["*.rs"], &[], false, &[]);
-    assert_eq!(rs.excludes_all(&paths, |_| false), Err(why.to_owned()));
+    assert_eq!(
+        rs.excludes_all(&paths, true, |_| false),
+        Err(why.to_owned())
+    );
 }
