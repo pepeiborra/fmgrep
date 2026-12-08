@@ -508,14 +508,23 @@ type of the filesystem is not read.
 ## Shards
 
 Documents are cut into shards greedily, whole documents only, in id order.
-Each non-empty document costs its length plus one NUL separator. A shard
-closes when the next document would take it past `FMGREP_SHARD_BYTES`
-(default 100 MiB), and a document over the cap forms its own shard. Empty
-documents index nothing and belong to whichever shard spans them. Labels
-are `shard-%08d-%08d.bin`, over the id range `start..end`. A search
-re-derives the plan from the labels and `doc_lens`, never from the
-environment. A shard text over 2^31-1 bytes (docfm's bound) is refused
-before construction.
+Each document costs its length plus one NUL separator, an empty file as
+well: it is a document of no bytes, so a shard's documents are numbered
+as the ids of its range. A shard closes when the next document would take
+it past `FMGREP_SHARD_BYTES` (default 100 MiB), and a document over the
+cap forms its own shard. Labels are `shard-%08d-%08d.bin`, over the id
+range `start..end`. A search re-derives the plan from the labels and the
+number of documents, never from the environment. A shard text over 2^31-1
+bytes (docfm's bound) is refused before construction. A shard that
+indexes another number of documents than its label says, as a 0.2.0 shard
+does when the index holds an empty file, is refused, and the error says
+to re-run `fmgrep index`.
+
+A search opens the shards that hold the files it keeps: all of them from
+the root, otherwise those of the folders of the PATHs, the cwd and a
+glob's literal folder prefix (a glob with none opens every shard). A
+damaged shard it leaves closed does not fail it. `fmgrep serve` and
+`fmgrep status --verify` open every shard.
 
 ## blobs.shard
 

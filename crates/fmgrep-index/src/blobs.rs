@@ -154,8 +154,11 @@ impl AsRef<[u8]> for Blob {
 }
 
 /// Maps [`BLOBS_SHARD`] once, with default read-ahead: one [`Blob`] per
-/// slot. An empty file maps nothing.
-pub fn map_slots(blobs: &BlobSlots<'_>) -> Result<Vec<Blob>, String> {
+/// slot of `slots`, in that order. No slot, or an empty file, maps nothing.
+pub fn map_slots(blobs: &BlobSlots<'_>, slots: &[usize]) -> Result<Vec<Blob>, String> {
+    if slots.is_empty() {
+        return Ok(Vec::new());
+    }
     let total = blobs.offsets[blobs.labels.len()];
     let map = if total == 0 {
         None
@@ -168,8 +171,9 @@ pub fn map_slots(blobs: &BlobSlots<'_>) -> Result<Vec<Blob>, String> {
             .map_err(|e| blobs.io_err(e))?;
         Some(Arc::new(map))
     };
-    Ok((0..blobs.labels.len())
-        .map(|slot| {
+    Ok(slots
+        .iter()
+        .map(|&slot| {
             let range = blobs.offsets[slot] as usize..blobs.offsets[slot + 1] as usize;
             match &map {
                 Some(map) => Blob::Mapped {
@@ -228,17 +232,23 @@ mod tests {
         let slots: [&[u8]; 4] = [b"aa", b"", &big, b"c"];
         let (labels, lens) = sink(tmp.path(), &slots);
         let blobs = BlobSlots::open(tmp.path(), &labels, &lens).unwrap();
-        let mapped: Vec<Vec<u8>> = map_slots(&blobs)
+        let mapped: Vec<Vec<u8>> = map_slots(&blobs, &[0, 1, 2, 3])
             .unwrap()
             .into_iter()
             .map(|b| b.to_vec())
             .collect();
         assert_eq!(mapped, slots.map(<[u8]>::to_vec));
 
+        // Only the slots asked for are mapped, in the order asked.
+        let some = map_slots(&blobs, &[3, 0]).unwrap();
+        let some: Vec<Vec<u8>> = some.into_iter().map(|b| b.to_vec()).collect();
+        assert_eq!(some, [b"c".to_vec(), b"aa".to_vec()]);
+        assert!(map_slots(&blobs, &[]).unwrap().is_empty());
+
         let empty = tempfile::tempdir().unwrap();
         let (labels, lens) = sink(empty.path(), &[b""]);
         let blobs = BlobSlots::open(empty.path(), &labels, &lens).unwrap();
-        let mapped = map_slots(&blobs).unwrap();
+        let mapped = map_slots(&blobs, &[0]).unwrap();
         assert!(matches!(&mapped[..], [b] if b.is_empty()));
     }
 

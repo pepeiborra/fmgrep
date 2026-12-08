@@ -383,7 +383,7 @@ fn load_index(dir: &Path) -> Result<LoadedIndex, String> {
     let manifest = read_manifest(dir)?;
     let docs = read_docs(dir, &manifest)?;
     let slots = crate::blobs::BlobSlots::open(dir, &manifest.blobs, &manifest.blob_lens)?;
-    let blobs = crate::blobs::map_slots(&slots)?
+    let blobs = crate::blobs::map_slots(&slots, &(0..manifest.blobs.len()).collect::<Vec<_>>())?
         .into_iter()
         .map(|b| b.to_vec())
         .collect();

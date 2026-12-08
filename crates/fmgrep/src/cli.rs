@@ -644,14 +644,19 @@ fn local(
     let mut state = None;
     let report = render(&p, json, out, |sink| {
         let mut left_out = Vec::new();
-        let loaded = load(
-            req.index_dir,
-            req.manifest,
-            req.corpus_root,
-            Ask::Load,
-            None,
-            &mut left_out,
-        );
+        // Only the shards of the files this search keeps are opened.
+        let cover = req.cover();
+        let loaded = cover.and_then(|cover| {
+            load(
+                req.index_dir,
+                req.manifest,
+                req.corpus_root,
+                Ask::Load,
+                None,
+                cover.as_deref(),
+                &mut left_out,
+            )
+        });
         print_diagnostics(std::mem::take(&mut left_out));
         let (index, loaded) = state.insert(loaded?);
         loaded.note_stale(&req.manifest.files);

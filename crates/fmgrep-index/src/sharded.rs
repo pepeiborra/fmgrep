@@ -36,9 +36,10 @@ fn literal_term(term: &[u8]) -> Option<&[u8]> {
     (!term.is_empty() && !term.contains(&UNIFIED_SEPARATOR)).then_some(term)
 }
 
-/// `Err` for a shard over docfm's text limit, before any of its bytes are
-/// read: it would otherwise fail deep inside the build.
-fn over_limit(cut: &Cut, max: u64) -> Result<(), String> {
+/// The text bytes of a shard, or `Err` if they are over docfm's limit,
+/// before any of its bytes are read: it would otherwise fail deep inside the
+/// build.
+fn shard_size(cut: &Cut, max: u64) -> Result<u64, String> {
     let bytes = shard_text_bytes(&cut.lens);
     if bytes > max {
         return Err(format!(
@@ -47,27 +48,27 @@ fn over_limit(cut: &Cut, max: u64) -> Result<(), String> {
             shard_label(&cut.docs),
         ));
     }
-    Ok(())
+    Ok(bytes)
 }
 
 /// One shard: its documents, its text, its structure, its self-check. The
 /// documents are dropped before construction.
-fn build_one(cut: &Cut, docs: Cow<'_, [Document]>) -> Shard {
+fn build_one(cut: &Cut, docs: Cow<'_, [Document]>, text_len: u64) -> Shard {
     // A separator byte in a document would make hits unattributable and
     // poison its whole shard.
     if let Some(d) = docs.iter().find(|d| d.bytes.contains(&UNIFIED_SEPARATOR)) {
         refuse(format!("doc {:?} contains separator byte 0x00", d.path));
     }
-    let meta = ShardMeta::new(cut.docs.clone(), &cut.lens);
-    let mut text = Vec::with_capacity(meta.text_len);
-    for d in docs.iter().filter(|d| !d.bytes.is_empty()) {
+    let meta = ShardMeta {
+        docs: cut.docs.clone(),
+    };
+    let mut text = Vec::with_capacity(text_len as usize);
+    for d in docs.iter() {
         text.extend_from_slice(&d.bytes);
         text.push(UNIFIED_SEPARATOR);
     }
     // Sampled before the documents go, so the check outlives them.
-    let kept: Vec<&Document> = docs.iter().filter(|d| !d.bytes.is_empty()).collect();
-    let probes = sample_probes(&kept);
-    drop(kept);
+    let probes = sample_probes(&docs);
     drop(docs);
     // `text` moves into the structure: no shard text stays live.
     let built = docfm::FmIndex::build(text).unwrap_or_else(|e| refuse(e.to_string()));
@@ -76,10 +77,14 @@ fn build_one(cut: &Cut, docs: Cow<'_, [Document]>) -> Shard {
     let structure = meta.admit(structure).unwrap_or_else(|e| refuse(e));
     let count = |term: &[u8]| structure.cursor().extend_front(term).count();
     let locate = |term: &[u8], visit: &mut dyn FnMut(usize)| structure.locate(term, visit);
-    if !self_check(&count, &locate, meta.kept.len(), &probes) {
+    if !self_check(&count, &locate, meta.docs.len(), &probes) {
         refuse("locate self-check failed".to_string());
     }
-    Shard { structure, meta }
+    Shard {
+        structure,
+        meta,
+        text_len,
+    }
 }
 
 /// µs per occurrence locating `rows` rows of `shard`'s commonest capital, in
@@ -126,8 +131,8 @@ fn build_each<'d>(
     emit: &mut dyn FnMut(usize, Shard) -> Result<(), String>,
 ) -> Result<(), String> {
     let build = |cut: &Cut| {
-        over_limit(cut, docfm::MAX_TEXT_BYTES)?;
-        Ok(build_one(cut, read(cut)?))
+        let text_len = shard_size(cut, docfm::MAX_TEXT_BYTES)?;
+        Ok(build_one(cut, read(cut)?, text_len))
     };
     build_shards(cuts, cap, window, &build, emit)
 }
@@ -243,31 +248,41 @@ impl DocfmIndex {
             window,
             &|cut| cuts.read(cut).map(Cow::Owned),
             &mut |_slot, shard| {
-                index_size_bytes += shard.meta.size_bytes(&shard.structure, store_docs);
+                index_size_bytes += shard.size_bytes(store_docs);
                 sink.write_slot(|out| encode_shard(&shard.structure, &shard.meta.docs, out))
             },
         )?;
         Ok(index_size_bytes)
     }
 
-    /// Map every shard of the persisted slots, re-deriving the plan from the
-    /// labels and `doc_lens`. `blobs.shard` must not change while loaded.
+    /// Check the labels against the `num_docs` documents, then open the
+    /// shards of the persisted slots that overlap `within` (every shard
+    /// without it), re-deriving the plan from the labels. The index answers
+    /// for `within` only: its queries must stay inside it. `blobs.shard`
+    /// must not change while loaded.
     ///
     /// Each shard is checked on its own, so all are checked at once; the
     /// error is the lowest failing slot's, as a pass in slot order finds it.
-    pub fn load(blobs: &BlobSlots<'_>, doc_lens: &[u64]) -> Result<Self, String> {
-        let plan = plan_from_labels(labels_of(blobs), doc_lens.len(), doc_lens)?;
-        let checked: Vec<Result<(ShardMeta, Structure), String>> = plan
+    pub fn load(
+        blobs: &BlobSlots<'_>,
+        num_docs: usize,
+        within: Option<&[Range<usize>]>,
+    ) -> Result<Self, String> {
+        let plan = plan_from_labels(labels_of(blobs), num_docs)?;
+        let open: Vec<(usize, ShardMeta)> = (plan.into_iter().enumerate())
+            .map(|(slot, docs)| (slot, ShardMeta { docs }))
+            .filter(|(_, meta)| within.is_none_or(|w| meta.overlaps(w)))
+            .collect();
+        let slots: Vec<usize> = open.iter().map(|&(slot, _)| slot).collect();
+        let checked: Vec<Result<(ShardMeta, Structure), String>> = open
             .into_par_iter()
-            .zip(map_slots(blobs)?)
-            .enumerate()
-            .map(|(slot, (range, blob))| {
-                let meta = ShardMeta::new(range.clone(), &doc_lens[range]);
+            .zip(map_slots(blobs, &slots)?)
+            .map(|((slot, meta), blob)| {
                 let structure =
                     docfm::FmIndex::view(blob).map_err(|e| format!("shard slot {slot}: {e}"))?;
                 let structure = meta
                     .admit(structure)
-                    .map_err(|e| format!("shard slot {slot}: {e}; refusing a tampered index"))?;
+                    .map_err(|e| format!("shard slot {slot}: {e}"))?;
                 Ok((meta, structure))
             })
             .collect();
@@ -277,7 +292,7 @@ impl DocfmIndex {
         Ok(Self {
             metas,
             shards,
-            total_docs: doc_lens.len(),
+            total_docs: num_docs,
         })
     }
 
@@ -520,11 +535,7 @@ impl DocfmIndex {
 
     /// The files layout's size accounting.
     fn index_size_bytes(&self) -> u64 {
-        self.shards
-            .iter()
-            .zip(&self.metas)
-            .map(|(s, m)| m.size_bytes(s, false))
-            .sum()
+        self.shards.iter().map(|s| s.heap_bytes()).sum()
     }
 
     /// Slot count this index persists.

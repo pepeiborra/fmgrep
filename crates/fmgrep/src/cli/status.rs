@@ -44,7 +44,7 @@ pub fn check(
 ) -> Result<Facts, String> {
     let (mut docs, blobs) = query::open(index_dir, manifest, root, Ask::Load)?;
     if verify {
-        DocfmIndex::load(&blobs, &manifest.doc_lens)
+        DocfmIndex::load(&blobs, manifest.num_docs, None)
             .and_then(|index| index.verify())
             .map_err(|e| format!("error: {e}"))?;
     }

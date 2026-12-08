@@ -5,6 +5,7 @@
 ### Breaking changes
 
 - `fmgrep trust` is a command: search for the word with `fmgrep -- trust`.
+- An index of 0.2.0 that holds an empty file is refused, and the error says to re-run `fmgrep index`: a shard now indexes each empty file as a document. Run `fmgrep index` again; an index with no empty file reads as before.
 
 ### New
 
@@ -34,6 +35,8 @@
 
 - A search through a server from a checkout whose changed files match nothing prints the server's output as it comes, as for a clean checkout, instead of one frame per file. The request has a new field `render_corpus` ([docs/protocol.md](docs/protocol.md)) that adds the client's files and bytes to `--stats`.
 
+- A search from a subdirectory, or with PATHs or globs, opens only the shards that hold the files it keeps. A server and `fmgrep status --verify` open every shard. 0.2.0 opened them all.
+
 - A search with a local index leaves the unmapping of the index to the process exit, and finds the index once. `FMGREP_VERBOSE` no longer shows the `locate` and `drop` rows ([docs/tuning.md](docs/tuning.md#spans)).
 
 - For `docfm` users: `FmIndex::locate`, `Cursor::locate`, `Cursor::locate_all` and `Cursor::locate_stats` return a `Result`. A blob that is damaged where a locate reads fails it with `Error::Corrupt`, where 0.2.0 panicked with `corrupt docfm index`.
@@ -42,6 +45,7 @@
 
 ### Fixed
 
+- `fmgrep index` of a tree of only empty files indexes it; it panicked (exit 101). A search of it finds nothing, exit 1.
 - `--stats` works with `-c`, `--count-matches` and `-l`, and prints rg's block after their lines. It was refused with exit 2.
 - A search with a PATH now works on a `--store-docs` index kept outside its tree (`fmgrep index --store-docs --output IDX`), from a git checkout of the indexed commit. It used to fail with `a PATH needs the indexed tree`. Without a recorded commit, the error says to filter with `-g`.
 - A PATH that is a symlink to a file or directory inside the indexed tree is searched as its target and printed under the name you typed, as in rg. This holds for a local index and through a server. It used to fail with `not in the index`, exit 2.

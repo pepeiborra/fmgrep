@@ -632,6 +632,7 @@ fn a_folded_leaf_is_counted_and_the_plan_names_it() {
         None,
         crate::fetch::Ask::Load,
         None,
+        None,
         &mut Vec::new(),
     )
     .unwrap();
@@ -1164,6 +1165,7 @@ fn answers(
         None,
         crate::fetch::Ask::Load,
         None,
+        None,
         &mut Vec::new(),
     )
     .unwrap();
@@ -1284,6 +1286,7 @@ fn a_sampled_file_that_cannot_be_read_is_reported_by_the_measure() {
         &manifest,
         None,
         crate::fetch::Ask::Load,
+        None,
         None,
         &mut Vec::new(),
     )

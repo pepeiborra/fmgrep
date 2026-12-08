@@ -128,9 +128,9 @@ fn files_index_writes_blobs_stamps_walk_and_manifest_only() {
     assert_eq!(manifest.corpus_root.as_deref(), canonical.to_str());
     assert_eq!(manifest.num_bytes, 12);
     // The document copy is the only size difference: 12 bytes plus one
-    // separator.
+    // separator, and the separator of the empty file.
     let stored = index_it(&folder, &tmp.path().join("stored"), true);
-    assert_eq!(stored.index_size_bytes, summary.index_size_bytes + 13);
+    assert_eq!(stored.index_size_bytes, summary.index_size_bytes + 14);
     let stamps = std::fs::read(output.join(crate::source::DOCS_STAMPS)).unwrap();
     assert_eq!(stamps.len(), 16);
     let mtime = crate::Stamp::of(&std::fs::metadata(folder.join("a.c")).unwrap()).mtime_ns;

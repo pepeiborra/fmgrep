@@ -394,7 +394,6 @@ dependencies = [
  "tempfile",
  "termcolor",
  "tracing",
- "typed-index-collections",
  "zerocopy",
 ]
 
