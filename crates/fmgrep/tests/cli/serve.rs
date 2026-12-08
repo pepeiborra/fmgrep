@@ -277,7 +277,12 @@ fn a_client_ignores_local_indexes() {
     let before = std::fs::read(&manifest).unwrap();
     assert_eq!(files(&other, &[]), want);
     assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    // Without --log-queries, a --stats query and an invalid request print
+    // nothing either.
+    ok(&["--server", &addr, "--stats", "printk"]);
+    raw(&addr, serde_json::json!({"bogus": 1}));
     shutdown(&mut server, &addr);
+    assert_eq!(served_stderr(&mut server), "");
 }
 
 /// A `.fmgrep` copied away from its tree, or without `docs.stamps`, is not served.
@@ -878,4 +883,138 @@ fn server_paths_print_from_the_served_root_as_in_v020() {
         shutdown(&mut server, &addr);
         std::fs::remove_dir_all(&index).unwrap();
     }
+}
+
+/// One raw `query` to the server at `addr`: its response line, parsed.
+fn raw(addr: &str, params: serde_json::Value) -> serde_json::Value {
+    use std::io::Write;
+    let request =
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "query", "params": params});
+    let mut conn = std::net::TcpStream::connect(addr).unwrap();
+    writeln!(conn, "{request}").unwrap();
+    let mut line = String::new();
+    BufReader::new(conn).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+/// The number before `name` in a `--stats` block.
+fn stat(block: &str, name: &str) -> u64 {
+    let mut numbered = block.lines().filter_map(|l| l.split_once(' '));
+    let (n, _) = numbered.find(|(_, rest)| *rest == name).unwrap();
+    n.parse().unwrap()
+}
+
+#[test]
+fn log_queries_prints_one_json_line_per_request() {
+    let (_tmp, docs) = stage();
+    let index = do_index(&docs, false).display().to_string();
+    let mut server = Server::spawn(&["serve", &index, "--no-watch", "--log-queries"]);
+    let addr = server.addr();
+    assert!(run(&["status", "--server", &addr]).status.success());
+    let stats_outs: Vec<String> = [
+        &["--stats", "printk"][..],
+        &["--stats", "-c", "printk"],
+        &["--stats", "-l", "printk"],
+    ]
+    .into_iter()
+    .map(|a| String::from_utf8_lossy(&ok(&[&["--server", &addr], a].concat()).stdout).into_owned())
+    .collect();
+    let json: serde_json::Value =
+        serde_json::from_str(&client(&addr, &["--json", "printk"])).unwrap();
+    assert_eq!(client(&addr, &["missing"]), "");
+    let mut pinned = serde_json::json!({"terms": ["x"], "commit": "0".repeat(40), "mode": "files", "stream": true});
+    let wrong = raw(&addr, pinned.clone());
+    pinned["skip"] = serde_json::json!(["a", "b"]);
+    let bogus = raw(&addr, serde_json::json!({"bogus": 1}));
+    raw(&addr, pinned);
+    raw(&addr, serde_json::json!({"terms": ["a\"b\nc\u{1}\\"]}));
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| ok(&["--server", &addr, "printk"]));
+        }
+    });
+    shutdown(&mut server, &addr);
+    let err = served_stderr(&mut server);
+    let mut lines: Vec<serde_json::Value> = (err.lines())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect();
+    // One line per request, in order; each client asks for the status first.
+    let mut seen = false;
+    lines.retain(|l| l["method"] != "status" || !std::mem::replace(&mut seen, true));
+    let methods: Vec<&str> = lines
+        .iter()
+        .map(|l| l["method"].as_str().unwrap())
+        .collect();
+    let want = [
+        "status", "query", "query", "query", "query", "query", "query", "query", "query", "query",
+        "query", "query", "shutdown",
+    ];
+    assert_eq!(methods, want, "{err}");
+    let ts = regex::Regex::new(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$").unwrap();
+    for l in &lines {
+        assert!(l["peer"].as_str().unwrap().starts_with("127.0.0.1:"), "{l}");
+        assert!(ts.is_match(l["ts"].as_str().unwrap()), "{l}");
+        assert!(l["bytes_sent"].as_u64().unwrap() > 0, "{l}");
+        assert!(l["total_us"].as_u64() >= l["search_us"].as_u64(), "{l}");
+    }
+    // `--stats`, `--stats -c`, `--stats -l`: the client's block and the line agree.
+    for (q, stats) in lines[1..=3].iter().zip(&stats_outs) {
+        assert_eq!(q["outcome"], "ok");
+        assert_eq!(q["query"]["terms"][0], "printk");
+        for (name, field) in [
+            ("matches", "matches"),
+            ("matched lines", "matched_lines"),
+            ("files contained matches", "files_with_matches"),
+            ("files searched", "files_searched"),
+            ("bytes searched", "bytes_searched"),
+        ] {
+            assert_eq!(q[field], stat(stats, name), "{field}: {q}");
+        }
+    }
+    // `--json printk`: the report's own numbers.
+    let (q, report) = (&lines[4], &json["queries"][0]);
+    assert_eq!(
+        (&q["matches"], &q["files_with_matches"]),
+        (&report["total_matches"], &report["docs_matched"])
+    );
+    assert!(q.get("matched_lines").is_none() && q.get("files_searched").is_none());
+    // No match: ok, with zeros. A refused query and an invalid one carry the
+    // client's error and no counts; a skip list is logged as its length.
+    assert_eq!(lines[5]["matches"], 0);
+    assert_eq!(
+        lines[6]["error"],
+        serde_json::json!({"code": -32001, "message": wrong["error"]["message"]})
+    );
+    assert_eq!(lines[6]["query"]["commit"], "0".repeat(40));
+    assert!(lines[6].get("matches").is_none(), "{}", lines[6]);
+    assert_eq!(
+        lines[7]["error"],
+        serde_json::json!({"code": -32602, "message": bogus["error"]["message"]})
+    );
+    assert_eq!(lines[7]["query"], serde_json::json!({"bogus": 1}));
+    assert_eq!(lines[8]["query"]["skip"], 2);
+    assert_eq!(lines[9]["query"]["terms"][0], "a\"b\nc\u{1}\\");
+}
+
+#[test]
+fn log_queries_notes_a_client_that_hung_up() {
+    use std::io::Write;
+    let (_tmp, docs) = stage();
+    std::fs::write(docs.join("big.txt"), "printk\n".repeat(400_000)).unwrap();
+    let index = do_index(&docs, false).display().to_string();
+    let mut server = Server::spawn(&["serve", &index, "--no-watch", "--log-queries"]);
+    let addr = server.addr();
+    let mut conn = std::net::TcpStream::connect(&addr).unwrap();
+    let request = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "query", "params": {"terms": ["printk"], "mode": "lines", "stream": true}});
+    writeln!(conn, "{request}").unwrap();
+    conn.read_exact(&mut [0; 100]).unwrap();
+    drop(conn);
+    shutdown(&mut server, &addr);
+    let err = served_stderr(&mut server);
+    let hung_up = (err.lines())
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|l| l["method"] == "query")
+        .unwrap();
+    assert_eq!(hung_up["outcome"], "error", "{err}");
+    assert!(hung_up["error"].get("code").is_none(), "{err}");
 }

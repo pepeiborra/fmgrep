@@ -46,6 +46,7 @@ fn serve(a: &ServeArgs, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<
         corpus_root: root_of(&found, &manifest),
         listen: (!a.stdio).then_some(a.listen),
         watch: !a.no_watch,
+        log: a.log_queries,
     };
     run_serve(&req, input, out)?;
     Ok(Outcome::Done)

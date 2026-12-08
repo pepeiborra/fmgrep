@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod log;
+
+use self::log::{Counted, Started, Tallied, Tally};
 use super::frames::{FileFrames, Frame};
 use super::params::{Mode, QueryParams};
 use super::{Outcome, print, render};
@@ -124,6 +127,8 @@ pub struct ServeRequest<'a> {
     /// Ask watchman what changed, at start and before each query, for a
     /// files layout; else never.
     pub watch: bool,
+    /// Print one JSON line on stderr for each request answered.
+    pub log: bool,
 }
 
 struct Served<'m> {
@@ -134,6 +139,8 @@ struct Served<'m> {
     files: Checked<'m>,
     index_dir: &'m Path,
     root: PathBuf,
+    /// The numbers of the request in hand, when logging.
+    tally: Option<Tally>,
 }
 
 impl Served<'_> {
@@ -179,9 +186,16 @@ impl Served<'_> {
         // Until the next query sets its own.
         self.docs.skip(skip);
         let (index, loaded) = (&self.index, &mut self.docs);
+        let tally = &mut self.tally;
         let mut run = |sink: &mut dyn MatchSink| {
             let mut left_out = Vec::new();
-            let report = answer(index, loaded, &req, sink, &mut left_out);
+            let report = match tally.as_mut() {
+                None => answer(index, loaded, &req, sink, &mut left_out),
+                Some(tally) => {
+                    let mut seen = Tallied { inner: sink, tally };
+                    answer(index, loaded, &req, &mut seen, &mut left_out)
+                }
+            };
             super::print_diagnostics(left_out);
             report
         };
@@ -219,6 +233,11 @@ impl Served<'_> {
                 render(p, false, &mut out, run).map(|r| Answer::Rendered(Rendered::new(out, r)))
             }
         };
+        if let (Ok(a), Some(t)) = (&answered, self.tally.as_mut()) {
+            let (Answer::Report(r) | Answer::Rendered(Rendered { report: r, .. })) = a;
+            let detailed = p.mode != Mode::Counts && (p.stats || p.mode == Mode::JsonMatches);
+            t.close(r, detailed);
+        }
         answered.map_err(|message| RpcError {
             code: QUERY_FAILED,
             message,
@@ -301,6 +320,9 @@ fn respond(session: &mut Served<'_>, line: &str, out: &mut dyn Write) -> (String
         };
         return (failure(&null, INVALID_REQUEST, what.to_owned()), false);
     };
+    if let Some(t) = session.tally.as_mut() {
+        t.set_request(obj);
+    }
     let id = match obj.get("id") {
         Some(id) if id.is_string() || id.is_number() => id,
         _ => {
@@ -395,10 +417,12 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 
 /// Answer `input` line by line until EOF (false) or a shutdown (true).
+/// `peer` is the client's address, for the log.
 fn serve_lines(
     session: &mut Served<'_>,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
+    peer: Option<SocketAddr>,
 ) -> Result<bool, String> {
     let mut buf = Vec::new();
     loop {
@@ -410,17 +434,42 @@ fn serve_lines(
         {
             return Ok(false);
         }
-        let (response, shutdown) = match std::str::from_utf8(&buf) {
-            Ok(line) if line.trim().is_empty() => continue,
+        let utf8 = std::str::from_utf8(&buf);
+        if utf8.as_ref().is_ok_and(|l| l.trim().is_empty()) {
+            continue;
+        }
+        // Nothing of this runs without the flag.
+        let started = session.tally.as_mut().map(|t| {
+            *t = Tally::default();
+            Started::now()
+        });
+        let mut counted = Counted {
+            out: &mut *out,
+            bytes: 0,
+        };
+        let out: &mut dyn Write = match started {
+            Some(_) => &mut counted,
+            None => &mut *counted.out,
+        };
+        let (response, shutdown) = match &utf8 {
             Ok(line) => respond(session, line, out),
             Err(e) => (
                 failure(&Value::Null, PARSE_ERROR, format!("parse error: {e}")),
                 false,
             ),
         };
-        out.write_all(format!("{response}\n").as_bytes())
+        let sent = out
+            .write_all(format!("{response}\n").as_bytes())
             .and_then(|()| out.flush())
-            .map_err(|e| format!("{WRITE_FAILED} response: {e}"))?;
+            .map_err(|e| format!("{WRITE_FAILED} response: {e}"));
+        if let (Some(started), Some(tally)) = (&started, session.tally.as_mut()) {
+            let bytes = counted.bytes;
+            let failed = sent.as_ref().err().cloned();
+            let text = log::line(started, peer, &response, failed, tally, bytes);
+            // One write, so lines never mix.
+            let _ = std::io::stderr().write_all(text.as_bytes());
+        }
+        sent?;
         if shutdown {
             return Ok(true);
         }
@@ -435,13 +484,17 @@ fn serve_tcp(session: &mut Served<'_>, listener: TcpListener) -> Result<(), Stri
                 s.set_nodelay(true)?;
                 // A frame is small and there is one per matching file: send
                 // them in 64 KiB writes. `serve_lines` flushes each response.
+                let peer = s.peer_addr().ok();
                 Ok((
                     BufReader::new(s.try_clone()?),
                     BufWriter::with_capacity(64 << 10, s),
+                    peer,
                 ))
             })
             .map_err(|e| format!("error: cannot accept: {e}"))
-            .and_then(|(mut input, mut output)| serve_lines(session, &mut input, &mut output));
+            .and_then(|(mut input, mut output, peer)| {
+                serve_lines(session, &mut input, &mut output, peer)
+            });
         match served {
             Ok(true) => return Ok(()),
             Ok(false) => {}
@@ -514,6 +567,7 @@ fn hold<'m>(req: &ServeRequest<'m>) -> Result<Served<'m>, String> {
         files,
         index_dir: req.index_dir,
         root,
+        tally: req.log.then(Tally::default),
     })
 }
 
@@ -540,7 +594,7 @@ pub fn run_serve(
         }
     };
     match listener {
-        None => serve_lines(&mut session, input, out).map(|_| ()),
+        None => serve_lines(&mut session, input, out, None).map(|_| ()),
         Some(listener) => serve_tcp(&mut session, listener),
     }
 }
