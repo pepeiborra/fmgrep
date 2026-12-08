@@ -168,6 +168,9 @@ pub struct StatusArgs {
     /// Print the manifest, or the server's reply, as JSON
     #[arg(long)]
     pub json: bool,
+    /// Check the local index's data at a few points, which a search does not
+    #[arg(long, conflicts_with = "server")]
+    pub verify: bool,
     /// Report on the server at ADDR, as a search's --server
     #[arg(long, value_name = "ADDR", value_parser = NonEmptyStringValueParser::new())]
     pub server: Option<String>,

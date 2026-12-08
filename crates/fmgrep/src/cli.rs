@@ -65,7 +65,14 @@ fn status(a: &StatusArgs, env: Env, out: &mut dyn Write) -> Result<Outcome, Stri
         Some(path) => format!("in {}", path.display()),
         None => "here".to_owned(),
     };
-    let (found, note) = match choose(None, a.server.as_deref(), env, start).map_err(String::from)? {
+    // A local index is the only one whose data this process can read.
+    let choice = choose(None, a.server.as_deref(), env, start).map_err(String::from)?;
+    if let (true, Choice::Server(server, _)) = (a.verify, &choice) {
+        return Err(format!(
+            "a search {here} uses the server {server}; --verify checks a local index"
+        ));
+    }
+    let (found, note) = match choice {
         Choice::Index { found, note } => (found, note),
         Choice::Server(server, note) => match reach(&server, Some(start))? {
             Reached::Conn(mut conn) => {
@@ -79,7 +86,12 @@ fn status(a: &StatusArgs, env: Env, out: &mut dyn Write) -> Result<Outcome, Stri
         },
     };
     let manifest = open_index(&found)?;
-    let facts = status::check(&found.index_dir, &manifest, root_of(&found, &manifest))?;
+    let facts = status::check(
+        &found.index_dir,
+        &manifest,
+        root_of(&found, &manifest),
+        a.verify,
+    )?;
     let dir = std::fs::canonicalize(&found.index_dir).unwrap_or(found.index_dir);
     let note = note.unwrap_or_default();
     let first = format!(

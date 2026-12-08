@@ -397,10 +397,8 @@ fn a_damaged_shard_fails_a_probe_with_its_label() {
     idx.shards[slot] = failing.expect("some flip views and fails a locate");
     let err = idx.probe_literal(term, None, &Default::default());
     let err = err.expect_err("the damaged shard fails the probe");
-    assert!(
-        err.contains(&label) && err.contains("corrupt docfm blob"),
-        "{err}"
-    );
+    assert!(err.starts_with("error: ") && err.contains(&label), "{err}");
+    assert!(err.contains(": corrupt docfm blob: "), "{err}");
     // A search that stays out of the shard is not affected.
     let outside = [idx.metas[0].docs.clone()];
     assert!(

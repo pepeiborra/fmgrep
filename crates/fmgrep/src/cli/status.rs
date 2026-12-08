@@ -12,6 +12,7 @@ use crate::diagnostic::Diagnostic;
 use crate::fetch::Ask;
 use crate::manifest::Manifest;
 use crate::query::{self, check_changes, note_stale};
+use crate::sharded::DocfmIndex;
 use crate::source::{Learned, named, not_due};
 
 /// What the check did and found, as `--json` prints it too.
@@ -31,11 +32,22 @@ pub struct Facts {
 }
 
 /// The check of what changed that a search of the index at `index_dir`
-/// runs, as it runs it, without the index load or a query: it may take a
-/// token, ask watchman or run the stat pass, and it saves the record. The
-/// lines it warns are kept, not printed; its notes print on stderr.
-pub fn check(index_dir: &Path, manifest: &Manifest, root: Option<&Path>) -> Result<Facts, String> {
-    let (mut docs, _blobs) = query::open(index_dir, manifest, root, Ask::Load)?;
+/// runs, as it runs it, without a query: it may take a token, ask watchman
+/// or run the stat pass, and it saves the record. The lines it warns are
+/// kept, not printed; its notes print on stderr. The index is not loaded,
+/// unless `verify` reads every shard's data for damage.
+pub fn check(
+    index_dir: &Path,
+    manifest: &Manifest,
+    root: Option<&Path>,
+    verify: bool,
+) -> Result<Facts, String> {
+    let (mut docs, blobs) = query::open(index_dir, manifest, root, Ask::Load)?;
+    if verify {
+        DocfmIndex::load(&blobs, &manifest.doc_lens)
+            .and_then(|index| index.verify())
+            .map_err(|e| format!("error: {e}"))?;
+    }
     let files = &manifest.files;
     let none = tracing::Span::none();
     let mut left_out = Vec::new();

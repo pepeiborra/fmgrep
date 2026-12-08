@@ -9,6 +9,7 @@
 ### New
 
 - `fmgrep serve --log-queries` prints one JSON line on stderr for each request: what it searched, how it ended, counts and timings.
+- `fmgrep status --verify [PATH]` checks the end counts, the code totals, the marks total and the sentinel sample of every shard of the local index, and exits 2, naming the shard, when one is wrong. Damage elsewhere in the data can go unseen. It cannot be combined with `--server`. A search no longer does this check.
 - A `.fmgrep` file holding `HOST:PORT` names the server for searches below it. It is used only for a host you trust with `fmgrep trust HOST[:PORT]` (loopback always), and then wins over `FMGREP_SERVER`; `fmgrep index` then needs `--output`. See [docs/shared-server.md](docs/shared-server.md#set-up-the-clients).
 
 ### Changed
@@ -36,6 +37,8 @@
 - A search with a local index leaves the unmapping of the index to the process exit, and finds the index once. `FMGREP_VERBOSE` no longer shows the `locate` and `drop` rows ([docs/tuning.md](docs/tuning.md#spans)).
 
 - For `docfm` users: `FmIndex::locate`, `Cursor::locate`, `Cursor::locate_all` and `Cursor::locate_stats` return a `Result`. A blob that is damaged where a locate reads fails it with `Error::Corrupt`, where 0.2.0 panicked with `corrupt docfm index`.
+
+- A search opens an index by checking each shard's header and that its sections fit, and reads none of the data, so the open does not grow with the index. A shard whose data is damaged can give a wrong count, or fail the search with `error: ...: corrupt docfm blob` and exit 2; it never panics. 0.2.0 made these data checks, and read the marked rows, when it opened each shard, and refused a shard that failed them; `fmgrep status --verify` now makes them. `fmgrep index` still checks each new shard.
 
 ### Fixed
 

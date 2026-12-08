@@ -474,10 +474,11 @@ fn a_view_error_names_the_slot() {
     );
 }
 
-/// Shards are checked at once, but of two tampered slots the error names the
-/// lower, every time.
+/// Shards are viewed at once, and of two tampered slots the error of the
+/// load names the same one every time: the last, whose view fails (the
+/// other fails only its verify). Then `verify` names the lower.
 #[test]
-fn of_two_bad_slots_the_error_names_the_lower() {
+fn a_view_failure_wins_at_load_and_verify_names_the_lower_slot() {
     let docs = docs_of(&[b"first", b"second", b"third", b"fourth", b"fifth"]);
     let dir = tempfile::tempdir().unwrap();
     let (labels, lens) = persist(&DocfmIndex::build_with_cap(&docs, 5), dir.path());
@@ -485,8 +486,8 @@ fn of_two_bad_slots_the_error_names_the_lower() {
     let shard_path = dir.path().join(BLOBS_SHARD);
     let mut bytes = std::fs::read(&shard_path).unwrap();
     let start = |slot: usize| lens[..slot].iter().sum::<u64>() as usize;
-    // Slot 1 fails the last check of a view, its count of marked rows, and
-    // the last slot the first, its magic: the higher slot fails first.
+    // Slot 1 passes a view and fails its verify, its count of marked rows;
+    // the last slot fails the view, its magic: the view fails first.
     let slot = start(1)..start(2);
     let flipped = |bit: usize| {
         let mut blob = bytes[slot.clone()].to_vec();
@@ -496,12 +497,14 @@ fn of_two_bad_slots_the_error_names_the_lower() {
     let bit = (0..8 * slot.len())
         .find(|&bit| {
             ::docfm::FmIndex::view(flipped(bit))
-                .err()
+                .ok()
+                .and_then(|view| view.verify().err())
                 .is_some_and(|e| e.to_string().contains("marked rows"))
         })
         .expect("a bit of slot 1's marks");
     bytes[slot.start + bit / 8] ^= 1 << (bit % 8);
     let last = start(labels.len() - 1);
+    let good_magic: [u8; 8] = bytes[last..last + 8].try_into().unwrap();
     bytes[last..last + 8].copy_from_slice(b"XXXXXXXX");
     std::fs::write(&shard_path, &bytes).unwrap();
     for _ in 0..20 {
@@ -509,10 +512,20 @@ fn of_two_bad_slots_the_error_names_the_lower() {
             .err()
             .expect("must refuse");
         assert!(
-            err.starts_with("shard slot 1: ") && err.contains("marked rows"),
+            err.starts_with(&format!("shard slot {}: ", labels.len() - 1)),
             "got: {err}"
         );
     }
+    bytes[last..last + 8].copy_from_slice(&good_magic);
+    std::fs::write(&shard_path, &bytes).unwrap();
+    let loaded = load_from(dir.path(), &labels, &lens, &doc_lens(&docs))
+        .unwrap_or_else(|e| panic!("slot 1's marks pass a view: {e}"));
+    let err = loaded.verify().expect_err("slot 1 fails its verify");
+    let label = shard_label(&loaded.metas[1].docs);
+    assert!(
+        err.starts_with(&format!("{label}: ")) && err.contains("marked rows"),
+        "got: {err}"
+    );
 }
 
 /// Honest count and locate over `docs`' shard text, in docfm's units: the

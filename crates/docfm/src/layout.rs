@@ -247,9 +247,10 @@ impl Header {
         self.bwt(bytes).access_rank(at.get())
     }
 
-    /// Most LF steps from a row to a marked one.
+    /// Most LF steps from a row to a marked one: at most `n`, which a
+    /// header over a short text bounds whatever its gaps say.
     pub fn walk_bound(&self) -> usize {
-        self.sampling.walk_bound() as usize
+        (self.sampling.walk_bound() as usize).min(self.n)
     }
 
     /// Deepest forward tail before the cursor's caps: deeper ones scan more
@@ -310,6 +311,8 @@ impl Header {
         out[..HEADER_BYTES].copy_from_slice(raw.as_bytes());
     }
 
+    /// Validate the fixed header and the extents it describes, in constant
+    /// time: no byte of a section is read. [`Header::verify`] reads them.
     pub fn parse(b: &[u8]) -> Result<Self, Error> {
         let Some(magic) = b.get(..MAGIC.len()) else {
             return Err(corrupt("truncated".into()));
@@ -346,7 +349,11 @@ impl Header {
         let num_docs = raw.num_docs.get() as usize;
         let num_samples = raw.num_samples.get() as usize;
         // At most one sample per row, of which there are n + 1.
-        if (num_docs == 0) != (n == 0) || num_docs > num_samples || num_samples > n + 1 {
+        if (num_docs == 0) != (n == 0)
+            || n == 0 && num_samples != 0
+            || num_docs > num_samples
+            || num_samples > n + 1
+        {
             return Err(corrupt(format!(
                 "{num_docs} docs and {num_samples} samples over {n} bytes"
             )));
@@ -427,11 +434,61 @@ impl Header {
                 "{num_docs} docs but not as many DOC_END bytes"
             )));
         }
-        let bwt = h.bwt(b);
+        // `c` and the digit and code starts hold the same counts: one damaged
+        // disagrees with the others, found here without reading a section.
+        let count = |code: usize| (h.c[code + 1] - h.c[code]) as usize;
+        let shift = |l: usize| (depth - 1 - l) * d as usize;
+        let digit = |code: usize, l: usize| code >> shift(l) & (k - 1);
         for l in 0..depth {
+            let mut at = [0usize; 16];
+            for code in 0..sigma {
+                at[digit(code, l)] += count(code);
+            }
+            let mut sum = 0;
+            for (x, a) in at.iter().enumerate().take(k) {
+                let start = levels.starts[l * k + x] as usize;
+                if start != sum {
+                    return Err(corrupt(format!(
+                        "level {l}: digit {x} starts at {start}, the symbol rows say {sum}"
+                    )));
+                }
+                sum += a;
+            }
+        }
+        let reversed = |c: usize| (0..depth).fold(0, |r, l| r * k + digit(c, depth - 1 - l));
+        let mut order = [0usize; 256];
+        for (i, o) in order.iter_mut().enumerate() {
+            *o = i;
+        }
+        order[..sigma].sort_by_key(|&c| reversed(c));
+        let mut at = 0;
+        for &code in &order[..sigma] {
+            if levels.bottom[code] as usize != at {
+                return Err(corrupt(format!(
+                    "code {code} starts at {} below the last level, the symbol rows say {at}",
+                    levels.bottom[code]
+                )));
+            }
+            at += count(code);
+        }
+        Ok(h)
+    }
+
+    /// Check what [`Header::parse`] leaves unread against the header: the
+    /// digit counts of each wavelet level, the occurrences of each code,
+    /// the number of marked rows and the sentinel row's sample. It reads the
+    /// last block of each level, about one block per code and the high bits
+    /// of the marks, not every block: damage elsewhere can pass.
+    pub fn verify(&self, b: &[u8]) -> Result<(), Error> {
+        let n = self.n;
+        let bwt = self.bwt(b);
+        let params = self.wavelet.params();
+        let k = 1usize << params.d();
+        let starts = self.wavelet.starts();
+        for l in 0..self.wavelet.depth() {
             for x in 0..k {
-                let start = h.wavelet.starts()[l * k + x] as usize;
-                let end = h.wavelet.starts().get(l * k + x + 1).filter(|_| x + 1 < k);
+                let start = starts[l * k + x] as usize;
+                let end = starts.get(l * k + x + 1).filter(|_| x + 1 < k);
                 let want = end.map_or(n, |&e| e as usize) - start;
                 let got = bwt.level_rank(l, n, params.digit(x).expect("below k"));
                 if got != want {
@@ -441,10 +498,10 @@ impl Header {
                 }
             }
         }
-        for code in 0..sigma {
+        for code in 0..self.sigma {
             let (got, want) = (
                 bwt.rank(code as u8, n),
-                (h.c[code + 1] - h.c[code]) as usize,
+                (self.c[code + 1] - self.c[code]) as usize,
             );
             if got != want {
                 return Err(corrupt(format!(
@@ -452,21 +509,23 @@ impl Header {
                 )));
             }
         }
-        let marks = h.marks(b);
-        if marks.total() != h.num_samples {
+        let marks = self.marks(b);
+        let total = marks.total();
+        if total != self.num_samples {
             return Err(corrupt(format!(
-                "{} marked rows for {} samples",
-                marks.total(),
-                h.num_samples
+                "{total} marked rows for {} samples",
+                self.num_samples
             )));
         }
-        let (sentinel_marked, sentinel_rank) = marks.get_rank(h.sentinel_row);
-        if n > 0 && !sentinel_marked {
-            return Err(corrupt("the sentinel row is not sampled".into()));
+        if n > 0 {
+            let (marked, rank) = marks.get_rank(self.sentinel_row);
+            if !marked {
+                return Err(corrupt("the sentinel row is not sampled".into()));
+            }
+            if self.sample(b, rank) != 0 {
+                return Err(corrupt("the sentinel row is not in doc 0".into()));
+            }
         }
-        if n > 0 && h.sample(b, sentinel_rank) != 0 {
-            return Err(corrupt("the sentinel row is not in doc 0".into()));
-        }
-        Ok(h)
+        Ok(())
     }
 }

@@ -76,7 +76,9 @@ digit, plain digits, or runs (a digit and an Elias-gamma length each),
 whichever is smallest.
 The sample marks are Elias-Fano (`../docfm-bits/src/marks.rs`), the doc ids packed in
 `ceil(log2 num_docs)` bits each. The blob length is a multiple of
-16 KiB. `view` checks the header, each level's digit counts against its
-digit starts, each code's total, and the marks total; a blob consistent
-there but wrong elsewhere can miscount or fail a locate with
-`Error::Corrupt`, never read out of bounds. Blobs of other versions are refused.
+16 KiB. `view` checks the header and that the sections fit, and reads none
+of them. `FmIndex::verify` also checks each level's counts against its digit
+starts, each code's total, the marks total and the sentinel row's sample,
+at a few points. A blob that passes both but is wrong elsewhere can
+miscount or fail a locate with `Error::Corrupt`, never read out of bounds.
+Blobs of other versions are refused.

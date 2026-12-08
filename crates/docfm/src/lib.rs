@@ -109,7 +109,9 @@ impl FmIndex<Vec<u8>> {
     /// most 31 LF steps. Runs on the current rayon pool; the blob does not
     /// depend on it.
     pub fn build(text: Vec<u8>) -> Result<Self, Error> {
-        Self::view(build::build(text, Config::DEFAULT)?)
+        let index = Self::view(build::build(text, Config::DEFAULT)?)?;
+        index.verify()?;
+        Ok(index)
     }
 
     /// The blob, for storing and a later [`FmIndex::view`].
@@ -119,12 +121,23 @@ impl FmIndex<Vec<u8>> {
 }
 
 impl<D: AsRef<[u8]>> FmIndex<D> {
-    /// Checks the header, the last occurrence block and the marks total;
-    /// copies nothing. A blob consistent there but wrong elsewhere can
-    /// miscount, and can fail a locate with [`Error::Corrupt`].
+    /// Checks the header, its magic and version, and that the sections it
+    /// describes fit the blob, in constant time: no section is read and
+    /// nothing is copied. A blob consistent there but damaged in its data
+    /// can miscount and fail a locate with [`Error::Corrupt`]; it never
+    /// panics. [`FmIndex::verify`] finds that damage.
     pub fn view(bytes: D) -> Result<Self, Error> {
         let header = Header::parse(bytes.as_ref())?;
         Ok(Self { bytes, header })
+    }
+
+    /// Checks what [`FmIndex::view`] leaves unread, at a few points: the
+    /// digit counts at the end of each wavelet level, the occurrences of
+    /// each code, the number of marked rows and the sentinel row's sample.
+    /// It does not recompute the counts of every block, so damage elsewhere
+    /// in the payload can pass; [`FmIndex::build`] runs it once.
+    pub fn verify(&self) -> Result<(), Error> {
+        self.header.verify(self.bytes.as_ref())
     }
 
     /// Write the blob to `out`.
