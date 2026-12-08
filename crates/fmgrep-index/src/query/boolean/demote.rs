@@ -52,8 +52,8 @@ impl ReadBand {
 }
 
 pub fn read_band(band: ReadBand) -> ReadBand {
-    #[cfg(test)]
-    if let Some((min_us, max_us)) = crate::tests::BAND.get() {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some((min_us, max_us)) = crate::hooks::BAND.get() {
         return ReadBand { min_us, max_us };
     }
     band
@@ -92,8 +92,8 @@ pub fn and_groups(expr: &Expr) -> Vec<AndGroup> {
 /// demotable direct leaves.
 pub fn to_count(groups: &[AndGroup], countable: &[bool], demotable: &[bool]) -> Vec<bool> {
     let mut out = vec![false; countable.len()];
-    #[cfg(test)]
-    if crate::tests::NO_DEMOTION.get() {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::hooks::NO_DEMOTION.get() {
         return out;
     }
     for g in groups.iter().map(|g| &g.leaves) {

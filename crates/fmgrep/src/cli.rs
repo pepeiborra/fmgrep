@@ -1138,6 +1138,7 @@ fn render(
 /// closed pipe is not a failure.
 pub fn run() {
     crate::verbose::start_clock();
+    fmgrep_index::hooks::use_environment();
     let tty = std::io::stdout().is_terminal();
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut input = std::io::stdin().lock();

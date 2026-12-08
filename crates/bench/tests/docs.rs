@@ -52,7 +52,11 @@ fn knobs(text: &str) -> BTreeSet<String> {
 #[test]
 fn tuning_names_every_env_knob_and_no_other() {
     let mut code = BTreeSet::new();
-    for path in files(&repo().join("crates/fmgrep/src"), ".rs", Some("tests")) {
+    let crates = ["crates/fmgrep/src", "crates/fmgrep-index/src"];
+    for path in crates
+        .iter()
+        .flat_map(|c| files(&repo().join(c), ".rs", Some("tests")))
+    {
         if path.file_name().is_some_and(|n| n == "tests.rs") {
             continue;
         }
@@ -93,7 +97,7 @@ fn every_doc_opens_with_a_purpose_line() {
 
 #[test]
 fn manifest_fields_are_documented() {
-    let src = read(&repo().join("crates/fmgrep/src/manifest.rs"));
+    let src = read(&repo().join("crates/fmgrep-index/src/manifest.rs"));
     let body = src
         .split("pub struct Manifest {")
         .nth(1)

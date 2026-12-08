@@ -357,8 +357,8 @@ impl DocfmIndex {
         };
         let anchor = crate::pattern::anchor(pattern).map(<[u8]>::to_vec);
         let us = start.elapsed().as_micros() as u64;
-        #[cfg(test)]
-        let us = crate::tests::WALK_US.get().unwrap_or(us);
+        #[cfg(any(test, feature = "test-support"))]
+        let us = crate::hooks::WALK_US.get().unwrap_or(us);
         Some(Walk {
             shards,
             anchor,

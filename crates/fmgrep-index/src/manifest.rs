@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 mod bin;
 mod files;
 
-#[cfg(test)]
-pub(crate) use files::damaged;
+#[cfg(any(test, feature = "test-support"))]
+pub use files::damaged;
 pub use files::{Checked, FileTable, Lens, partition_ids};
 
 /// On-disk manifest format written by `index`; every other format is
@@ -319,8 +319,8 @@ fn refuse_foreign(path: &Path, format: u32) -> Result<(), String> {
 
 /// Rewrite the manifest at `dir` with `edit` applied, past the checks of
 /// its values: for tests of what a load refuses.
-#[cfg(test)]
-pub(crate) fn rewrite(dir: &Path, edit: impl FnOnce(&mut Manifest)) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn rewrite(dir: &Path, edit: impl FnOnce(&mut Manifest)) {
     let path = dir.join(MANIFEST_BIN);
     let raw = std::fs::read(&path).unwrap();
     let mut manifest = bin::decode(raw, &path).unwrap();
@@ -329,8 +329,8 @@ pub(crate) fn rewrite(dir: &Path, edit: impl FnOnce(&mut Manifest)) {
 }
 
 /// Overwrite the bytes of the manifest at `dir` from offset `at` on.
-#[cfg(test)]
-pub(crate) fn patch(dir: &Path, at: usize, bytes: &[u8]) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn patch(dir: &Path, at: usize, bytes: &[u8]) {
     let path = dir.join(MANIFEST_BIN);
     let mut raw = std::fs::read(&path).unwrap();
     raw[at..at + bytes.len()].copy_from_slice(bytes);

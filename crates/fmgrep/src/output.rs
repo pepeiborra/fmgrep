@@ -6,6 +6,7 @@ use std::time::Instant;
 
 pub mod writer;
 
+pub use crate::matching::path_field;
 use crate::sink::{DocMatches, MatchSink};
 use crate::wire::QueryReport;
 use writer::Pipe;
@@ -38,17 +39,6 @@ pub struct OutputConfig {
     pub filename: bool,
     /// rg `--stats`: its statistics after each term's lines.
     pub stats: bool,
-}
-
-/// `path` in rg's path colour.
-pub fn path_field(out: &mut Vec<u8>, path: &str, color: bool) {
-    if color {
-        out.extend_from_slice(b"\x1b[0m\x1b[35m");
-    }
-    out.extend_from_slice(path.as_bytes());
-    if color {
-        out.extend_from_slice(b"\x1b[0m");
-    }
 }
 
 /// Streams one query's matches in rg's formats.

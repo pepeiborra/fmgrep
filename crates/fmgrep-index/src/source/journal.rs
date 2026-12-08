@@ -46,10 +46,11 @@ const CHECKOUT_WAIT: Duration = Duration::from_millis(500);
 /// The fewest docs at which a load asks watchman; under test, never
 /// unless a test sets it.
 fn ask_from() -> Option<usize> {
-    #[cfg(test)]
-    return crate::tests::ASK_FROM.get();
-    #[cfg(not(test))]
-    return Some(MIN_DOCS);
+    #[cfg(any(test, feature = "test-support"))]
+    if !crate::hooks::environment() {
+        return crate::hooks::ASK_FROM.get();
+    }
+    Some(MIN_DOCS)
 }
 
 /// Whether a load of `docs` docs asks watchman.
@@ -110,10 +111,11 @@ pub struct Index {
 /// their thread gives.
 #[cfg(unix)]
 fn given() -> Option<PathBuf> {
-    #[cfg(test)]
-    return crate::tests::WATCHMAN.with_borrow(Clone::clone);
-    #[cfg(not(test))]
-    return std::env::var_os("WATCHMAN_SOCK").map(PathBuf::from);
+    #[cfg(any(test, feature = "test-support"))]
+    if !crate::hooks::environment() {
+        return crate::hooks::WATCHMAN.with_borrow(Clone::clone);
+    }
+    std::env::var_os("WATCHMAN_SOCK").map(PathBuf::from)
 }
 
 /// [`given`], else the socket that `watchman get-sockname` gives within
@@ -121,9 +123,11 @@ fn given() -> Option<PathBuf> {
 /// they are given.
 #[cfg(unix)]
 fn find(budget: Duration) -> Result<Watchman, String> {
-    #[cfg(test)]
-    let program = crate::tests::WATCHMAN_PROGRAM.with_borrow(Clone::clone);
-    #[cfg(not(test))]
+    #[cfg(any(test, feature = "test-support"))]
+    if !crate::hooks::environment() {
+        let program = crate::hooks::WATCHMAN_PROGRAM.with_borrow(Clone::clone);
+        return Watchman::find(given(), &program, FIND_WAIT, budget);
+    }
     let program = PathBuf::from("watchman");
     Watchman::find(given(), &program, FIND_WAIT, budget)
 }
@@ -133,11 +137,13 @@ fn find(budget: Duration) -> Result<Watchman, String> {
 /// is not known. Tests give the filesystem's type, or none.
 #[cfg(unix)]
 fn local(root: &Path) -> Result<(), String> {
-    #[cfg(test)]
-    let fs = crate::tests::FILESYSTEM
-        .with_borrow(Clone::clone)
-        .transpose()?;
-    #[cfg(not(test))]
+    #[cfg(any(test, feature = "test-support"))]
+    if !crate::hooks::environment() {
+        let fs = crate::hooks::FILESYSTEM
+            .with_borrow(Clone::clone)
+            .transpose()?;
+        return fmgrep_watchman::fs::check(fs.as_deref(), root);
+    }
     let fs = fmgrep_watchman::fs::type_of(root)?;
     fmgrep_watchman::fs::check(fs.as_deref(), root)
 }
@@ -198,9 +204,10 @@ pub struct Again {
 /// `$XDG_CACHE_HOME/fmgrep`, else `$HOME/.cache/fmgrep`; tests use only
 /// the directory they are given.
 fn cache_dir() -> Option<PathBuf> {
-    #[cfg(test)]
-    return crate::tests::CACHE.with_borrow(Clone::clone);
-    #[cfg(not(test))]
+    #[cfg(any(test, feature = "test-support"))]
+    if !crate::hooks::environment() {
+        return crate::hooks::CACHE.with_borrow(Clone::clone);
+    }
     {
         let var = |name| std::env::var_os(name).map(PathBuf::from);
         let xdg = var("XDG_CACHE_HOME").filter(|p| p.is_absolute());

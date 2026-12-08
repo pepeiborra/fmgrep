@@ -275,7 +275,7 @@ fn counted_literal(hir: &regex_syntax::hir::Hir) -> Option<Vec<u8>> {
 
 impl PreparedPattern {
     /// Compile `pattern` under rg's default mode.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn prepare(pattern: &str) -> Result<Self, RegexError> {
         Self::prepare_with(pattern, MatchMode::default())
     }
