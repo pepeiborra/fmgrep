@@ -19,6 +19,8 @@ mod poison;
 mod watchman;
 
 #[cfg(all(unix, any(test, feature = "fake")))]
+pub mod daemon;
+#[cfg(all(unix, any(test, feature = "fake")))]
 pub mod fake;
 
 #[cfg(unix)]

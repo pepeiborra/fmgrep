@@ -19,8 +19,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-pub(crate) struct Daemon {
-    pub(crate) sock: PathBuf,
+use crate::ticked;
+
+pub struct Daemon {
+    pub sock: PathBuf,
     program: PathBuf,
     dir: tempfile::TempDir,
     /// The daemon, a child of the test process, so that a failed call can
@@ -59,7 +61,7 @@ fn program() -> Option<PathBuf> {
 
 impl Daemon {
     /// A new daemon, listening; `None` without watchman.
-    pub(crate) fn start() -> Option<Self> {
+    pub fn start() -> Option<Self> {
         let Some(program) = program() else {
             let test = std::thread::current().name().unwrap_or("?").to_owned();
             // Past the test harness's capture, so the skip shows.
@@ -139,7 +141,7 @@ impl Daemon {
     }
 
     /// Kills the daemon and waits until it is gone.
-    pub(crate) fn stop(&mut self) {
+    pub fn stop(&mut self) {
         if let Some(mut guard) = self.guard.take() {
             if let Some(mut stdin) = guard.stdin.take() {
                 let _ = writeln!(stdin);
@@ -182,7 +184,7 @@ impl Daemon {
     /// nothing. So the restart first waits for a whole save that names
     /// what the daemon watches, and puts that save back after the kill if
     /// a later save of the same watches was cut short.
-    pub(crate) fn restart(&mut self) {
+    pub fn restart(&mut self) {
         let saved = if self.child.get_mut().is_some() {
             self.saved()
         } else {
@@ -256,7 +258,7 @@ impl Daemon {
 
     /// The daemon stops in place: it accepts connections and answers none.
     /// Call it while the test sends nothing else.
-    pub(crate) fn hang(&self) {
+    pub fn hang(&self) {
         self.hung.set(Some(self.fence()));
         self.signal("-STOP");
     }
@@ -264,7 +266,7 @@ impl Daemon {
     /// The daemon runs again. It then runs the commands sent while it was
     /// stopped, which their senders gave up on, each on a thread of its
     /// own and at no set time: [`Self::sent`] skips them.
-    pub(crate) fn resume(&self) {
+    pub fn resume(&self) {
         self.signal("-CONT");
         let from = self.hung.take().expect("resume follows hang");
         self.skip_since(from);
@@ -274,7 +276,7 @@ impl Daemon {
     /// command, sent now and found in the log. The daemon numbers its
     /// connections in the order it accepts them, and accepts them in the
     /// order they were made.
-    pub(crate) fn fence(&self) -> u64 {
+    pub fn fence(&self) -> u64 {
         let me = format!(":pid={}] dispatch_command: get-pid", std::process::id());
         let probes = || -> Vec<u64> {
             let log = std::fs::read(self.file("log")).unwrap();
@@ -300,14 +302,14 @@ impl Daemon {
 
     /// [`Self::sent`] skips the commands of the connections made since
     /// `from`, a [`Self::fence`], up to now.
-    pub(crate) fn skip_since(&self, from: u64) {
+    pub fn skip_since(&self, from: u64) {
         let to = self.fence();
         self.skipped.borrow_mut().push((from, to));
     }
 
     /// One command's reply, or its error. A command that gets no reply
-    /// fails with [`Self::state`].
-    pub(crate) fn call(&self, command: &Value) -> Result<Value, String> {
+    /// fails with `Self::state`.
+    pub fn call(&self, command: &Value) -> Result<Value, String> {
         let reply = self
             .exchange(command)
             .map_err(|e| format!("{command}: {e}; {}", self.state()))?;
@@ -336,7 +338,7 @@ impl Daemon {
     /// whole tree as a search sees it: a synced clock has a later tick
     /// than the one before it, which a search needs to take a token.
     /// During a crawl and its tail, synced clocks share the crawl's tick.
-    pub(crate) fn watch(&self, root: &Path) {
+    pub fn watch(&self, root: &Path) {
         let root = std::fs::canonicalize(root).unwrap();
         self.call(&json!(["watch-project", root])).unwrap();
         let sync = json!(["clock", root, {"sync_timeout": 60_000}]);
@@ -363,14 +365,14 @@ impl Daemon {
     }
 
     /// Stops watching `root`.
-    pub(crate) fn unwatch(&self, root: &Path) {
+    pub fn unwatch(&self, root: &Path) {
         let root = std::fs::canonicalize(root).unwrap();
         self.call(&json!(["watch-del", root])).unwrap();
         self.sent();
     }
 
     /// The directories it watches.
-    pub(crate) fn roots(&self) -> Vec<String> {
+    pub fn roots(&self) -> Vec<String> {
         let list = self.call(&json!(["watch-list"])).unwrap();
         let roots = list["roots"].as_array().unwrap();
         let roots = roots
@@ -385,7 +387,7 @@ impl Daemon {
     /// order, as the daemon logged them, but for those [`Self::skip_since`]
     /// names and the fences. A `version` command marks the end, as the log
     /// is written behind the replies.
-    pub(crate) fn sent(&self) -> Vec<String> {
+    pub fn sent(&self) -> Vec<String> {
         self.call(&json!(["version"])).unwrap();
         let me = format!(":pid={}] dispatch_command: ", std::process::id());
         let skipped = |line: &str| {
@@ -424,19 +426,6 @@ impl Daemon {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-}
-
-/// Whether clock `b` is of `a`'s instance with a later tick; a clock is
-/// `c:<start>:<pid>:<root number>:<tick>`. The rule by which a search
-/// takes a token (`ticked` in source/journal/watchman.rs), copied, as the
-/// command-line tests build this file too; a library test checks that
-/// both agree.
-pub(crate) fn ticked(a: &str, b: &str) -> bool {
-    let split = |c: &str| {
-        let (instance, tick) = c.rsplit_once(':')?;
-        Some((instance.to_owned(), tick.parse::<u64>().ok()?))
-    };
-    matches!((split(a), split(b)), (Some((ia, ta)), Some((ib, tb))) if ia == ib && tb > ta)
 }
 
 /// The connection number in a log line `... [client=<n>:...] ...`.

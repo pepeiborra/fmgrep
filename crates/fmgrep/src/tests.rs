@@ -14,7 +14,7 @@ pub(crate) mod support;
 #[cfg(unix)]
 mod watched;
 #[cfg(unix)]
-pub(crate) mod watchman;
+pub(crate) use fmgrep_watchman::daemon as watchman;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};

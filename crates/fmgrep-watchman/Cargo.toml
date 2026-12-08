@@ -9,12 +9,14 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-# A scriptable daemon for tests: `fake::Fake`.
-fake = []
+# Test doubles: `fake::Fake`, a scriptable daemon, and `daemon::Daemon`, a
+# real watchman binary with a private socket.
+fake = ["dep:tempfile"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = { version = "3", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
