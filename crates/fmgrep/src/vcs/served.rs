@@ -63,8 +63,8 @@ fn clean_head(folder: &Path) -> Result<String, String> {
 /// The checks of [`after`] that need no walk, for an index that must
 /// record its served commit, so that it fails before it reads a file: the
 /// checks of [`before`], then git status sees every tracked file, HEAD's
-/// tree holds no submodule, and no ignore file outside the checkout holds
-/// a pattern. HEAD, else why not.
+/// tree holds no submodule, and no ignore file outside the checkout changes
+/// whether the walk skips a file of HEAD's tree. HEAD, else why not.
 pub fn early(folder: &Path) -> Before {
     let head = before(folder)?;
     let folder = std::fs::canonicalize(folder)
@@ -81,7 +81,7 @@ pub fn early(folder: &Path) -> Before {
     outer.sort_by(|a, b| a.0.cmp(&b.0));
     let outer = outer.into_iter().filter(|(rel, _)| is_outside(rel));
     outside.extend(outer.map(|(rel, _)| (folder.join(&rel), rel.starts_with("../"))));
-    no_pattern(&folder, outside)?;
+    outside_hides(&folder, &listed, &outside)?;
     Ok(head)
 }
 
@@ -92,8 +92,8 @@ pub fn early(folder: &Path) -> Before {
 /// one, every file of HEAD that the walk left out as binary or too large
 /// is one the index would leave out as HEAD has it, no entry is a
 /// submodule, every ignore file the walk read is one of HEAD, as HEAD has
-/// it, and no ignore rule from outside the checkout applies. Else why
-/// not.
+/// it, and no ignore file from outside the checkout changes whether the
+/// walk skips a file of HEAD's tree. Else why not.
 pub fn after(
     before: Before,
     folder: &Path,
@@ -182,7 +182,7 @@ fn hides_none(folder: &Path) -> Result<(), String> {
 /// `git ls-tree -r -z HEAD`) with its blob's bytes, unchanged since the
 /// walk read it, and those outside the tree (the ancestors', the global
 /// excludes file and the checkout's `info/exclude`, wherever git keeps it)
-/// hold no pattern.
+/// change no tracked file's verdict, see [`outside_hides`].
 fn ignores_are_tracked(folder: &Path, listed: &[u8], walk: &WalkNotes) -> Result<(), String> {
     let mut tracked = std::collections::HashMap::new();
     for entry in entries(listed) {
@@ -204,7 +204,7 @@ fn ignores_are_tracked(folder: &Path, listed: &[u8], walk: &WalkNotes) -> Result
             (false, _) => outside.push((folder.join(rel), rel.starts_with("../"))),
         }
     }
-    no_pattern(folder, outside)?;
+    outside_hides(folder, listed, &outside)?;
     // A filter can change an ignore file on checkout while git status
     // shows no change.
     super::blobs(folder, &oids, |i, blob| {
@@ -239,21 +239,83 @@ fn exclude_file(folder: &Path) -> Result<PathBuf, String> {
     Ok(folder.join(exclude))
 }
 
-/// Why the index records no commit, if an ignore file of `outside` holds
-/// a pattern: any pattern of a file that is not above the checkout (the
-/// flag), else one that [`reaches`] it.
-fn no_pattern(folder: &Path, outside: Vec<(PathBuf, bool)>) -> Result<(), String> {
-    let rule = |(p, above): &(PathBuf, bool)| match above {
-        true => reaches(p, folder),
-        false => has_pattern(p),
-    };
-    match outside.into_iter().find(rule) {
-        Some((path, _)) => Err(format!(
-            "the ignore file {} outside the checkout has a pattern",
-            path.display()
-        )),
-        None => Ok(()),
+/// Why the index records no commit, if an ignore file of `outside` (flag:
+/// above the checkout) changes whether the walk skips a file of HEAD's
+/// tree (`listed` is `git ls-tree -r -z HEAD`). A file that holds no
+/// pattern, or one that [`reaches`] nothing, is passed over; else the
+/// walk's rules are compared, for each file of the tree, with the rules of
+/// the checkout alone, in this process.
+fn outside_hides(folder: &Path, listed: &[u8], outside: &[(PathBuf, bool)]) -> Result<(), String> {
+    let mut candidates: Vec<_> = outside
+        .iter()
+        .filter(|(p, above)| match above {
+            true => reaches(p, folder),
+            false => has_pattern(p),
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
     }
+    // In rg's order: an ancestor's file (the nearest directory first, and
+    // `.rgignore` before `.ignore`), then `info/exclude`, then the global
+    // file; the first that decides is the one to name.
+    candidates.sort_by_key(|(p, above)| {
+        let ups = p
+            .components()
+            .filter(|c| matches!(c, std::path::Component::ParentDir));
+        match (above, p.ends_with("info/exclude")) {
+            (true, _) => (0, ups.count(), !p.ends_with(".rgignore")),
+            (_, true) => (1, 0, false),
+            _ => (2, 0, false),
+        }
+    });
+    let (mut full, mut own) = (crate::walk::rules(folder), crate::walk::own_rules(folder));
+    for entry in entries(listed) {
+        let entry = entry?;
+        // A symlink is never indexed, whatever its name.
+        if entry.mode == "120000" {
+            continue;
+        }
+        // The walk may hide such a path and no rule here can tell.
+        let Ok(path) = std::str::from_utf8(entry.path) else {
+            return Err(format!(
+                "{} of HEAD is not UTF-8",
+                String::from_utf8_lossy(entry.path)
+            ));
+        };
+        let (now, alone) = (
+            full.matched(path, false).is_ignore(),
+            own.matched(path, false).is_ignore(),
+        );
+        if now == alone {
+            continue;
+        }
+        let verb = if now { "hides" } else { "re-includes" };
+        let file = candidates.into_iter().find_map(|(p, above)| {
+            let root = match above {
+                true => p.parent().and_then(|d| std::fs::canonicalize(d).ok())?,
+                false => folder.to_path_buf(),
+            };
+            let mut builder = ignore::gitignore::GitignoreBuilder::new(&root);
+            builder.add(p);
+            let matcher = builder.build().ok()?;
+            // The file and the directories above it below the checkout: the
+            // walk tests nothing above that.
+            let dirs = path.match_indices('/').map(|(i, _)| (&path[..i], true));
+            let hit = dirs.chain([(path, false)]).any(|(rel, dir)| {
+                let found = matcher.matched(folder.join(rel), dir);
+                if now {
+                    found.is_ignore()
+                } else {
+                    found.is_whitelist()
+                }
+            });
+            hit.then(|| format!("the ignore file {}", p.display()))
+        });
+        let file = file.unwrap_or_else(|| "an ignore file".to_owned());
+        return Err(format!("{file} outside the checkout {verb} {path}"));
+    }
+    Ok(())
 }
 
 /// Why the index records no commit, if `entry` of HEAD's tree is a
@@ -361,5 +423,37 @@ pub fn note(commit: &Result<Commit, String>) {
     match commit {
         Ok(c) => eprintln!("note: the index holds commit {}", c.id),
         Err(why) => eprintln!("note: the index records no served commit ({why})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tracked path that is not UTF-8 cannot be checked against the
+    /// rules, so an outside ignore file with a pattern refuses the commit.
+    #[test]
+    fn a_path_that_is_not_utf8_refuses_when_an_outside_file_has_a_pattern() {
+        let dir = std::env::temp_dir().join(format!("fmgrep-served-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ignore = dir.join("ignore");
+        std::fs::write(&ignore, "*.bin\n").unwrap();
+        let listed = b"100644 blob 0123456789abcdef0123456789abcdef01234567\t\xff.bin\0";
+        let why = outside_hides(&dir, listed, &[(ignore, false)]).unwrap_err();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(why, "\u{fffd}.bin of HEAD is not UTF-8");
+    }
+
+    /// A symlink is never indexed: its name, UTF-8 or not, is no reason.
+    #[test]
+    fn a_symlink_that_is_not_utf8_is_passed_over() {
+        let dir = std::env::temp_dir().join(format!("fmgrep-served-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ignore = dir.join("ignore");
+        std::fs::write(&ignore, "*.bin\n").unwrap();
+        let listed = b"120000 blob 0123456789abcdef0123456789abcdef01234567\t\xff.bin\0";
+        let got = outside_hides(&dir, listed, &[(ignore, false)]);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(got, Ok(()));
     }
 }

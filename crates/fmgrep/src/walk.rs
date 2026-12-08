@@ -112,6 +112,14 @@ pub fn rules(root: &Path) -> ignore::IncrementalIgnore {
     builder(root).build_matchers().remove(0)
 }
 
+/// The walk's rules without any ignore file from outside the checkout: no
+/// ancestor's, no global excludes file, no `info/exclude`.
+pub fn own_rules(root: &Path) -> ignore::IncrementalIgnore {
+    let mut builder = builder(root);
+    builder.parents(false).git_global(false).git_exclude(false);
+    builder.build_matchers().remove(0)
+}
+
 /// The directory whose rules ignore file `rel` changes, if it is one.
 pub fn ignore_file_dir(rel: &str) -> Option<&str> {
     if let Some(dir) = rel.strip_suffix(GIT_EXCLUDE) {
