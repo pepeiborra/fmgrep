@@ -5,6 +5,7 @@
 ### Fixed
 
 - `--stats` works with `-c`, `--count-matches` and `-l`, and prints rg's block after their lines. It was refused with exit 2.
+- A search with a PATH now works on a `--store-docs` index kept outside its tree (`fmgrep index --store-docs --output IDX`), from a git checkout of the indexed commit. It used to fail with `a PATH needs the indexed tree`. Without a recorded commit, the error says to filter with `-g`.
 
 ## 0.2.0 (2026-11-25)
 

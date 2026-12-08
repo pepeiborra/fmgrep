@@ -1323,7 +1323,10 @@ fn a_path_needs_the_served_tree() {
     let err = client(&addr, &["--", "printk", &sub]).err().unwrap();
     assert_eq!(
         err,
-        "error: a PATH needs the indexed tree; this index records none"
+        format!(
+            "error: this index holds copies of the files and records neither their tree nor a \
+             commit, so {sub} cannot be placed in it; filter its paths with -g GLOB instead"
+        )
     );
     client(&addr, &["--shutdown"]).unwrap();
     server.join().unwrap().unwrap();

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 mod commit;
 mod git;
 mod merged;
+mod paths;
 mod pinned;
 mod proxy;
 mod remote;

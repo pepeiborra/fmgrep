@@ -389,6 +389,18 @@ fn a_search_that_cannot_compare_its_checkout_warns_once() {
     );
 }
 
+/// A checkout that lacks the served commit is still the client's tree:
+/// from a subdirectory of it, a search scopes to that subdirectory and
+/// prints paths relative to it, not from the served root.
+#[test]
+fn a_checkout_without_the_served_commit_prints_relative_paths() {
+    let r = Remote::new(&FILES);
+    let other = r.s.repo("other", &[("dir/x.c", "printk x\n")]);
+    let out = r.search(&other.join("dir"), &["-l", "printk"]);
+    assert_eq!(stdout(&out), "b.c\nsub/c.h\n");
+    assert!(stderr(&out).starts_with("warning: local changes are ignored"));
+}
+
 /// `--ignore-local-changes` prints the server's answer alone, with no
 /// warning: what the fallback prints, outside a checkout, in another
 /// repository, and in a clone whose changes would be merged; from below

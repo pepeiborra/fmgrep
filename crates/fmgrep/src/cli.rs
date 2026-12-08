@@ -111,21 +111,46 @@ fn open_index(start: Option<&Path>) -> Result<(Located, Manifest), String> {
 }
 
 /// `typed`, resolved from the cwd, as `p`'s PATHs into the indexed `tree`.
-fn rebase(p: &mut QueryParams, typed: &[String], tree: Option<&Path>) -> Result<(), String> {
-    rebase_into(p, typed, tree, "indexed tree")
+/// `client` is set when a server holds the index.
+fn rebase(
+    p: &mut QueryParams,
+    typed: &[String],
+    tree: Option<&Path>,
+    commit: Option<&str>,
+    client: bool,
+) -> Result<(), String> {
+    match (tree, typed.first()) {
+        (Some(tree), _) => rebase_into(p, typed, tree, "indexed tree"),
+        // A server takes any checkout of its tree, so it asks for no commit.
+        (None, Some(t)) if client && commit.is_some() => Err(format!(
+            "error: {t} is in no git checkout; search from a checkout of the served tree, \
+             or filter its paths with -g GLOB"
+        )),
+        (None, Some(t)) => Err(match commit {
+            Some(id) => format!(
+                "error: {t} is in no git checkout that has commit {}, the one this index holds; \
+                 search from such a checkout, or filter its paths with -g GLOB",
+                checkout::short(id)
+            ),
+            None => format!(
+                "error: this index holds copies of the files and records neither their tree nor \
+                 a commit, so {t} cannot be placed in it; filter its paths with -g GLOB instead"
+            ),
+        }),
+        (None, None) => Ok(()),
+    }
 }
 
 /// [`rebase`] into `tree`, which errors call `what`.
 fn rebase_into(
     p: &mut QueryParams,
     typed: &[String],
-    tree: Option<&Path>,
+    tree: &Path,
     what: &str,
 ) -> Result<(), String> {
     if typed.is_empty() {
         return Ok(());
     }
-    let tree = tree.ok_or("error: a PATH needs the indexed tree; this index records none")?;
     let root = resolve(tree)?;
     p.paths = typed
         .iter()
@@ -182,12 +207,34 @@ fn root_of<'a>(found: &'a Located, manifest: &Manifest) -> Option<&'a Path> {
     found.root.as_deref().filter(|_| !manifest.store_docs)
 }
 
-/// The tree a manifest's paths are relative to.
-fn tree_of(found: &Located, manifest: &Manifest) -> Option<PathBuf> {
-    found
+/// The tree a manifest's paths are relative to. Stored documents outside
+/// their tree are the files of their commit, so the tree is the top of
+/// the checkout that holds the PATHs or else the cwd's, the first that has
+/// that commit.
+fn tree_of(found: &Located, manifest: &Manifest, typed: &[String]) -> Option<PathBuf> {
+    let known = found
         .root
         .clone()
-        .or_else(|| manifest.corpus_root.as_ref().map(PathBuf::from))
+        .or_else(|| manifest.corpus_root.as_ref().map(PathBuf::from));
+    if known.is_some() || !manifest.store_docs {
+        return known;
+    }
+    let id = git_commit_of(manifest)?;
+    let cwd = std::fs::canonicalize(".").ok()?;
+    let has = |top: &PathBuf| {
+        crate::source::recorded(top, &crate::source::Of::commit(id))
+            || crate::vcs::has_commit(top, id).unwrap_or(false)
+    };
+    [paths_checkout(typed), checkout::top(&cwd)]
+        .into_iter()
+        .flatten()
+        .find(has)
+}
+
+/// The id of the git commit that `manifest` records, by its full id.
+fn git_commit_of(manifest: &Manifest) -> Option<&str> {
+    let c = manifest.commit.as_ref()?;
+    checkout::git_commit(&c.vcs, &c.id).then_some(c.id.as_str())
 }
 
 /// What a search started in `start` reads, before it reads anything.
@@ -495,8 +542,14 @@ fn local(
     crate::verbose::record_spans();
     let _span = tracing::info_span!("search").entered();
     let (found, manifest) = open_index(index)?;
-    let tree = tree_of(&found, &manifest);
-    rebase(&mut p, typed, tree.as_deref())?;
+    let tree = tree_of(&found, &manifest, typed);
+    rebase(
+        &mut p,
+        typed,
+        tree.as_deref(),
+        git_commit_of(&manifest),
+        false,
+    )?;
     p.scope(tree.as_deref());
     let req = p.request(&found.index_dir, &manifest, root_of(&found, &manifest))?;
     let report = render(&p, json, out, |sink| {
@@ -735,7 +788,7 @@ fn answer(
         // The checkout holds the served commit: PATHs and the cwd are
         // resolved here, against its top, and its changes searched here.
         checkout::Plan::Checkout { top, commit } => {
-            rebase_into(&mut p, typed, Some(&top), "checkout")?;
+            rebase_into(&mut p, typed, &top, "checkout")?;
             p.scope(Some(&top));
             // Only the verbose note counts the files that a filter keeps.
             let filter = crate::verbose::verbose().then(|| p.filter().ok().flatten());
@@ -766,13 +819,14 @@ fn answer(
                 // A server that serves no commit gives no sign that the
                 // checkout is of its tree.
                 Some((top, commit)) => {
-                    rebase_into(&mut p, typed, Some(&top), "checkout")?;
+                    rebase_into(&mut p, typed, &top, "checkout")?;
                     p.scope(Some(&top));
                     p.commit = Some(commit.id.clone());
                 }
                 None => {
                     let root = Path::new(&status.root);
-                    rebase(&mut p, typed, served_tree(root, status.store_docs))?;
+                    let tree = served_tree(root, status.store_docs);
+                    rebase(&mut p, typed, tree, checkout::pin_of(status), true)?;
                 }
             }
         }
@@ -1037,5 +1091,28 @@ pub fn run() {
             eprintln!("{m}");
             std::process::exit(if m.starts_with(WRITE_FAILED) { 1 } else { 2 });
         }
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+    use crate::manifest::Commit;
+
+    /// Only a git commit by its full id can be asked for in an error.
+    #[test]
+    fn only_a_full_git_id_is_asked_for() {
+        let mut m = Manifest::empty(Path::new("/x"));
+        let mut id = |vcs: &str, id: &str| {
+            m.commit = Some(Commit {
+                vcs: vcs.into(),
+                id: id.into(),
+            });
+            git_commit_of(&m).map(str::to_owned)
+        };
+        let full = "a".repeat(40);
+        assert_eq!(id("git", &full), Some(full.clone()));
+        assert_eq!(id("git", "HEAD"), None);
+        assert_eq!(id("hg", &full), None);
     }
 }
