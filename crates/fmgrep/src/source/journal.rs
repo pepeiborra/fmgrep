@@ -21,8 +21,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::diagnostic::Diagnostic;
 
+pub use fmgrep_watchman::Token;
 #[cfg(unix)]
-mod watchman;
+use fmgrep_watchman::Watchman;
 
 const VERSION: u32 = 2;
 /// The version of a checkout's record: 3 keeps the digest of its index.
@@ -80,7 +81,7 @@ pub fn request_watch(root: &Path, files: usize) {
     };
     let asked = local(&root).and_then(|()| {
         #[cfg(unix)]
-        return watchman::Watchman::find(ASK_WAIT).and_then(|w| w.watch(&root).map(drop));
+        return find(ASK_WAIT).and_then(|w| w.watch(&root).map(drop));
         #[cfg(not(unix))]
         return Err("no change source on this platform".to_owned());
     });
@@ -98,21 +99,33 @@ pub fn reported_cap(docs: usize) -> usize {
     (docs / 8).max(64)
 }
 
-/// A watchman clock of the watch on a tree, and the daemon that gave it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Token {
-    pub sock: String,
-    pub watch: String,
-    /// The tree, relative to `watch`.
-    pub relative: String,
-    pub clock: String,
-}
-
 /// The index a record is of: its canonical directory, and when it began.
 #[derive(Clone, Debug)]
 pub struct Index {
     pub dir: PathBuf,
     pub started_ns: i64,
+}
+
+/// The socket in `$WATCHMAN_SOCK`, when it is set; tests read the one
+/// their thread gives.
+#[cfg(unix)]
+fn given() -> Option<PathBuf> {
+    #[cfg(test)]
+    return crate::tests::WATCHMAN.with_borrow(Clone::clone);
+    #[cfg(not(test))]
+    return std::env::var_os("WATCHMAN_SOCK").map(PathBuf::from);
+}
+
+/// [`given`], else the socket that `watchman get-sockname` gives within
+/// [`FIND_WAIT`]; calls get `budget` after that. Tests run only the program
+/// they are given.
+#[cfg(unix)]
+fn find(budget: Duration) -> Result<Watchman, String> {
+    #[cfg(test)]
+    let program = crate::tests::WATCHMAN_PROGRAM.with_borrow(Clone::clone);
+    #[cfg(not(test))]
+    let program = PathBuf::from("watchman");
+    Watchman::find(given(), &program, FIND_WAIT, budget)
 }
 
 /// The type of the filesystem holding canonical `root`, from
@@ -517,7 +530,7 @@ pub fn ask(
         let (why, taken) = match record.and_then(same_socket) {
             Ok(record) => {
                 let sock = record.token.sock.clone().into();
-                let w = watchman::Watchman::at(sock, ASK_WAIT).served(served);
+                let w = Watchman::at(sock, ASK_WAIT).served(served);
                 match later(&w, &record, root, docs, left_out) {
                     Ok(asked) => return asked,
                     Err((why, token)) if w.late() => {
@@ -578,7 +591,7 @@ pub fn again(root: &Path, last: Option<&Token>) -> Again {
         let Some(last) = last else {
             return renew(root, "no token from an earlier query");
         };
-        let w = watchman::Watchman::at(last.sock.clone().into(), ASK_WAIT).served(true);
+        let w = Watchman::at(last.sock.clone().into(), ASK_WAIT).served(true);
         let token = match w.mark(root) {
             Ok(token) => token,
             Err(why) if w.late() => {
@@ -610,7 +623,7 @@ pub fn again(root: &Path, last: Option<&Token>) -> Again {
 /// the last token cannot answer, for reason `why`.
 #[cfg(unix)]
 fn renew(root: &Path, why: &str) -> Again {
-    match watchman::Watchman::find(ASK_WAIT).and_then(|w| w.served(true).mark(root)) {
+    match find(ASK_WAIT).and_then(|w| w.served(true).mark(root)) {
         Ok(token) => Again {
             token: Some(token),
             why: Some(once(why, true)),
@@ -627,7 +640,7 @@ fn renew(root: &Path, why: &str) -> Again {
 /// keeps: the variable chooses the daemon.
 #[cfg(unix)]
 fn same_socket(record: Record) -> Result<Record, String> {
-    match watchman::Watchman::given() {
+    match given() {
         Some(sock) if sock != Path::new(&record.token.sock) => Err(format!(
             "WATCHMAN_SOCK is {}, and the record keeps {}",
             sock.display(),
@@ -641,7 +654,7 @@ fn same_socket(record: Record) -> Result<Record, String> {
 /// the baseline; or why not, with the token if it was taken.
 #[cfg(unix)]
 fn later(
-    w: &watchman::Watchman,
+    w: &Watchman,
     record: &Record,
     root: &Path,
     docs: usize,
@@ -675,13 +688,13 @@ fn later(
 fn first(root: &Path, taken: Option<Token>, served: bool) -> Result<Token, (String, bool)> {
     match taken {
         Some(token) => Ok(token),
-        None => match watchman::Watchman::find(ASK_WAIT) {
+        None => match find(ASK_WAIT) {
             Ok(w) => {
                 let w = w.served(served);
                 w.mark(root).map_err(|why| (why, w.late()))
             }
             Err(why) => {
-                let late = watchman::late_find(&why);
+                let late = fmgrep_watchman::late_find(&why);
                 Err((why, late))
             }
         },
@@ -752,7 +765,7 @@ fn look(root: &Path, of: &Of) -> Remembered {
     {
         let why = match Record::read(root_str, of).and_then(same_socket) {
             Ok(record) => {
-                let w = watchman::Watchman::at(record.token.sock.clone().into(), CHECKOUT_WAIT);
+                let w = Watchman::at(record.token.sock.clone().into(), CHECKOUT_WAIT);
                 match w.mark(root) {
                     Ok(token) => {
                         let (baseline, extra) = (record.baseline, record.extra);
@@ -775,7 +788,7 @@ fn look(root: &Path, of: &Of) -> Remembered {
             }
             Err(why) => why,
         };
-        match watchman::Watchman::find(CHECKOUT_WAIT).and_then(|w| w.mark(root)) {
+        match find(CHECKOUT_WAIT).and_then(|w| w.mark(root)) {
             Ok(token) => Remembered::Fresh { token, why },
             Err(why) => Remembered::Cannot(why),
         }

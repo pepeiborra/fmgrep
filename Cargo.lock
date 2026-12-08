@@ -242,6 +242,7 @@ version = "0.2.0"
 dependencies = [
  "clap",
  "docfm",
+ "fmgrep-watchman",
  "globset",
  "grep-matcher",
  "grep-printer",
@@ -261,6 +262,15 @@ dependencies = [
  "tracing",
  "typed-index-collections",
  "zerocopy",
+]
+
+[[package]]
+name = "fmgrep-watchman"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
