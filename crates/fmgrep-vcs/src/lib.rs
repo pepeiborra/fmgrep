@@ -5,8 +5,10 @@
 //! optional lock, follows no replace ref, never fetches a missing object,
 //! never prompts, and reads nothing on stdin.
 
+mod index;
 mod repo;
 
+pub use index::Entry as Tracked;
 pub use repo::{Head, Kind, Repo, system_attributes, system_config};
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -297,12 +299,6 @@ pub fn entries(out: &[u8]) -> impl Iterator<Item = Result<Entry<'_>, String>> {
         let ([mode, _type, oid], path) = fields(r, "ls-tree")?;
         Ok(Entry { mode, oid, path })
     })
-}
-
-/// One record of `git ls-files -s -z`: `<mode> <oid> <stage>\t<path>`.
-pub fn entry(r: &[u8]) -> Result<Entry<'_>, String> {
-    let ([mode, oid, _stage], path) = fields(r, "ls-files")?;
-    Ok(Entry { mode, oid, path })
 }
 
 /// The three fields of record `r` before its tab, and its path; `what`

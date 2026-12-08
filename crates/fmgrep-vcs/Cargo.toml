@@ -15,6 +15,7 @@ authors.workspace = true
 gix-config = "0.63.0"
 gix-discover = "0.58.0"
 gix-hash = { version = "0.29.0", features = ["sha1", "sha256"] }
+gix-index = { version = "0.59.0", features = ["sha1", "sha256"] }
 gix-path = "0.14.2"
 gix-ref = { version = "0.70.0", features = ["sha1", "sha256"] }
 

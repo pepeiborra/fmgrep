@@ -167,7 +167,7 @@ impl Repo {
         &self.common_dir
     }
 
-    fn hash_kind(&self) -> gix_hash::Kind {
+    pub(crate) fn hash_kind(&self) -> gix_hash::Kind {
         let file = gix_config::File::from_path_no_includes(
             self.common_dir.join("config"),
             gix_config::Source::Local,

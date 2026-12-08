@@ -157,18 +157,34 @@ fn later_searches_ask_watchman_not_git() {
     assert_eq!(stdout(&out), stdout(&r.oracle("", &["-l", "printk"])));
 }
 
-/// The git runs of `runs` without the `-C <checkout>` that starts each.
+/// The run that a library makes, with no `-C`, to find the installation's
+/// config file.
+const LIBRARY_CONFIG: &str = "config -lz --show-origin --no-includes --show-scope --name-only";
+
+/// The git runs of `runs` without the `-C <checkout>` that starts each,
+/// less the library's own run to find the installation's config file. Any
+/// other run without a `-C` stays, so that a stray one is seen.
 fn bare(runs: Vec<String>) -> Vec<String> {
     let rest = |run: String| match run.strip_prefix("-C ").and_then(|r| r.split_once(' ')) {
         Some((_, rest)) => rest.to_owned(),
         None => run,
     };
-    runs.into_iter().map(rest).collect()
+    runs.into_iter()
+        .filter(|run| run != LIBRARY_CONFIG)
+        .map(rest)
+        .collect()
 }
 
-/// The one git run that tells whether the index still holds what the
-/// record saw: `git ls-files -z -s -v`.
-const LS_FILES: &str = "ls-files -z -s -v";
+/// A git run without `-C` is not hidden, except the library's own.
+#[test]
+fn bare_keeps_a_stray_run() {
+    let runs = vec![
+        LIBRARY_CONFIG.to_owned(),
+        "-C /w ls-files -z -s -v".to_owned(),
+        "status --porcelain=v2".to_owned(),
+    ];
+    assert_eq!(bare(runs), ["ls-files -z -s -v", "status --porcelain=v2"]);
+}
 
 /// A search from a checkout with a daemon: the baseline, with its one
 /// warning that git was asked; then `setup` (before it) and `change`
@@ -193,19 +209,17 @@ fn after(
     Some((out, bare(runs)))
 }
 
-/// What the search ran when the index moved but its entries did not: one
-/// `ls-files`, no ask.
+/// What the search ran when the index moved but its entries did not: no
+/// git, no ask.
 fn checked_only(out: &Output, runs: &[String]) {
     assert_eq!(stderr(out), "");
-    assert_eq!(runs, [LS_FILES]);
+    assert!(runs.is_empty(), "{runs:?}");
 }
 
 /// What it ran when the entries changed with nothing that git refuses:
-/// `ls-files`, then what finds whether git would convert a file; no
-/// `status`.
+/// what finds whether git would convert a file; no `status`.
 fn checked_and_converts(out: &Output, runs: &[String]) {
     assert_eq!(stderr(out), "");
-    assert_eq!(runs[0], LS_FILES);
     let asked = |r: &String| r.starts_with("status") || r.starts_with("diff-tree");
     assert!(!runs.iter().any(asked), "{runs:?}");
 }
@@ -518,14 +532,14 @@ fn one_ask_of_git_runs_few_processes() {
     let sock = r.s.path("no-daemon");
     let (out, runs) = unwatched(&r, &log, &path, &sock, &[], &["-l", "printk"]);
     assert_eq!(stdout(&out), "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n");
-    let want = ["status", "ls-files", "ls-files", "ls-files"];
+    let want = ["status", "ls-files", "ls-files"];
     assert_eq!(commands(&runs), want, "without watchman: {runs:?}");
     if r.daemon.is_none() {
         return;
     }
     let (out, runs) = logged(&r, &log, &path, &["-l", "printk"]);
     assert_eq!(stdout(&out), "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n");
-    let want = ["status", "ls-files", "ls-files", "ls-files"];
+    let want = ["status", "ls-files", "ls-files"];
     assert_eq!(commands(&runs), want, "with watchman: {runs:?}");
 }
 

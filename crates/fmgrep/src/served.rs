@@ -165,10 +165,12 @@ pub fn after(
 /// Such a file can be missing from the tree, and so from the index, while
 /// git status shows no change.
 fn hides_none(folder: &Path) -> Result<(), String> {
-    let listed = git(folder, &["ls-files", "-v", "-z"])?;
-    let hidden = records(&listed)
-        .filter(|r| r.starts_with(b"S ") || r.first().is_some_and(u8::is_ascii_lowercase))
-        .count();
+    let repo = fmgrep_vcs::Repo::discover(folder).ok_or_else(|| fmgrep_vcs::no_repo(folder))?;
+    let mut hidden = 0;
+    repo.tracked(|entry| {
+        hidden += usize::from(entry.hidden());
+        Ok(())
+    })?;
     match hidden {
         0 => Ok(()),
         n => Err(format!(
