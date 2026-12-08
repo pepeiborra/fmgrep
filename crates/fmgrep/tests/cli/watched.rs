@@ -761,8 +761,12 @@ fn another_choice_of_config_files_asks_git_again() {
     }
 }
 /// Searches started together in one checkout ask git once: the others
-/// wait for the first, then read what it saved. Each answers right. The
-/// one that asked prints the warning, and the others print nothing.
+/// wait for the first, then read what it saved. Each answers right. A
+/// search that waits past the bound asks git as well, and says so under
+/// verbose. A watchman that is slow to answer makes a search ask git too,
+/// as it does anywhere, whether it reads the record first or not. So at
+/// most one search asks for want of a record without giving up (exactly
+/// one when no watchman was late), and every other ask is explained.
 #[test]
 fn searches_started_together_ask_git_once() {
     let r = Remote::new(&FILES);
@@ -794,6 +798,7 @@ fn searches_started_together_ask_git_once() {
             cmd.env("WATCHMAN_SOCK", &daemon.sock)
                 .env("FMGREP_SERVER", &r.addr)
                 .env("PATH", &path)
+                .env("FMGREP_VERBOSE", "1")
                 .args(["-l", "printk"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -802,22 +807,46 @@ fn searches_started_together_ask_git_once() {
         })
         .collect();
     let want = stdout(&r.oracle("", &["-l", "printk"]));
-    let mut said = Vec::new();
+    let ask = format!(
+        "warning: asked git what differs from the served commit {} (no record of an earlier \
+         search; took ",
+        &r.commit[..7]
+    );
+    // An ask whose reason is a watchman that was too slow, whether it
+    // came before or after the search read the record.
+    let came_late = |l: &&str| l.starts_with("warning:") && l.contains(" did not answer within ");
+    let (mut asked, mut asked_alone, mut lates) = (0, 0, 0);
     for child in children {
         let out = child.wait_with_output().unwrap();
         assert_eq!(stdout(&out), want);
-        if !stderr(&out).is_empty() {
-            said.push(out);
+        let text = stderr(&out);
+        let count = |start: &str| text.lines().filter(|l| l.starts_with(start)).count();
+        let first = count(&ask);
+        let late = text.lines().filter(came_late).count();
+        let gave_up = text.lines().any(|l| {
+            l.starts_with("note: another search held ")
+                && l.ends_with(" for 2 s; asked git as well")
+        });
+        // Every warning is one of the two asks, and a search asks once.
+        assert_eq!(count("warning:"), first + late, "{text}");
+        assert!(first + late <= 1, "{text}");
+        asked += first + late;
+        lates += late;
+        // Under load, asks that the lock does not prevent are a search
+        // that gave up waiting and one whose watchman was slow.
+        if first == 1 && !gave_up {
+            asked_alone += 1;
         }
     }
-    assert_eq!(said.len(), 1, "one search asked git");
-    asked_again(&r, &said[0], "no record of an earlier search");
+    // The first search may itself have a late watchman, and then its ask
+    // is explained by that and not by the missing record.
+    assert!(asked_alone <= 1, "one search asked git within the bound");
+    if lates == 0 {
+        assert_eq!(asked_alone, 1, "one search asked git within the bound");
+    }
     let runs = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(
-        runs.lines().filter(|l| l.contains("status")).count(),
-        1,
-        "{runs}"
-    );
+    let statuses = runs.lines().filter(|l| l.contains("status")).count();
+    assert_eq!(statuses, asked, "{runs}");
 }
 
 /// A search that cannot take the lock of its checkout asks git all the
