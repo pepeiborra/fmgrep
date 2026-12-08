@@ -6,9 +6,9 @@ use crate::blobs::{create_sink, finish_sink};
 use crate::docs;
 use crate::manifest::{MANIFEST_FORMAT, Manifest, create_output_dir, write_manifest};
 use crate::plan::shard_bytes;
+use crate::served;
 use crate::sharded::DocfmIndex;
 use crate::source::{request_watch, write_stamps, write_walk};
-use crate::vcs::served;
 use crate::wire::IndexSummary;
 
 /// The default index directory, under the indexed folder.

@@ -60,6 +60,7 @@ mod plan;
 mod probe;
 mod query;
 mod remote;
+mod served;
 mod sharded;
 mod sink;
 mod source;
@@ -67,11 +68,12 @@ mod term;
 #[cfg(test)]
 mod tests;
 mod unified;
-mod vcs;
 mod verbose;
 mod verify;
 mod walk;
 mod wire;
+
+use fmgrep_vcs as vcs;
 
 pub use cli::run;
 pub use pattern::plain_literal;

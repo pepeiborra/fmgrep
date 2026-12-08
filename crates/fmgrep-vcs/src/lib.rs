@@ -9,8 +9,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-pub mod served;
-
 /// What `git rev-parse --local-env-vars` lists: variables that point git
 /// at another repository, index or object store than the directory's.
 const REPO_VARS: [&str; 16] = [
@@ -387,7 +385,7 @@ mod tests {
     use std::path::Path;
 
     use super::{bool_or_str, command, filter_keys, listed, path_of, values};
-    use crate::vcs::{git, line, records};
+    use crate::{git, line, records};
 
     /// A git built with gettext says its warnings in the user's language, and
     /// a caller that matches a line of them would then see nothing: the
