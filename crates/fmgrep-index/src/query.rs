@@ -279,14 +279,27 @@ pub fn run_query(req: &QueryRequest<'_>, sink: &mut dyn MatchSink) -> Result<Out
         &mut left_out,
     )?;
     loaded.note_stale(&req.manifest.files);
-    let report = answer(&index, &mut loaded, req, sink, &mut left_out);
+    let report = answer_started(&index, &mut loaded, req, sink, &mut left_out);
     tracing::info_span!("drop").in_scope(|| drop((index, loaded)));
     report
 }
 
-/// Answer every term, or the expression, from `index` and `loaded`; then
-/// save the watchman token and what differs.
+/// Begin a query, then [`answer_started`].
 pub fn answer(
+    index: &DocfmIndex,
+    loaded: &mut Loaded,
+    req: &QueryRequest<'_>,
+    sink: &mut dyn MatchSink,
+    left_out: &mut Vec<Diagnostic>,
+) -> Result<OutputReport, String> {
+    loaded.docs.begin();
+    answer_started(index, loaded, req, sink, left_out)
+}
+
+/// Answer every term, or the expression, from `index` and `loaded`, whose
+/// query [`Loaded::note_stale`] or [`answer`] began; then save the watchman
+/// token and what differs.
+pub fn answer_started(
     index: &DocfmIndex,
     loaded: &mut Loaded,
     req: &QueryRequest<'_>,
@@ -503,7 +516,6 @@ fn answer_terms(
 ) -> Result<OutputReport, String> {
     let manifest = req.manifest;
     let num_docs = manifest.files.len();
-    loaded.docs.begin();
     let docs = &mut loaded.docs;
 
     // Every pattern is prepared before any probing.

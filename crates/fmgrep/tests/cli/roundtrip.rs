@@ -1450,7 +1450,6 @@ pub(crate) fn check_spans(err: &str, store_docs: bool, wall: Duration) {
     shape.sort();
     let mut want = vec![
         ("search", None),
-        ("locate", Some("search")),
         ("manifest", Some("search")),
         ("load", Some("search")),
         ("open", Some("load")),
@@ -1459,7 +1458,6 @@ pub(crate) fn check_spans(err: &str, store_docs: bool, wall: Duration) {
         ("wait", Some("load")),
         ("query", Some("search")),
         ("save", Some("search")),
-        ("drop", Some("search")),
         ("flush", None),
     ];
     if !store_docs {

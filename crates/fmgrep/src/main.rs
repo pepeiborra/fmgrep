@@ -1,3 +1,3 @@
 fn main() {
-    fmgrep::run();
+    fmgrep::run_oneshot();
 }

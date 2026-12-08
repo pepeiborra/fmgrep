@@ -31,6 +31,18 @@ pub struct Part {
     corpus: (usize, u64),
 }
 
+impl Part {
+    /// Whether any of the client's files matched a term.
+    pub fn has_matches(&self) -> bool {
+        (self.report.queries.iter()).any(|term| term.docs_matched > 0)
+    }
+
+    /// The files and bytes the client searched.
+    pub fn corpus(&self) -> (usize, u64) {
+        self.corpus
+    }
+}
+
 /// Keeps each term's files.
 #[derive(Default)]
 struct Keep {

@@ -266,7 +266,6 @@ pub fn answer_expr(
     let manifest = req.manifest;
     let num_docs = manifest.files.len();
     let band = read_band(loaded.band);
-    loaded.docs.begin();
     let docs = &mut loaded.docs;
 
     let cover = match &req.filter {

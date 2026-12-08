@@ -1327,3 +1327,48 @@ fn a_path_needs_the_served_tree() {
 }
 
 mod text;
+
+/// `render_corpus`, the files and bytes of a client's own search, which the
+/// server adds to the statistics it renders: the sum, a refusal (-32602)
+/// when there are no rendered statistics for it, and an overflow (-32000).
+#[test]
+fn render_corpus_adds_to_the_rendered_statistics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let index = staged(tmp.path(), true);
+    let ask = |mode: &str, extra: &str| -> String {
+        let req = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"query","params":{{"terms":["printk"],"mode":"{mode}","stream":true,"rendered":true{extra}}}}}"#
+        );
+        let input = format!("{req}\n");
+        let mut out = Vec::new();
+        let words = argv(&[
+            "serve",
+            "--stdio",
+            "--no-watch",
+            &index.display().to_string(),
+        ]);
+        assert!(dispatch_to(&words, &mut input.as_bytes(), &mut out, false).is_ok());
+        String::from_utf8(out).unwrap()
+    };
+    let alone = ask("lines", r#","stats":true"#);
+    assert!(alone.contains("\n2 files searched\n"), "{alone}");
+    assert!(alone.contains("\n53 bytes searched\n"), "{alone}");
+    let more = ask("lines", r#","stats":true,"render_corpus":[5,2]"#);
+    assert!(more.contains("\n7 files searched\n"), "{more}");
+    assert!(more.contains("\n55 bytes searched\n"), "{more}");
+    let refused = ask("lines", r#","render_corpus":[5,2]"#);
+    assert!(refused.contains(r#""code":-32602"#), "{refused}");
+    assert!(
+        refused.contains("render_corpus needs rendered statistics"),
+        "{refused}"
+    );
+    // A report of counts prints no statistics: nothing to add to.
+    let counts = ask("counts", r#","stats":true,"render_corpus":[5,2]"#);
+    assert!(counts.contains(r#""code":-32602"#), "{counts}");
+    let over = ask(
+        "lines",
+        &format!(r#","stats":true,"render_corpus":[{},1]"#, u64::MAX),
+    );
+    assert!(over.contains(r#""code":-32000"#), "{over}");
+    assert!(over.contains("render_corpus files overflow"), "{over}");
+}

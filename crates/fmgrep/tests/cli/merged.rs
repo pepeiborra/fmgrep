@@ -589,6 +589,114 @@ fn an_interleaved_change_set_answers_as_a_local_index_in_every_mode() {
     }
 }
 
+/// Local changes that match nothing, so the client sends no matches and
+/// streams the server's rendered output (adding its own files and bytes to
+/// the statistics): in the modes that count files, as a local index prints.
+#[test]
+fn local_changes_that_match_nothing_stream_the_servers_output() {
+    let r = Remote::new(&FILES);
+    let c = &r.client;
+    r.s.write(
+        c,
+        &[("z.c", "zzz other changed\n"), ("y.c", "nothing here\n")],
+    );
+    for (rel, args) in [
+        ("", &["--stats", "printk"][..]),
+        ("", &["--stats", "-i", "printk"]),
+        ("", &["--stats", "--no-heading", "-o", "pr.ntk"]),
+        ("", &["--stats", "-l", "printk"]),
+        ("", &["--stats", "-g", "*.c", "printk"]),
+        ("dir", &["--stats", "printk"]),
+        ("", &["--json", "printk"]),
+        ("", &["--json", "--stats", "printk"]),
+        ("", &["--json", "--matches", "printk"]),
+        ("", &["--json", "--stats", "-e", "printk", "-e", "other"]),
+        ("", &["--stats", "--json", "--matches", "nothing-matches"]),
+        ("", &["--stats", "nothing-matches"]),
+    ] {
+        let code = r.same(rel, args);
+        assert_ne!(code, Some(2), "{rel} {args:?} failed");
+        // The server is asked for its output as it prints, not a frame a
+        // file, except for the counts of `--json` alone.
+        if rel.is_empty() {
+            let counts = args.contains(&"--json") && !args.contains(&"--matches");
+            let (_, q) = r.query_sent(args);
+            assert_eq!(q["params"]["rendered"] == true, !counts, "{args:?}: {q}");
+        }
+    }
+    // The totals are the files and bytes of both sides, as rg's: the five
+    // visible text files of the served commit and y.c, z.c counted once.
+    let out = stdout(&r.search(c, &["--stats", "printk"]));
+    assert_eq!(
+        stat(&out, "files searched"),
+        Some("6 files searched".into()),
+        "{out}"
+    );
+    let Ok(want) = std::process::Command::new("rg")
+        .current_dir(c)
+        // The index holds no binary file.
+        .args(["--stats", "-g", "!bin.dat", "printk"])
+        .output()
+    else {
+        eprintln!("skipped: rg is not on PATH");
+        return;
+    };
+    for key in STAT_KEYS {
+        assert_eq!(stat(&out, key), stat(&stdout(&want), key), "{key}: {out}");
+    }
+}
+
+/// The line of `--stats` output that ends with ` key`.
+fn stat(out: &str, key: &str) -> Option<String> {
+    let end = format!(" {key}");
+    out.lines().find(|l| l.ends_with(&end)).map(str::to_owned)
+}
+
+const STAT_KEYS: [&str; 5] = [
+    "matches",
+    "matched lines",
+    "files contained matches",
+    "files searched",
+    "bytes searched",
+];
+
+/// A PATH that is only a changed file that matches nothing: exit 1, and
+/// the statistics count that one file, as rg does.
+#[test]
+fn a_path_of_only_a_changed_file_that_matches_nothing_exits_one() {
+    let r = Remote::new(&FILES);
+    r.s.write(&r.client, &[("z.c", "zzz changed\n")]);
+    for args in [
+        &["--stats", "printk", "z.c"][..],
+        &["--json", "--stats", "printk", "z.c"],
+        &["--stats", "-c", "printk", "z.c"],
+        &["--stats", "-l", "printk", "z.c"],
+    ] {
+        r.same("", args);
+        let out = r.search(&r.client, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+        assert_eq!(r.warnings(&out), "", "{args:?}");
+    }
+    let out = stdout(&r.search(&r.client, &["--stats", "printk", "z.c"]));
+    assert_eq!(
+        stat(&out, "files searched"),
+        Some("1 files searched".into()),
+        "{out}"
+    );
+    let rg = std::process::Command::new("rg")
+        .current_dir(&r.client)
+        .args(["--stats", "printk", "z.c"])
+        .output();
+    let Ok(want) = rg else {
+        eprintln!("skipped: rg is not on PATH");
+        return;
+    };
+    assert_eq!(want.status.code(), Some(1));
+    for key in STAT_KEYS {
+        assert_eq!(stat(&out, key), stat(&stdout(&want), key), "{key}: {out}");
+    }
+}
+
 /// A file's matches past its first 1,000 matched lines print without
 /// colour, whichever side searched the file: the server's big file and
 /// the client's print as a local index prints them.

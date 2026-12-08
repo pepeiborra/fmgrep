@@ -31,6 +31,10 @@
 
 - A search with no matches from a subdirectory checks that a file was searched from the files the cwd and globs keep, plus the files added since indexing. 0.2.0 read the path table of the whole index again.
 
+- A search through a server from a checkout whose changed files match nothing prints the server's output as it comes, as for a clean checkout, instead of one frame per file. The request has a new field `render_corpus` ([docs/protocol.md](docs/protocol.md)) that adds the client's files and bytes to `--stats`.
+
+- A search with a local index leaves the unmapping of the index to the process exit, and finds the index once. `FMGREP_VERBOSE` no longer shows the `locate` and `drop` rows ([docs/tuning.md](docs/tuning.md#spans)).
+
 ### Fixed
 
 - `--stats` works with `-c`, `--count-matches` and `-l`, and prints rg's block after their lines. It was refused with exit 2.
