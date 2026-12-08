@@ -645,7 +645,11 @@ replace refs and no fetch) and records HEAD only when all of these hold:
    file, and each file of the tree that the walk left out as binary or
    too large would be left out as its blob too. A file that git converts
    on checkout (line endings, a filter) differs here, though git status
-   shows no change.
+   shows no change, except a file with `eol=crlf` (and `text`, or `text=auto`
+   where git converts the blob) from a `.gitattributes` file of HEAD alone,
+   no other converting attribute, and no pattern in `info/attributes`: it
+   equals its blob with each LF that no CR precedes turned into CRLF. That
+   costs one `git check-attr --source HEAD` (git 2.40) per such repository.
 
 The build then prints `note: the index holds commit <id>`; otherwise
 `note: the index records no served commit (<why>)`, and the manifest has

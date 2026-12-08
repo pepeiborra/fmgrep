@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::checkout::{Held, Local, changes, converts, resolve, short, tracked};
+use crate::checkout::{Held, Local, changes, converts, resolve, short, tracked_info};
 use crate::diagnostic::Diagnostic;
 use crate::filter::PathFilter;
 use crate::source::{Of, Remembered, remember, remembered, unsaid};
@@ -57,7 +57,7 @@ pub fn skip_list(
                 baseline,
                 extra,
                 changed,
-            } => match since(top, baseline, &extra, changed) {
+            } => match since(top, baseline, &extra, changed, commit) {
                 Ok((skip, extra)) => {
                     if let Err(line) = remember(top, &of, token, skip.clone(), extra) {
                         left_out.push(Diagnostic::Unsaved(line));
@@ -306,6 +306,7 @@ fn since(
     mut skip: Vec<String>,
     extra: &Value,
     changed: Vec<String>,
+    commit: &str,
 ) -> Result<(Vec<String>, Value), String> {
     let malformed = |_| "the record is malformed".to_owned();
     let git: Vec<String> = serde_json::from_value(extra["git"].clone()).map_err(malformed)?;
@@ -336,10 +337,13 @@ fn since(
     }
     if moved.contains(&&index) {
         let asked = || format!("{index} changed");
-        let digest = tracked(top).map_err(|_| asked())?;
+        let (digest, attrs_as_tracked, has_attrs) = tracked_info(top).map_err(|_| asked())?;
         if digest != entries {
             let held = listed.insert(settings(top));
-            converts(top, Some(&held[..]).filter(|l| !l.is_empty())).map_err(|_| asked())?;
+            let held = Some(&held[..]).filter(|l| !l.is_empty());
+            let differs = !attrs_as_tracked
+                || (skip.iter()).any(|p| p.rsplit('/').next() == Some(".gitattributes"));
+            converts(top, held, differs, has_attrs, commit).map_err(|_| asked())?;
             extra["entries"] = Value::String(digest);
         }
     }

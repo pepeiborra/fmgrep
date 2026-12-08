@@ -80,7 +80,8 @@ The causes include:
   commit;
 - git hides or converts files: assume-unchanged or skip-worktree
   entries, a sparse checkout, a filter, line-ending, `ident` or encoding
-  conversion that applies to a tracked file;
+  conversion that applies to a tracked file (not `eol=crlf` from the
+  repository's own `.gitattributes`, nor `text` where it changes nothing);
 - the checkout holds a submodule, or an `.ignore` or `.rgignore` file
   above it holds a pattern that can match a file of it (a `.gitignore`
   above a repository applies to nothing in it, as in rg, nor does a

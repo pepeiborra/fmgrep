@@ -79,6 +79,17 @@ impl Remote {
     /// The served commit holds `files`, on top of a commit that holds
     /// `first` (none when empty).
     pub fn after(first: &[(&str, &str)], files: &[(&str, &str)]) -> Self {
+        Self::built(first, files, |_, _| {})
+    }
+
+    /// [`Self::after`], with `prepare` run on the origin once it has the
+    /// served commit and before the index is built: a checkout again of a
+    /// file, say, that git converts.
+    pub fn built(
+        first: &[(&str, &str)],
+        files: &[(&str, &str)],
+        prepare: fn(&Sandbox, &Path),
+    ) -> Self {
         let s = Sandbox::new();
         let origin = match first {
             [] => s.repo("origin", files),
@@ -99,6 +110,7 @@ impl Remote {
                 origin
             }
         };
+        prepare(&s, &origin);
         let commit = s.head(&origin);
         let (index, note) = s.index(&origin, "idx");
         assert!(note.contains(&commit), "{note}");

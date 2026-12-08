@@ -30,6 +30,32 @@ fn a_short_id_is_cut_only_at_a_character() {
     assert_eq!(short(odd), odd);
 }
 
+/// Whether each directory's `.gitattributes` on disk is a tracked one:
+/// not one seen through a directory that is a symlink, nor one untracked.
+#[test]
+fn a_gitattributes_below_a_symlinked_directory_is_not_a_tracked_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let top = std::fs::canonicalize(tmp.path()).unwrap();
+    crate::vcs::git(&top, &["init", "-q"]).unwrap();
+    for rel in [".gitattributes", "a/b/.gitattributes", "a/b/c/f", "d/f"] {
+        std::fs::create_dir_all(top.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(top.join(rel), "*.c text\n").unwrap();
+    }
+    crate::vcs::git(&top, &["add", "."]).unwrap();
+    let ok = || super::tracked_info(&top).unwrap().1;
+    assert!(ok());
+    // An untracked one, in a directory that holds tracked files.
+    std::fs::write(top.join("d/.gitattributes"), "").unwrap();
+    assert!(!ok());
+    std::fs::remove_file(top.join("d/.gitattributes")).unwrap();
+    assert!(ok());
+    // A symlink where a tracked directory was keeps the file out of the tree.
+    std::fs::rename(top.join("a"), top.join("real")).unwrap();
+    std::os::unix::fs::symlink("real", top.join("a")).unwrap();
+    assert!(top.join("a/b/.gitattributes").exists());
+    assert!(!ok());
+}
+
 /// Only a full git commit id is handed to git. Another VCS, a ref, or
 /// text that is not hex makes the search the server's alone, with the
 /// warning, before git runs: a ref such as `HEAD` would name a commit of

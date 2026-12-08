@@ -91,6 +91,32 @@ pub fn noted(dir: &Path, args: &[&str]) -> Result<(Vec<u8>, String), String> {
     }
 }
 
+/// The stdout of `git -C dir <args>` with `env` set and `input` on its
+/// stdin, or why there is none.
+pub fn git_with_input(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    input: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut cmd = command(dir, args);
+    cmd.envs(env.iter().copied()).stdin(Stdio::piped());
+    let mut child = cmd.spawn().map_err(spawn_failed)?;
+    let mut stdin = child.stdin.take().expect("piped");
+    // The writer runs apart: git answers as it reads.
+    let out = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = stdin.write_all(input);
+        });
+        child.wait_with_output()
+    });
+    let out = out.map_err(spawn_failed)?;
+    match out.status.success() {
+        true => Ok(out.stdout),
+        false => Err(failed(&out.stderr, out.status)),
+    }
+}
+
 /// Whether the repository at `dir` has the commit `id`, as `git cat-file
 /// --batch-check` says; or why git cannot tell, in git's words. Git
 /// prints `missing` for an object it lacks, and fails for a repository it
