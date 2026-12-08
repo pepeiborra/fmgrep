@@ -53,7 +53,7 @@ pub fn build_shards<T: Send>(
             return Err(e);
         }
         refuse(format!(
-            "corpus holds no indexable bytes ({} doc(s), 0 non-empty)",
+            "corpus holds no files ({} doc(s))",
             cuts.num_docs()
         ));
     }

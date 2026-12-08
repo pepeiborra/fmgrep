@@ -580,6 +580,8 @@ fn hold<'m>(req: &ServeRequest<'m>) -> Result<Served<'m>, String> {
         req.corpus_root,
         ask,
         Some(files),
+        // A server answers any search: it opens every shard.
+        None,
         &mut left_out,
     );
     super::print_diagnostics(left_out);

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,18 @@ pub struct QueryRequest<'a> {
     pub report_none: bool,
     /// Whether the search says how it plans each term (`FMGREP_VERBOSE=2`).
     pub plans: bool,
+}
+
+impl QueryRequest<'_> {
+    /// Ascending disjoint id ranges of the indexed files this search keeps,
+    /// as [`PathFilter::cover`]; None when it is unbounded. The shards that
+    /// overlap it are the ones the search needs.
+    pub fn cover(&self) -> Result<Option<Vec<Range<usize>>>, String> {
+        match &self.filter {
+            Some(f) => f.cover(&self.manifest.files),
+            None => Ok(None),
+        }
+    }
 }
 
 mod boolean;
@@ -136,7 +149,10 @@ fn covers(index: usize, manifest: &Manifest) -> Result<(), String> {
 /// the index load the files layout re-checks what watchman names, else
 /// stats every doc and discovers added files; `ask` says when watchman is
 /// asked, at load and in [`Loaded::recheck`]. `checked` is the manifest's
-/// paths when the caller has checked them already, as a server has. What the
+/// paths when the caller has checked them already, as a server has. `within`
+/// is the id ranges the search needs ([`QueryRequest::cover`]); only the
+/// shards that overlap them are opened, all of them for None, and the search
+/// must stay inside them. What the
 /// check leaves out goes to `left_out`, also when the load fails. The caller
 /// then calls [`note_stale`], after it prints those.
 pub fn load(
@@ -145,6 +161,7 @@ pub fn load(
     corpus_root: Option<&Path>,
     ask: Ask,
     checked: Option<Checked<'_>>,
+    within: Option<&[Range<usize>]>,
     left_out: &mut Vec<Diagnostic>,
 ) -> Result<(DocfmIndex, Loaded), String> {
     let load_start = Instant::now();
@@ -168,8 +185,8 @@ pub fn load(
             let fresh = check_changes(scope, &check, docs_ref, files, checked, &mut found);
             (fresh, found)
         });
-        let index =
-            tracing::info_span!("index").in_scope(|| DocfmIndex::load(&blobs, &manifest.doc_lens));
+        let index = tracing::info_span!("index")
+            .in_scope(|| DocfmIndex::load(&blobs, manifest.num_docs, within));
         let wait = tracing::info_span!("wait").entered();
         let (fresh, found) = fresh.join().expect("the stat pass panicked");
         (index, fresh, wait, found)
@@ -277,12 +294,14 @@ pub fn listed(root: &Path, files: &[String]) -> Result<(DocfmIndex, Loaded), Str
 #[cfg(any(test, feature = "test-support"))]
 pub fn run_query(req: &QueryRequest<'_>, sink: &mut dyn MatchSink) -> Result<OutputReport, String> {
     let mut left_out = Vec::new();
+    let cover = req.cover()?;
     let (index, mut loaded) = load(
         req.index_dir,
         req.manifest,
         req.corpus_root,
         Ask::Load,
         None,
+        cover.as_deref(),
         &mut left_out,
     )?;
     loaded.note_stale(&req.manifest.files);

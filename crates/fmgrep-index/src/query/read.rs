@@ -296,6 +296,7 @@ mod tests {
                 None,
                 crate::fetch::Ask::Load,
                 None,
+                None,
                 &mut Vec::new(),
             )
             .unwrap();

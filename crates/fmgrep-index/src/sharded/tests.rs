@@ -160,7 +160,7 @@ fn load_from(
     lens: &[u64],
     doc_lens: &[u64],
 ) -> Result<DocfmIndex, String> {
-    DocfmIndex::load(&BlobSlots::open(dir, labels, lens)?, doc_lens)
+    DocfmIndex::load(&BlobSlots::open(dir, labels, lens)?, doc_lens.len(), None)
 }
 
 /// Persist every slot into a real `blobs.shard` and load it back.
@@ -562,7 +562,7 @@ impl Scan {
 }
 
 fn probes_of(docs: &[Document]) -> Vec<Probe> {
-    sample_probes(&docs.iter().collect::<Vec<_>>())
+    sample_probes(docs)
 }
 
 #[test]
@@ -639,8 +639,7 @@ fn probes_are_sampled_once_per_offset() {
 #[test]
 fn degenerate_corpora_refuse_loudly() {
     let cases: Vec<(Vec<Document>, &str)> = vec![
-        (Vec::new(), "no indexable bytes"),
-        (docs_of(&[b"", b""]), "no indexable bytes"),
+        (Vec::new(), "no files"),
         (docs_of(&[b"has\0nul"]), "separator byte"),
     ];
     // Every case here is one shard; a refusal with shards in flight is
@@ -669,16 +668,16 @@ fn degenerate_corpora_refuse_loudly() {
 
 /// The planned length counts every separator.
 #[test]
-fn over_limit_counts_every_separator() {
-    // 4 + 1 + 3 + 1 == 9 text bytes.
+fn shard_size_counts_every_separator() {
+    // 4 + 1 + 0 + 1 + 3 + 1 == 10 text bytes: the empty doc has its separator.
     let cuts = resident_cuts(&docs_of(&[b"aaaa", b"", b"bbb"]), 1 << 20);
     let cut = cuts.get(0).unwrap();
-    assert!(over_limit(&cut, 9).is_ok());
-    let err = over_limit(&cut, 8).unwrap_err();
+    assert_eq!(shard_size(&cut, 10), Ok(10));
+    let err = shard_size(&cut, 9).unwrap_err();
     for want in [
         "shard-00000000-00000003.bin",
-        "9 text bytes",
-        "8-byte limit",
+        "10 text bytes",
+        "9-byte limit",
         "FMGREP_SHARD_BYTES",
     ] {
         assert!(err.contains(want), "want {want:?}, got: {err}");

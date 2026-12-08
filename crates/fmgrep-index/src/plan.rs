@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 /// Global doc ranges, one per shard: contiguous, ascending, covering
-/// `0..num_docs`, each holding at least one non-empty doc.
+/// `0..num_docs`, each holding at least one doc.
 pub type ShardPlan = Vec<Range<usize>>;
 
 const SHARD_BYTES_VAR: &str = "FMGREP_SHARD_BYTES";
@@ -29,7 +29,6 @@ pub struct Cutter {
     start: usize,
     at: usize,
     bytes: u64,
-    kept: bool,
 }
 
 impl Cutter {
@@ -39,7 +38,6 @@ impl Cutter {
             start: 0,
             at: 0,
             bytes: 0,
-            kept: false,
         }
     }
 
@@ -47,24 +45,20 @@ impl Cutter {
     pub fn push(&mut self, len: u64) -> Option<Range<usize>> {
         let at = self.at;
         self.at += 1;
-        if len == 0 {
-            return None;
-        }
         let cost = len.saturating_add(1);
         let mut cut = None;
-        if self.kept && self.bytes.saturating_add(cost) > self.cap {
+        if self.bytes != 0 && self.bytes.saturating_add(cost) > self.cap {
             cut = Some(self.start..at);
             (self.start, self.bytes) = (at, 0);
         }
         self.bytes = self.bytes.saturating_add(cost);
-        self.kept = true;
         cut
     }
 
     /// The trailing shard, once the stream is over.
     pub fn finish(&mut self) -> Option<Range<usize>> {
-        self.kept.then(|| {
-            self.kept = false;
+        (self.bytes != 0).then(|| {
+            self.bytes = 0;
             self.start..self.at
         })
     }
@@ -73,9 +67,8 @@ impl Cutter {
 /// Cut documents of these lengths into shards of at most `cap` text bytes.
 ///
 /// Whole documents only, greedy in doc order, each costing its length plus
-/// its separator; a document over the cap forms its own shard. Empty
-/// documents index nothing and ride along in whichever range spans them.
-/// Empty when no document holds bytes.
+/// its separator, which an empty document costs too; a document over the
+/// cap forms its own shard. Empty when there is no document.
 #[cfg(test)]
 pub fn plan_shards(lens: &[u64], cap: u64) -> ShardPlan {
     let mut cutter = Cutter::of(cap);
@@ -84,11 +77,10 @@ pub fn plan_shards(lens: &[u64], cap: u64) -> ShardPlan {
     plan
 }
 
-/// Text bytes a slot holding `lens` builds: every non-empty document plus its
+/// Text bytes a slot holding `lens` builds: every document plus its
 /// separator, the same cost [`Cutter`] packs.
 pub fn shard_text_bytes(lens: &[u64]) -> u64 {
     lens.iter()
-        .filter(|&&len| len > 0)
         .fold(0u64, |sum, &len| sum.saturating_add(len).saturating_add(1))
 }
 
@@ -111,13 +103,8 @@ fn parse_label(label: &str) -> Option<Range<usize>> {
 /// Re-derive the plan a persisted index was built with.
 ///
 /// Every failure is a tampered inventory, not a recoverable one: a label that
-/// does not parse, ranges that do not partition `0..num_docs`, or a range
-/// holding no indexable document.
-pub fn plan_from_labels(
-    labels: &[String],
-    num_docs: usize,
-    doc_lens: &[u64],
-) -> Result<ShardPlan, String> {
+/// does not parse, or ranges that do not partition `0..num_docs`.
+pub fn plan_from_labels(labels: &[String], num_docs: usize) -> Result<ShardPlan, String> {
     let n = labels.len();
     let refuse = |what: String| {
         Err(format!(
@@ -126,12 +113,6 @@ pub fn plan_from_labels(
     };
     if n == 0 {
         return refuse("manifest lists no shard blob".to_string());
-    }
-    if doc_lens.len() != num_docs {
-        return refuse(format!(
-            "manifest holds {} doc length(s) for {num_docs} doc(s)",
-            doc_lens.len()
-        ));
     }
     let mut plan = ShardPlan::with_capacity(n);
     for label in labels {
@@ -144,14 +125,9 @@ pub fn plan_from_labels(
     }
     let mut at = 0usize;
     for (slot, range) in plan.iter().enumerate() {
-        if range.start != at || range.end < range.start || range.end > num_docs {
+        if range.start != at || range.end <= range.start || range.end > num_docs {
             return refuse(format!(
                 "manifest shard labels do not partition {num_docs} doc(s) at slot {slot}"
-            ));
-        }
-        if !doc_lens[range.clone()].iter().any(|&l| l > 0) {
-            return refuse(format!(
-                "manifest shard label at slot {slot} covers no indexable doc"
             ));
         }
         at = range.end;
@@ -184,11 +160,12 @@ mod tests {
             (&[2, 2, 2], 1, &[(0, 1), (1, 2), (2, 3)]),
             // An over-cap doc stands alone; its neighbours pack normally.
             (&[1, 100, 1], 4, &[(0, 1), (1, 2), (2, 3)]),
-            // Leading, interior and trailing empties ride along.
-            (&[0, 2, 0, 2, 0], 3, &[(0, 3), (3, 5)]),
+            // Leading, interior and trailing empties cost one byte each.
+            (&[0, 2, 0, 2, 0], 4, &[(0, 2), (2, 4), (4, 5)]),
             (&[0, 2, 0, 2, 0], 99, &[(0, 5)]),
-            // No indexable byte: no shard at all.
-            (&[0, 0], 99, &[]),
+            // Empty documents are documents: a shard holds them alone.
+            (&[0, 0], 99, &[(0, 2)]),
+            (&[0, 0, 0], 2, &[(0, 2), (2, 3)]),
             (&[], 99, &[]),
         ];
         for (lens, cap, want) in cases {
@@ -252,7 +229,7 @@ mod tests {
                 "shard-00000003-00000004.bin",
             ]
         );
-        assert_eq!(plan_from_labels(&labels, lens.len(), &lens).unwrap(), plan);
+        assert_eq!(plan_from_labels(&labels, lens.len()).unwrap(), plan);
     }
 
     #[test]
@@ -271,17 +248,9 @@ mod tests {
             swap(1, "shard-00000002-00000002.bin"),
             swap(1, "shard-00000001-00000003.bin"),
             swap(2, "shard-00000003-00000003.bin"),
-            // An empty-only range.
-            [
-                "shard-00000000-00000001.bin",
-                "shard-00000001-00000002.bin",
-                "shard-00000002-00000004.bin",
-            ]
-            .map(String::from)
-            .to_vec(),
         ];
         for labels in cases {
-            let err = plan_from_labels(&labels, lens.len(), &lens)
+            let err = plan_from_labels(&labels, lens.len())
                 .err()
                 .unwrap_or_else(|| panic!("labels {labels:?} must be refused"));
             assert!(
@@ -289,7 +258,20 @@ mod tests {
                 "got: {err}"
             );
         }
-        // A doc_lens table of the wrong length is refused too.
-        assert!(plan_from_labels(&good, lens.len(), &lens[..2]).is_err());
+        // So are labels that cover fewer or more documents than there are.
+        assert!(plan_from_labels(&good, lens.len() + 1).is_err());
+        assert!(plan_from_labels(&good, lens.len() - 1).is_err());
+    }
+
+    /// A label that holds no document is refused, though the ranges around
+    /// it still cover every document.
+    #[test]
+    fn an_empty_range_is_refused() {
+        let labels: Vec<String> = [(0, 1), (1, 1), (1, 3)]
+            .into_iter()
+            .map(|(a, b)| shard_label(&(a..b)))
+            .collect();
+        let err = plan_from_labels(&labels, 3).unwrap_err();
+        assert!(err.contains("do not partition 3 doc(s) at slot 1"), "{err}");
     }
 }

@@ -89,9 +89,9 @@ fn literal_within_skips_shards_outside_within() {
         b"printk printk",
         b"printk",
     ]);
-    // One doc per shard; the empty doc shares one.
+    // One doc per shard, the empty one too.
     let index = DocfmIndex::build_with_cap(&docs, 1);
-    assert_eq!(index.metas.len(), 5);
+    assert_eq!(index.metas.len(), 6);
     let everywhere = index
         .probe_literal(b"printk", None, &Default::default())
         .unwrap();

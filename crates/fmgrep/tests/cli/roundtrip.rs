@@ -655,6 +655,45 @@ fn a_miss_refuses_a_damaged_path_inside_the_searched_folder() {
     assert!(from_root.stdout.is_empty() && from_root.stderr.is_empty());
 }
 
+/// A search from a folder opens the shards of that folder only: with a
+/// shard of another folder damaged it answers as on a good index, and a
+/// search that needs the damaged shard says so, with exit 2.
+#[test]
+fn a_search_from_a_folder_does_not_open_the_shards_of_another() {
+    let sb = crate::git::Sandbox::new();
+    let tree = sb.repo(
+        "tree",
+        &[("a/x.txt", "printk in a\n"), ("b/y.txt", "printk in b\n")],
+    );
+    let index_dir = sb.path("idx");
+    let index = index_dir.display().to_string();
+    let out = sb
+        .fmgrep(&tree)
+        .env("FMGREP_SHARD_BYTES", "1")
+        .args(["index", "--store-docs", ".", "--output", &index])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "index: {}", stderr(&out));
+    // One shard for each file; damage the magic of the second one.
+    let path = index_dir.join("blobs.shard");
+    let mut raw = std::fs::read(&path).unwrap();
+    let magic = raw[..8].to_vec();
+    let second = raw[8..].windows(8).position(|w| w == magic).unwrap() + 8;
+    raw[second..second + 8].copy_from_slice(b"XXXXXXXX");
+    std::fs::write(&path, raw).unwrap();
+    let from_a = sb.run(&tree.join("a"), &["--index", &index, "-F", "printk"]);
+    assert_eq!(from_a.status.code(), Some(0), "{}", stderr(&from_a));
+    assert_eq!(
+        String::from_utf8_lossy(&from_a.stdout),
+        "x.txt:printk in a\n"
+    );
+    for from in [tree.join("b"), tree.clone()] {
+        let out = sb.run(&from, &["--index", &index, "-F", "printk"]);
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(stderr(&out).contains("shard slot 1: "), "{}", stderr(&out));
+    }
+}
+
 /// `status` is not a search: under `FMGREP_VERBOSE=1` it prints the same
 /// stdout, exits the same and prints no spans, on a good index and on a
 /// refused one.
