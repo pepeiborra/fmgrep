@@ -12,6 +12,8 @@
 #[cfg(unix)]
 mod client;
 #[cfg(unix)]
+pub mod fs;
+#[cfg(unix)]
 mod watchman;
 
 #[cfg(all(unix, any(test, feature = "fake")))]

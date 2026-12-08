@@ -15,6 +15,8 @@
 
 - A later search of a tree that watchman watches asks it a clock and one query, which also gives the next token, over one connection: two commands where 0.2.0 sent five. The tokens and what they list are the same.
 
+- On Linux, fmgrep tells a network filesystem (NFS, CIFS, 9p, Ceph and the like) by `statfs(2)`, once for each device, and reads `/proc/self/mountinfo` only for a FUSE tree, to tell `virtiofs` from bindfs or EdenFS. 0.2.0 parsed the mount table at every search. A tree on a network filesystem is still refused.
+
 ### Fixed
 
 - `--stats` works with `-c`, `--count-matches` and `-l`, and prints rg's block after their lines. It was refused with exit 2.

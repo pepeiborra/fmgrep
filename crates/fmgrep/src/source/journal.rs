@@ -70,8 +70,8 @@ pub fn not_due() -> String {
 /// watch the tree, waiting at most [`ASK_WAIT`] for its reply, which comes
 /// only once its crawl ends; the watch stays, and watchman crawls the tree
 /// while the index reads it. Takes no token, and asks nothing where no
-/// search asks: on a network filesystem, or when the mount table cannot
-/// be read. Why not, or that the crawl goes on, only under `--verbose`.
+/// search asks: on a network filesystem, or when the filesystem cannot
+/// be told. Why not, or that the crawl goes on, only under `--verbose`.
 pub fn request_watch(root: &Path, files: usize) {
     if !due(files) {
         return;
@@ -128,84 +128,23 @@ fn find(budget: Duration) -> Result<Watchman, String> {
     Watchman::find(given(), &program, FIND_WAIT, budget)
 }
 
-/// The type of the filesystem holding canonical `root`, from
-/// `/proc/self/mountinfo` on Linux; `None` elsewhere. Tests give their own
-/// mountinfo file, or none.
-fn filesystem_of(root: &Path) -> Result<Option<String>, String> {
-    #[cfg(test)]
-    let file = crate::tests::MOUNTS.with_borrow(Clone::clone);
-    #[cfg(not(test))]
-    let file = cfg!(target_os = "linux").then(|| PathBuf::from("/proc/self/mountinfo"));
-    let Some(file) = file else {
-        return Ok(None);
-    };
-    let mounts = std::fs::read_to_string(&file).map_err(|e| {
-        format!(
-            "cannot read {} to tell the tree's filesystem ({e})",
-            file.display()
-        )
-    })?;
-    Ok(filesystem(&mounts, root))
-}
-
-/// The type of the filesystem holding `root`, from mountinfo text: the
-/// longest mount point above it, the last one mounted there.
-fn filesystem(mountinfo: &str, root: &Path) -> Option<String> {
-    let mounts = mountinfo.lines().filter_map(|line| {
-        let (head, tail) = line.split_once(" - ")?;
-        let point = unescape(head.split(' ').nth(4)?);
-        let fs = tail.split(' ').next()?;
-        root.starts_with(&point).then_some((point.len(), fs))
-    });
-    mounts
-        .max_by_key(|&(len, _)| len)
-        .map(|(_, fs)| fs.to_owned())
-}
-
-/// A mount point as mountinfo writes it, `\040` for a space.
-fn unescape(field: &str) -> String {
-    let mut out = Vec::new();
-    let bytes = field.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let octal = bytes
-            .get(i + 1..i + 4)
-            .filter(|o| o.iter().all(u8::is_ascii_digit));
-        match (bytes[i], octal) {
-            (b'\\', Some(o)) => {
-                out.push(o.iter().fold(0u8, |n, d| n.wrapping_mul(8) + (d - b'0')));
-                i += 4;
-            }
-            (b, _) => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Whether watchman sees every change under canonical `root`; if not, why:
-/// it is on a network filesystem, or the mount table cannot be read, so
-/// that is not known.
+/// it is on a network filesystem, or the filesystem cannot be told, so that
+/// is not known. Tests give the filesystem's type, or none.
+#[cfg(unix)]
 fn local(root: &Path) -> Result<(), String> {
-    match filesystem_of(root)? {
-        Some(fs) if network(&fs) => Err(format!(
-            "{} is on {fs}, a network or shared filesystem: watchman does not see \
-             changes made there from other machines",
-            root.display()
-        )),
-        _ => Ok(()),
-    }
+    #[cfg(test)]
+    let fs = crate::tests::FILESYSTEM
+        .with_borrow(Clone::clone)
+        .transpose()?;
+    #[cfg(not(test))]
+    let fs = fmgrep_watchman::fs::type_of(root)?;
+    fmgrep_watchman::fs::check(fs.as_deref(), root)
 }
 
-/// Network filesystems: a file changed from another machine sends this
-/// machine no event, so watchman never lists it.
-fn network(fs: &str) -> bool {
-    let network = [
-        "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "ceph", "afs", "virtiofs", "lustre", "gpfs",
-    ];
-    network.contains(&fs)
+#[cfg(not(unix))]
+fn local(_: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// One search's state for the next, at [`path`].
@@ -501,7 +440,7 @@ pub fn pin(root: &Path, addr: &str, commit: Option<&str>) -> Result<(), String> 
 /// a token for the record; why watchman cannot say goes to `left_out`, worded
 /// for a server's queries if `served`, unless `served` and the cause
 /// lasts: then it is returned, for the server to refuse. On a network
-/// filesystem, or when the mount table cannot be read, there is no token,
+/// filesystem, or when the filesystem cannot be told, there is no token,
 /// so no record either.
 pub fn ask(
     root: &Path,
