@@ -871,7 +871,7 @@ fn a_file_staged_after_git_status_records_no_commit() {
     let s = Sandbox::new();
     let repo = s.repo("repo", &FILES);
     // The first git status edits a.c after it ran, and the walk reads the
-    // edit; the second restores a.c before it runs; git ls-files -v, the
+    // edit; the second restores a.c before it runs; git ls-tree, the
     // next git, stages the edit.
     let body = format!(
         "edit() {{ printf 'printk staged\\n' > \"$2/a.c\"; }}\n\
@@ -879,7 +879,7 @@ fn a_file_staged_after_git_status_records_no_commit() {
          'status '*)\n\
            [ -e '{seen}' ] && printf 'printk a\\n' > \"$2/a.c\" && exec \"$real\" \"$@\"\n\
            \"$real\" \"$@\"; code=$?; touch '{seen}'; edit \"$@\"; exit $code ;;\n\
-         'ls-files -v') edit \"$@\"; \"$real\" -C \"$2\" add a.c ;;\n\
+         'ls-tree -r') edit \"$@\"; \"$real\" -C \"$2\" add a.c ;;\n\
          esac\n",
         seen = s.path("seen").display()
     );

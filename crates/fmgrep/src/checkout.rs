@@ -302,20 +302,14 @@ pub fn over(n: usize, commit: &str) -> String {
 /// Staging a changed file, or a commit, leaves the digest as it was; it
 /// moves with the set of tracked paths, a mode or a tag.
 pub fn tracked_info(top: &Path) -> Result<(String, bool, bool), String> {
-    let listed = vcs::git(top, &["ls-files", "-z", "-s", "-v"])?;
+    let repo = vcs::Repo::discover(top).ok_or_else(|| vcs::no_repo(top))?;
     let mut hidden = 0;
     let mut digest = crate::source::FNV_BASIS;
     let mut dirs = std::collections::HashSet::from([String::new()]);
-    let (mut attrs, mut last) = (std::collections::HashSet::new(), b"" as &[u8]);
-    for r in vcs::records(&listed) {
-        // `<tag> <mode> <oid> <stage>\t<path>`: `S` is skip-worktree, a
-        // lowercase tag assume-unchanged.
-        let (tag, rest) = r.split_at(r.iter().position(|&b| b == b' ').unwrap_or(0));
-        if tag == b"S" || tag.first().is_some_and(u8::is_ascii_lowercase) {
-            hidden += 1;
-        }
-        let entry = vcs::entry(rest.get(1..).unwrap_or_default())?;
-        if entry.mode == "160000" {
+    let (mut attrs, mut last) = (std::collections::HashSet::new(), Vec::new());
+    repo.tracked(|entry| {
+        hidden += usize::from(entry.hidden());
+        if entry.is_submodule() {
             let path = String::from_utf8_lossy(entry.path);
             return Err(format!("the checkout holds a submodule ({path})"));
         }
@@ -327,17 +321,18 @@ pub fn tracked_info(top: &Path) -> Result<(String, bool, bool), String> {
             ""
         };
         if let Some(i) = entry.path.iter().rposition(|&b| b == b'/')
-            && entry.path[..i] != *last
+            && entry.path[..i] != last[..]
         {
-            last = &entry.path[..i];
-            let mut dir = String::from_utf8_lossy(last).into_owned();
+            last = entry.path[..i].to_vec();
+            let mut dir = String::from_utf8_lossy(&last).into_owned();
             while dirs.insert(dir.clone()) {
                 let Some(i) = dir.rfind('/') else { break };
                 dir.truncate(i);
             }
         }
+        let tag = [entry.tag];
         for part in [
-            tag,
+            &tag[..],
             entry.mode.as_bytes(),
             oid.as_bytes(),
             entry.path,
@@ -345,7 +340,8 @@ pub fn tracked_info(top: &Path) -> Result<(String, bool, bool), String> {
         ] {
             digest = crate::source::fnv_with(digest, part);
         }
-    }
+        Ok(())
+    })?;
     match hidden {
         0 => {
             // Parents first, each looked at once: a symlink, or anything
