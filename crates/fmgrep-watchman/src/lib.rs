@@ -10,6 +10,8 @@
 //! global hooks).
 
 #[cfg(unix)]
+mod client;
+#[cfg(unix)]
 mod watchman;
 
 #[cfg(all(unix, any(test, feature = "fake")))]

@@ -12,8 +12,7 @@
 //! calls share one deadline, and each failure says why.
 
 use std::cell::{Cell, RefCell};
-use std::io::{BufRead as _, BufReader, Read, Write as _};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead as _, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -22,6 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::Token;
+use crate::client::Conn;
 
 pub struct Watchman {
     sock: PathBuf,
@@ -34,21 +34,8 @@ pub struct Watchman {
     served: bool,
     /// The watch of the token taken last: a question to it need not sync.
     synced: RefCell<Option<String>>,
-}
-
-/// Reads that fail once the deadline passes.
-struct Until<'a>(&'a UnixStream, Instant);
-
-impl Read for Until<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.1.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        // macOS refuses (EINVAL) once the peer closed; the read then returns.
-        let _ = self.0.set_read_timeout(Some(left));
-        self.0.read(buf)
-    }
+    /// The connection of this search, once it has made one.
+    conn: RefCell<Option<Conn>>,
 }
 
 impl Watchman {
@@ -61,6 +48,7 @@ impl Watchman {
             late: Cell::new(false),
             served: false,
             synced: RefCell::new(None),
+            conn: RefCell::new(None),
         }
     }
 
@@ -288,7 +276,7 @@ impl Watchman {
     /// One command's reply, or why there is none.
     fn call(&self, command: &Value, root: &Path) -> Result<Value, String> {
         let left = self.deadline.checked_duration_since(Instant::now());
-        match left.map(|left| self.exchange(command, left)) {
+        match left.map(|_| self.exchange(command)) {
             Some(Ok(reply)) => reply.map_err(|e| self.why(root, format!("watchman: {e}"))),
             Some(Err(e)) if Instant::now() < self.deadline => Err(e),
             _ => {
@@ -298,41 +286,27 @@ impl Watchman {
         }
     }
 
-    /// The reply, an error in it, or why there is neither. Unilateral PDUs
-    /// are skipped. The connect runs on a helper thread: std has no connect
-    /// timeout.
-    fn exchange(&self, command: &Value, left: Duration) -> Result<Result<Value, String>, String> {
-        let (tx, rx) = mpsc::channel();
-        let sock = self.sock.clone();
-        std::thread::spawn(move || tx.send(UnixStream::connect(sock)));
-        let failed = |e: &dyn std::fmt::Display| format!("watchman: {e}");
-        let stream = rx.recv_timeout(left).map_err(|e| failed(&e))?;
-        let stream = stream.map_err(|e| {
-            format!(
-                "no watchman daemon answers on {} ({e})",
-                self.sock.display()
-            )
-        })?;
-        stream
-            .set_write_timeout(Some(left))
-            .map_err(|e| failed(&e))?;
-        // One write: watchman misreads a PDU whose first read is short.
-        (&stream)
-            .write_all(format!("{command}\n").as_bytes())
-            .map_err(|e| failed(&e))?;
-        let mut lines = BufReader::new(Until(&stream, self.deadline)).lines();
-        loop {
-            let line = lines.next().ok_or_else(|| failed(&"no reply"))?;
-            let reply: Value =
-                serde_json::from_str(&line.map_err(|e| failed(&e))?).map_err(|e| failed(&e))?;
-            let unilateral = reply.get("unilateral").and_then(Value::as_bool) == Some(true);
-            if unilateral || reply.get("log").is_some() {
-                continue;
+    /// The reply, an error in it, or why there is neither. The connection
+    /// is kept for the next call; one that the daemon had closed since is
+    /// opened again, once.
+    fn exchange(&self, command: &Value) -> Result<Result<Value, String>, String> {
+        let kept = self.conn.borrow_mut().take();
+        let reused = kept.is_some();
+        let mut conn = match kept {
+            Some(conn) => conn,
+            None => Conn::open(&self.sock, self.deadline)?,
+        };
+        let mut reply = conn.call(command);
+        if reused && matches!(&reply, Err(f) if f.closed) {
+            conn = Conn::open(&self.sock, self.deadline)?;
+            reply = conn.call(command);
+        }
+        match reply {
+            Ok(reply) => {
+                *self.conn.borrow_mut() = Some(conn);
+                Ok(reply)
             }
-            return Ok(match reply.get("error") {
-                Some(e) => Err(e.as_str().unwrap_or("an error").to_owned()),
-                None => Ok(reply),
-            });
+            Err(fail) => Err(format!("watchman: {}", fail.text)),
         }
     }
 }
