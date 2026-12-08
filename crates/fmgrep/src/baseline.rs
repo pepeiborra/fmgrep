@@ -405,37 +405,21 @@ fn git_inputs(top: &Path, listed: &[u8]) -> Result<Inputs, String> {
         "info/exclude",
         "info/attributes",
     ];
-    let mut args = vec!["rev-parse".to_owned()];
-    for name in names {
-        args.extend(["--git-path".to_owned(), name.to_owned()]);
+    let repo = vcs::Repo::discover(top).ok_or_else(|| vcs::no_repo(top))?;
+    let show = |p: PathBuf| p.display().to_string();
+    let mut lines: Vec<String> = names.iter().map(|n| show(repo.path(n))).collect();
+    // The ref HEAD is on, when it is on one. A layout that cannot be read
+    // (reftable) has none: its tables are watched below. A HEAD that only
+    // git reads is asked of git.
+    let branch = match repo.head() {
+        Ok(head) => head.name,
+        Err(_) if !repo.is_reftable() => repo.branch_from_git(),
+        Err(_) => None,
+    };
+    if let Some(name) = branch.filter(|n| n.starts_with("refs/")) {
+        lines.push(show(repo.path(&name)));
     }
-    args.extend(["--git-common-dir", "--symbolic-full-name", "HEAD"].map(str::to_owned));
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = vcs::git(top, &args)?;
-    let out = String::from_utf8(out).map_err(|_| "a git path is not UTF-8".to_owned())?;
-    let said: Vec<&str> = out.lines().collect();
-    let mut lines: Vec<String> = (said.iter().take(names.len()))
-        .map(|l| top.join(l).display().to_string())
-        .collect();
-    // A path that holds a newline makes more lines: git has to say.
-    let whole = said.len() == names.len() + 2;
-    // The ref HEAD is on, when it is on one.
-    if let Some(name) = said.get(names.len() + 1).filter(|n| n.starts_with("refs/")) {
-        // Git keeps a ref in the common git directory, but those of
-        // `refs/bisect`, `refs/worktree` and `refs/rewritten`.
-        let own = ["bisect", "worktree", "rewritten"].iter().any(|d| {
-            name.strip_prefix("refs/")
-                .and_then(|n| n.strip_prefix(d))
-                .is_some_and(|n| n.is_empty() || n.starts_with('/'))
-        });
-        let common = said[names.len()];
-        let path = match whole && !own && common != "." && !common.ends_with('/') {
-            true => format!("{common}/{name}"),
-            false => vcs::line(vcs::git(top, &["rev-parse", "--git-path", name])?)?,
-        };
-        lines.push(top.join(path).display().to_string());
-    }
-    let exclude = (whole || said.len() == names.len() + 1).then(|| said[5].to_owned());
+    let exclude = Some(lines[5].clone());
     let index = lines[1].clone();
     let mut moves = vec![lines[0].clone(), lines[4].clone()];
     moves.extend(lines.get(names.len()).cloned());
@@ -443,8 +427,8 @@ fn git_inputs(top: &Path, listed: &[u8]) -> Result<Inputs, String> {
     // list of tables beside it (a linked worktree has its own), and a
     // commit the list of the common git directory.
     let beside = Path::new(&lines[0]).with_file_name(TABLES);
-    let shared = whole.then(|| top.join(said[names.len()]).join(TABLES));
-    for list in [Some(beside), shared].into_iter().flatten() {
+    let shared = repo.common_dir().join(TABLES);
+    for list in [beside, shared] {
         let list = list.display().to_string();
         if !moves.contains(&list) && Path::new(&list).exists() {
             lines.push(list.clone());
@@ -457,10 +441,9 @@ fn git_inputs(top: &Path, listed: &[u8]) -> Result<Inputs, String> {
 
 /// The config files that git reads in the checkout at `top`: the system,
 /// global and repository files, those that `include.path` and `includeIf`
-/// name, and the system file that `git var` names (both also when missing
-/// or empty, so that they hold no setting yet), the system attributes
-/// file that it names, and the excludes and attributes files that one of
-/// them sets; as paths. `listed` is what [`settings`] printed.
+/// name, the system config and attributes files that git would read (also
+/// when missing or empty, so that they hold no setting yet), and the
+/// excludes and attributes files that one of them sets; as paths. `listed` is what [`settings`] printed.
 fn config_files(top: &Path, listed: &[u8]) -> Vec<String> {
     // `file:<path>`, then `<key>\n<value>`, for each setting.
     let mut records = vcs::records(listed);
@@ -476,11 +459,14 @@ fn config_files(top: &Path, listed: &[u8]) -> Vec<String> {
         paths.extend(included(&origin, setting).map(|p| p.display().to_string()));
         paths.push(origin.display().to_string());
     }
-    // `git var` fails before git 2.42, and with `GIT_CONFIG_NOSYSTEM` or
-    // `GIT_ATTR_NOSYSTEM`.
+    // None with `GIT_CONFIG_NOSYSTEM` or `GIT_ATTR_NOSYSTEM`.
+    let system = |path: Option<PathBuf>| {
+        path.map(|p| p.display().to_string())
+            .ok_or_else(String::new)
+    };
     let mut found = vec![
-        vcs::git(top, &["var", "GIT_CONFIG_SYSTEM"]).and_then(vcs::line),
-        vcs::git(top, &["var", "GIT_ATTR_SYSTEM"]).and_then(vcs::line),
+        system(vcs::system_config()),
+        system(vcs::system_attributes()),
     ];
     // The setting that wins, as `git config --path` prints it; git has to
     // say when the list is empty (it failed) or a value is not plain.
@@ -599,6 +585,23 @@ mod tests {
         git(top, &args).unwrap();
     }
 
+    /// A HEAD file that git reads and gix-ref refuses (a space after the ref
+    /// name) is on a branch whose ref is watched, as for any other HEAD.
+    #[test]
+    fn the_ref_of_a_head_that_only_git_reads_is_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(tmp.path()).unwrap();
+        git(&top, &["init", "-q", "-b", "main"]).unwrap();
+        commit(&top);
+        let (before, ..) = git_inputs(&top, &listed(&top).unwrap()).unwrap();
+        std::fs::write(top.join(".git/HEAD"), "ref: refs/heads/main \n").unwrap();
+        git(&top, &["status", "--porcelain"]).expect("git reads this HEAD");
+        let (lines, ..) = git_inputs(&top, &listed(&top).unwrap()).unwrap();
+        let ref_path = top.join(".git/refs/heads/main").display().to_string();
+        assert!(before.contains(&ref_path), "{before:?}");
+        assert!(lines.contains(&ref_path), "{lines:?}");
+    }
+
     /// The path of the ref HEAD is on and the one of `info/exclude` are
     /// those that `git rev-parse --git-path` gives, in the main work tree,
     /// a linked one, one with its git directory elsewhere, and for refs
@@ -644,6 +647,7 @@ mod tests {
                 "{top:?} {name}"
             );
             let path = said(&["rev-parse", "--git-path", "info/exclude"]);
+            let path = top.join(path).display().to_string();
             assert_eq!(exclude, Some(path), "{top:?}");
         }
     }

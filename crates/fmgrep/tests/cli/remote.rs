@@ -257,14 +257,25 @@ impl Remote {
     /// indexed, as an index inside the checkout would win over the server.
     pub fn oracle(&self, rel: &str, args: &[&str]) -> Output {
         let copy = self.s.path("oracle");
-        let _ = std::fs::remove_dir_all(&copy);
-        let status = std::process::Command::new("cp")
-            .arg("-R")
-            .arg(&self.client)
-            .arg(&copy)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        // A watchman daemon that watches the checkout writes and removes
+        // cookie files in `.git` while `cp` reads it: a copy that failed
+        // for one is made again.
+        let mut copied = false;
+        for _ in 0..10 {
+            let _ = std::fs::remove_dir_all(&copy);
+            let status = std::process::Command::new("cp")
+                .arg("-R")
+                .arg(&self.client)
+                .arg(&copy)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            copied = status.success();
+            if copied {
+                break;
+            }
+        }
+        assert!(copied, "cannot copy the checkout");
         let index = self.s.run(&copy, &["index", "."]);
         assert!(index.status.success(), "{}", stderr(&index));
         self.s.run(&copy.join(rel), args)

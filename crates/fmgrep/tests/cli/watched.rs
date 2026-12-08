@@ -501,9 +501,12 @@ fn without_watchman_every_search_asks_git_and_says_so_once() {
     assert!(says(&text, &none), "back to the first reason: {text}");
 }
 
-/// The git commands of `runs`, as the word after `-C <dir>`.
+/// The git commands of `runs`, as the word after `-C <dir>`: those the
+/// client runs. A library may run git once on its own, to find the
+/// installation's config file (`git config -lz --show-origin ...`): it has no `-C`.
 fn commands(runs: &[String]) -> Vec<&str> {
-    runs.iter().filter_map(|r| r.split(' ').nth(2)).collect()
+    let ours = runs.iter().filter(|r| r.starts_with("-C "));
+    ours.filter_map(|r| r.split(' ').nth(2)).collect()
 }
 
 /// One ask of git runs these commands and no more: the count only goes
@@ -515,33 +518,14 @@ fn one_ask_of_git_runs_few_processes() {
     let sock = r.s.path("no-daemon");
     let (out, runs) = unwatched(&r, &log, &path, &sock, &[], &["-l", "printk"]);
     assert_eq!(stdout(&out), "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n");
-    let want = [
-        "cat-file",
-        "status",
-        "ls-files",
-        "config",
-        "ls-files",
-        "ls-files",
-        "rev-parse",
-    ];
+    let want = ["status", "ls-files", "ls-files", "ls-files"];
     assert_eq!(commands(&runs), want, "without watchman: {runs:?}");
     if r.daemon.is_none() {
         return;
     }
     let (out, runs) = logged(&r, &log, &path, &["-l", "printk"]);
     assert_eq!(stdout(&out), "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n");
-    let want = [
-        "cat-file",
-        "config",
-        "rev-parse",
-        "var",
-        "var",
-        "status",
-        "ls-files",
-        "ls-files",
-        "ls-files",
-        "config",
-    ];
+    let want = ["status", "ls-files", "ls-files", "ls-files"];
     assert_eq!(commands(&runs), want, "with watchman: {runs:?}");
 }
 
@@ -670,8 +654,8 @@ fn a_config_file_without_settings_is_stamped() {
 }
 
 /// A file that `include.path` names in place of another while git runs
-/// for the baseline: the client asks git for its settings again once git
-/// is done, saves no record when they differ, and says so; the next
+/// for the baseline: the client reads its settings again once git is
+/// done, saves no record when they differ, and says so; the next
 /// search asks git again and sees what that file sets.
 #[test]
 fn a_config_file_listed_while_git_runs_is_seen() {
@@ -682,14 +666,14 @@ fn a_config_file_listed_while_git_runs_is_seen() {
     let (log, path) = logging_git(&r);
     let (a, b) = (r.s.path("a").display().to_string(), r.s.path("b"));
     r.s.git(&r.client, &["config", "include.path", &a]);
-    // Right after git lists its config files, `b` replaces `a`.
+    // Right after git runs, `b` replaces `a`.
     let client = r.client.display().to_string();
     let racing = first_on_path(&r, "racing", |real| {
         let (real, b) = (real.display(), b.display());
         let listed = r.s.path("listed");
         let listed = listed.display();
         format!(
-            "#!/bin/sh\ncase \"$*\" in\n*--show-origin*)\n    '{real}' \"$@\" > '{listed}'; rc=$?\n    \
+            "#!/bin/sh\ncase \"$*\" in\n*status*)\n    '{real}' \"$@\" > '{listed}'; rc=$?\n    \
              '{real}' -C '{client}' config include.path '{b}'\n    cat '{listed}'; exit $rc ;;\n\
              esac\nexec '{real}' \"$@\"\n"
         )

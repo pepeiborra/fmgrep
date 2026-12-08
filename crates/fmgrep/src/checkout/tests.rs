@@ -64,8 +64,8 @@ fn a_gitattributes_below_a_symlinked_directory_is_not_a_tracked_one() {
 fn a_served_commit_that_is_not_a_git_id_is_not_asked_of_git() {
     let tmp = tempfile::tempdir().unwrap();
     let top = std::fs::canonicalize(tmp.path()).unwrap();
-    // A checkout to the client, which git cannot read: git must not run.
-    std::fs::create_dir(top.join(".git")).unwrap();
+    // A checkout to the client: git must not run.
+    crate::vcs::git(&top, &["init", "-q"]).unwrap();
     let server = Server {
         addr: "127.0.0.1:1".to_owned(),
         from: crate::remote::Source::Env,
@@ -114,13 +114,14 @@ fn a_server_without_a_served_commit_warns_unless_it_reads_the_tree() {
     let canon = |t: &tempfile::TempDir| std::fs::canonicalize(t.path()).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let top = canon(&tmp);
-    for dir in [".git", ".fmgrep", "dir"] {
+    crate::vcs::git(&top, &["init", "-q"]).unwrap();
+    for dir in [".fmgrep", "dir"] {
         std::fs::create_dir(top.join(dir)).unwrap();
     }
     let inside = top.join("dir");
     let other = tempfile::tempdir().unwrap();
     let other = canon(&other);
-    std::fs::create_dir(other.join(".git")).unwrap();
+    crate::vcs::git(&other, &["init", "-q"]).unwrap();
     let away = tempfile::tempdir().unwrap();
     let away = canon(&away);
     let server = Server {

@@ -5,8 +5,12 @@
 //! optional lock, follows no replace ref, never fetches a missing object,
 //! never prompts, and reads nothing on stdin.
 
+mod repo;
+
+pub use repo::{Head, Kind, Repo, system_attributes, system_config};
+
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// What `git rev-parse --local-env-vars` lists: variables that point git
@@ -120,6 +124,11 @@ pub fn git_with_input(
 /// prints `missing` for an object it lacks, and fails for a repository it
 /// cannot read.
 pub fn has_commit(dir: &Path, id: &str) -> Result<bool, String> {
+    // HEAD is a commit that exists: its file says so, with no git run.
+    let head = Repo::discover(dir).and_then(|r| r.head().ok());
+    if head.and_then(|h| h.id).is_some_and(|h| h == id) {
+        return Ok(true);
+    }
     let mut child = command(dir, &["cat-file", "--batch-check=%(objecttype)"])
         .stdin(Stdio::piped())
         .spawn()
@@ -146,10 +155,22 @@ pub fn line(out: Vec<u8>) -> Result<String, String> {
 }
 
 /// Every setting that git reads in `dir`, and the file it comes from, as
-/// `git config --list --show-origin -z` prints them: `file:<path>`, then
+/// `git config --list --show-origin -z` prints them, read from the files: `file:<path>`, then
 /// `<key>\n<value>` (a key with no `=` has no newline), for each setting.
 pub fn listed(dir: &Path) -> Result<Vec<u8>, String> {
-    git(dir, &["config", "--list", "--show-origin", "-z"])
+    let repo = Repo::discover(dir).ok_or_else(|| no_repo(dir))?;
+    repo.listed()
+}
+
+/// Why `dir` is in no repository.
+pub fn no_repo(dir: &Path) -> String {
+    format!("{} is in no git checkout", dir.display())
+}
+
+/// The path of `name` in the git directory of the checkout that holds
+/// `dir`, as `git rev-parse --git-path name` says.
+pub fn git_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    Ok(Repo::discover(dir).ok_or_else(|| no_repo(dir))?.path(name))
 }
 
 /// The settings of `listed`, in order: the key as git prints it (section
@@ -257,9 +278,10 @@ pub fn status_path(record: &str) -> Option<&str> {
 }
 
 /// The top of the work tree that holds `dir`, canonical.
-pub fn top(dir: &Path) -> Result<std::path::PathBuf, String> {
-    let top = line(git(dir, &["rev-parse", "--show-toplevel"])?)?;
-    std::fs::canonicalize(&top).map_err(|e| format!("cannot resolve {top} ({e})"))
+pub fn top(dir: &Path) -> Result<PathBuf, String> {
+    let repo = Repo::discover(dir)
+        .ok_or_else(|| format!("fatal: not a git repository: {}", dir.display()))?;
+    Ok(repo.top().to_path_buf())
 }
 
 /// One file of a commit's tree, as `git ls-tree -r -z` lists it.
@@ -404,6 +426,31 @@ mod tests {
             Some((OsStr::new("LANGUAGE"), None)),
             "removed"
         );
+    }
+
+    /// A commit that HEAD is on is known to exist from the files, with no
+    /// git run; any other id asks git, which says what it says.
+    #[test]
+    fn has_commit_trusts_head_and_asks_git_for_any_other_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(tmp.path()).unwrap();
+        git(&top, &["init", "-q", "-b", "main"]).unwrap();
+        for (k, v) in [("user.name", "t"), ("user.email", "t@example.com")] {
+            git(&top, &["config", k, v]).unwrap();
+        }
+        std::fs::write(top.join("a"), "a").unwrap();
+        git(&top, &["add", "."]).unwrap();
+        git(&top, &["commit", "-q", "-m", "a"]).unwrap();
+        let head = line(git(&top, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+        let other = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(super::has_commit(&top, &head), Ok(true));
+        assert_eq!(super::has_commit(&top, other), Ok(false));
+        // A config that git cannot parse: git fails, the files still say it.
+        std::fs::write(top.join(".git/config"), "[core\n").unwrap();
+        assert!(git(&top, &["rev-parse", "HEAD"]).is_err(), "git runs here");
+        assert_eq!(super::has_commit(&top, &head), Ok(true), "no git run");
+        let why = super::has_commit(&top, other).unwrap_err();
+        assert!(why.contains("bad config line"), "git was asked: {why}");
     }
 
     /// Each of the `values` (`;` apart, `@` for the key) as the setting
