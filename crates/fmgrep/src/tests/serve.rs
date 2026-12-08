@@ -1003,13 +1003,10 @@ fn serve_refuses_without_watchman_unless_no_watch() {
     index_it(&root, &files, false);
     index_it(&root, &docs, true);
     let dead = tmp.path().join("no-daemon.sock");
-    let nfs = tmp.path().join("mountinfo-nfs4");
-    let text = format!(
-        "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n40 22 0:35 / {} rw - nfs4 s:/x rw\n",
+    let unreadable = format!(
+        "cannot tell the filesystem of {} (Permission denied)",
         root.display()
     );
-    std::fs::write(&nfs, text).unwrap();
-    let unreadable = tmp.path().join("no-mountinfo");
     let causes = [
         (None, None, "cannot run watchman (".to_owned()),
         (
@@ -1019,7 +1016,7 @@ fn serve_refuses_without_watchman_unless_no_watch() {
         ),
         (
             None,
-            Some(nfs),
+            Some(Ok("nfs4".to_owned())),
             format!(
                 "{} is on nfs4, a network or shared filesystem",
                 root.display()
@@ -1027,16 +1024,13 @@ fn serve_refuses_without_watchman_unless_no_watch() {
         ),
         (
             None,
-            Some(unreadable.clone()),
-            format!(
-                "cannot read {} to tell the tree's filesystem (",
-                unreadable.display()
-            ),
+            Some(Err(unreadable.clone())),
+            format!("cannot tell the filesystem of {} (", root.display()),
         ),
     ];
     for (sock, mounts, cause) in causes {
         WATCHMAN.set(sock);
-        MOUNTS.set(mounts);
+        FILESYSTEM.set(mounts);
         let serve = |index: &Path, flags: &[&str]| {
             let mut words = argv(&["serve", "--stdio", &index.display().to_string()]);
             words.extend(argv(flags));
@@ -1058,7 +1052,7 @@ fn serve_refuses_without_watchman_unless_no_watch() {
         }
     }
     WATCHMAN.set(None);
-    MOUNTS.set(None);
+    FILESYSTEM.set(None);
 }
 
 /// A daemon that hangs at the start is late, not missing: the server
