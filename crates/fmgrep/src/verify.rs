@@ -102,7 +102,7 @@ impl<'a> LeafSet<'a> {
 fn own<'a>(m: &RegexMatcher, mode: MatchMode) -> Test<'a> {
     Test::Own(Box::new(DocSearch::new(
         m.clone(),
-        QueryOutput::FilesWithMatches,
+        QueryOutput::summary(crate::matching::Brief::Files),
         mode,
     )))
 }

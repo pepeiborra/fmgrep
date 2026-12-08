@@ -68,7 +68,7 @@ response line each, after any [frames](#streamed-output).
 | `filename` | bool | true | false: one file PATH; human output omits its path except under `-l` |
 | `stream` | bool | false | send the output as [frames](#streamed-output) |
 | `rendered` | bool | false | with `stream`: frames of the printed bytes, not one per event; refused without `stream` (-32602) |
-| `stats` | bool | false | `--stats`: modes `lines` and `only` print rg's statistics after each term's output, and `lines` reports matches (below) |
+| `stats` | bool | false | `--stats`: modes `lines`, `only`, `count`, `count_matches` and `files` print rg's statistics after each term's output, and `lines` reports matches (below) |
 | `format` | u32 | absent | the manifest format the client reads; a server of another answers -32001 |
 | `commit` | string | absent | the served commit (hex id) the client compared its checkout with; a server that serves another, or none, answers -32001 |
 | `skip` | [string] | [] | the skip list: files the server leaves out, because the client searches them itself; each a path from the root, `d/` for every file below `d`, or `/` for every file; at most 10,000; needs `commit` and `stream`, else -32602 |
@@ -246,7 +246,9 @@ Counting semantics:
   They equal the `-c` count except under `-U`, where `rg -c` counts a match
   over several lines once. With `stats` it finds each match of
   every printed line again and reports rg's matches, as `json_matches`
-  and `only` always do.
+  and `only` always do. Under `stats`, `count`, `count_matches` and `files`
+  report what they print, as without it, but their `stats` block counts
+  every match, as rg's summary printer finds them.
 - **An expression** has an exact `docs_matched`. Its `total_matches` is
   the sum of the leaves' counts within those documents, exact only for
   plain literals that cannot overlap.

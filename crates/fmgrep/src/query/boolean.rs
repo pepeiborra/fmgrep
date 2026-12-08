@@ -256,7 +256,11 @@ pub fn answer_expr(
     let emit = req.output != QueryOutput::Counts;
     // Lines print and count by the alternation of every leaf, as rg -e a -e b.
     let alternation = match req.output {
-        QueryOutput::Counts | QueryOutput::FilesWithMatches => None,
+        QueryOutput::Counts
+        | QueryOutput::Summary {
+            kind: matching::Brief::Files,
+            stats: false,
+        } => None,
         _ => alternation_of(&leaves, req)?,
     };
     let manifest = req.manifest;
@@ -439,7 +443,13 @@ pub fn answer_expr(
         latency_us: 0,
         total_matches: 0,
         docs_matched: 0,
-        counts_exact: req.output != QueryOutput::FilesWithMatches,
+        counts_exact: !matches!(
+            req.output,
+            QueryOutput::Summary {
+                kind: matching::Brief::Files,
+                ..
+            }
+        ),
         leaves: Vec::new(),
     };
     if emit {
@@ -473,7 +483,13 @@ pub fn answer_expr(
                 .collect();
             union(&root.maybe, &unsure)
         }
-        (QueryOutput::FilesWithMatches, _) => root.maybe.clone(),
+        (
+            QueryOutput::Summary {
+                kind: matching::Brief::Files,
+                stats: false,
+            },
+            _,
+        ) => root.maybe.clone(),
         (_, None) => Vec::new(),
         (_, Some(_)) => union(&root.yes, &root.maybe),
     };
@@ -531,7 +547,13 @@ pub fn answer_expr(
             }
             report.counts_exact = sum_is_exact(&leaves);
         }
-        (QueryOutput::FilesWithMatches, _) => {
+        (
+            QueryOutput::Summary {
+                kind: matching::Brief::Files,
+                stats: false,
+            },
+            _,
+        ) => {
             let map = |doc: usize, raw: &[u8]| judge.member(doc, raw);
             let mut next_yes = 0usize;
             // The decided members before `below` (all when `None`), in path order.
@@ -572,7 +594,10 @@ pub fn answer_expr(
         (_, Some(alt)) => {
             let per_leaf = matches!(
                 req.output,
-                QueryOutput::CountLines | QueryOutput::CountMatches
+                QueryOutput::Summary {
+                    kind: matching::Brief::Count | matching::Brief::CountMatches,
+                    ..
+                }
             );
             let mut fetch = fetch;
             paths.sort(&mut fetch);
@@ -581,7 +606,13 @@ pub fn answer_expr(
                     .iter()
                     .map(|l| {
                         let m = l.matcher.clone();
-                        m.map(|m| DocSearch::new(m, QueryOutput::CountMatches, req.mode))
+                        m.map(|m| {
+                            DocSearch::new(
+                                m,
+                                QueryOutput::summary(matching::Brief::CountMatches),
+                                req.mode,
+                            )
+                        })
                     })
                     .collect(),
                 false => Vec::new(),
@@ -635,12 +666,19 @@ pub fn answer_expr(
     report.docs_matched = docs_matched;
     report.total_matches = match req.output {
         QueryOutput::Counts => leaf_totals.iter().sum(),
-        QueryOutput::FilesWithMatches => docs_matched as u64,
+        QueryOutput::Summary {
+            kind: matching::Brief::Files,
+            ..
+        } => docs_matched as u64,
         _ => report.total_matches,
     };
     if matches!(
         req.output,
-        QueryOutput::Counts | QueryOutput::CountLines | QueryOutput::CountMatches
+        QueryOutput::Counts
+            | QueryOutput::Summary {
+                kind: matching::Brief::Count | matching::Brief::CountMatches,
+                ..
+            }
     ) {
         report.leaves = leaves
             .iter()

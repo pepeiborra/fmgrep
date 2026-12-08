@@ -159,12 +159,14 @@ positional is always the PATTERN, so `fmgrep -- -` searches for a hyphen.
 - `--json` alone prints a counts report, not rg's events.
   `--json --matches` prints rg's JSON event stream
   ([protocol.md](protocol.md#cli---json)).
-- `--stats` prints rg's statistics after the matched lines.
+- `--stats` prints rg's statistics after the matched lines, the counts of
+  `-c` and `--count-matches`, or the files of `-l`.
   Files and bytes searched count the indexed files that the PATHs, globs
   and cwd keep. A narrowed search also counts their UTF-8 byte-order
   marks, which rg leaves out. The total time runs from the start of the
-  query, not of the process. `-c`, `--count-matches` and `-l` refuse
-  `--stats`. With `--json` it prints nothing more.
+  query, not of the process. Under `-c`, `--count-matches` and `-l`
+  it counts every match, as rg does, and prints 0 bytes. With `--json` it
+  prints nothing more.
 - In colour, the matches of a file's first 1,000 matched lines are
   coloured, as rg colours them. Past those, lines print with their path
   and line number in colour, and their matches plain. `-o` colours every

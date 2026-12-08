@@ -71,15 +71,16 @@ pub enum QueryOutput {
     Counts,
     /// Matched lines, printed.
     Matches(Print),
-    /// rg `-c`.
-    CountLines,
-    /// rg `--count-matches`.
-    CountMatches,
-    /// rg `-l`.
-    FilesWithMatches,
+    /// rg `-c`, `--count-matches`, or `-l`; `stats` searches every match for `--stats`.
+    Summary { kind: Brief, stats: bool },
 }
 
 impl QueryOutput {
+    /// A summary mode without `--stats`.
+    pub const fn summary(kind: Brief) -> Self {
+        Self::Summary { kind, stats: false }
+    }
+
     /// Whether the printed lines carry the document's path.
     pub fn names_lines(self) -> bool {
         matches!(self, Self::Matches(p) if p.path || p.json)
@@ -88,6 +89,14 @@ impl QueryOutput {
     /// Whether the output is rg's JSON events, whose summary counts bytes.
     pub fn json(self) -> bool {
         matches!(self, Self::Matches(p) if p.json)
+    }
+
+    /// Whether the query collects rg's `--stats` counts.
+    pub fn stats(self) -> bool {
+        matches!(
+            self,
+            Self::Matches(Print { stats: true, .. }) | Self::Summary { stats: true, .. }
+        )
     }
 }
 
@@ -106,6 +115,17 @@ pub struct Print {
     pub json: bool,
     /// rg `--stats`: count each match of every printed line.
     pub stats: bool,
+}
+
+/// rg `-c`, `--count-matches` or `-l`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Brief {
+    /// `-c`: the matched lines, or under `-U` the matches.
+    Count,
+    /// `--count-matches`.
+    CountMatches,
+    /// `-l`: nothing, the path is the client's.
+    Files,
 }
 
 /// rg's matcher for `pattern`, else for the literal; `None` for the empty
@@ -218,12 +238,22 @@ impl DocSearch {
 
     fn slot(&self) -> Slot {
         let sep = Arc::default();
-        let summary = |kind| {
+        let summary = |kind, stats| {
             let mut b = SummaryBuilder::new();
-            b.kind(kind).path(false).stats(false);
+            b.kind(kind).path(false).stats(stats);
             Printer::Summary(b.build(Buffer::no_color()))
         };
         let printer = match self.output {
+            // rg counts the `--stats` of -c, --count-matches and -l with the
+            // summary printer, which finds matches the lines printer skips.
+            QueryOutput::Summary { kind, stats } => summary(
+                match kind {
+                    Brief::Count => SummaryKind::Count,
+                    Brief::CountMatches => SummaryKind::CountMatches,
+                    Brief::Files => SummaryKind::QuietWithMatch,
+                },
+                stats,
+            ),
             QueryOutput::Matches(p) if p.json => {
                 Printer::Json(JSONBuilder::new().build(Vec::new()))
             }
@@ -244,9 +274,6 @@ impl DocSearch {
                 let rest = (p.color && !p.only_matching).then(|| Box::new(lines(&colors)));
                 Printer::Lines(first, rest)
             }
-            QueryOutput::CountLines => summary(SummaryKind::Count),
-            QueryOutput::CountMatches => summary(SummaryKind::CountMatches),
-            QueryOutput::FilesWithMatches => summary(SummaryKind::QuietWithMatch),
             QueryOutput::Counts => unreachable!("counts mode never searches a document"),
         };
         Slot {
@@ -325,6 +352,23 @@ impl DocSearch {
                 let buf = p.get_mut();
                 let printed = buf.as_slice().to_vec();
                 buf.clear();
+                if let (QueryOutput::Summary { kind, stats: true }, Some(s)) = (self.output, &stats)
+                {
+                    // rg prints no lines here, and so no bytes.
+                    let mut kept = Stats::new();
+                    kept.add_matches(s.matches());
+                    kept.add_matched_lines(s.matched_lines());
+                    let count = match kind {
+                        Brief::Count => counted(&printed).map_or(0, |c| c.matches()),
+                        Brief::CountMatches => s.matches(),
+                        Brief::Files => 0,
+                    };
+                    return Ok(matched.then_some(Found {
+                        printed,
+                        stats: kept,
+                        count,
+                    }));
+                }
                 let stats = stats.or_else(|| counted(&printed));
                 let count = stats.as_ref().map_or(0, Stats::matches);
                 (matched, stats, printed, count)

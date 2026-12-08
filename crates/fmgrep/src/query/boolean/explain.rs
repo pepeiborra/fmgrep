@@ -98,9 +98,18 @@ impl fmt::Display for Explain<'_> {
         }
         let mode = match self.output {
             QueryOutput::Counts => "counts",
-            QueryOutput::FilesWithMatches => "-l",
-            QueryOutput::CountLines => "-c",
-            QueryOutput::CountMatches => "--count-matches",
+            QueryOutput::Summary {
+                kind: crate::matching::Brief::Files,
+                ..
+            } => "-l",
+            QueryOutput::Summary {
+                kind: crate::matching::Brief::Count,
+                ..
+            } => "-c",
+            QueryOutput::Summary {
+                kind: crate::matching::Brief::CountMatches,
+                ..
+            } => "--count-matches",
             QueryOutput::Matches(_) => "lines",
         };
         writeln!(

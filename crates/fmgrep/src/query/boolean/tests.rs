@@ -1173,8 +1173,8 @@ fn answers(
     crate::tests::BAND.set(pin);
     let outs = [
         QueryOutput::Counts,
-        QueryOutput::FilesWithMatches,
-        QueryOutput::CountLines,
+        QueryOutput::summary(crate::matching::Brief::Files),
+        QueryOutput::summary(crate::matching::Brief::Count),
     ]
     .map(|output| {
         let req = QueryRequest {

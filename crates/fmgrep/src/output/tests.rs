@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::matching::{MatchMode, Print, QueryOutput, strip_bom};
+use crate::matching::{Brief, MatchMode, Print, QueryOutput, strip_bom};
 use crate::tests::support::search;
 
 /// Every expectation is rg 15.2.0's stdout for the quoted command, with the
@@ -157,17 +157,23 @@ fn no_heading_matches_rg() {
 fn counts_modes_print_path_and_number() {
     // rg -c alpha
     assert_eq!(
-        alpha(cfg(Format::Count), QueryOutput::CountLines),
+        alpha(cfg(Format::Count), QueryOutput::summary(Brief::Count)),
         "a.txt:3\nsub/b.txt:1\n"
     );
     // rg --count-matches alpha
     assert_eq!(
-        alpha(cfg(Format::Count), QueryOutput::CountMatches),
+        alpha(
+            cfg(Format::Count),
+            QueryOutput::summary(Brief::CountMatches)
+        ),
         "a.txt:4\nsub/b.txt:1\n"
     );
     // rg -l alpha
     assert_eq!(
-        alpha(cfg(Format::FilesWithMatches), QueryOutput::FilesWithMatches),
+        alpha(
+            cfg(Format::FilesWithMatches),
+            QueryOutput::summary(Brief::Files)
+        ),
         "a.txt\nsub/b.txt\n"
     );
 }
@@ -199,13 +205,23 @@ fn no_file_name_for_one_file_matches_rg() {
         "1:alpha\n3:alpha\n7:alpha\n7:alpha\n"
     );
     // rg -c alpha a.txt; rg --count-matches alpha a.txt; rg -l alpha a.txt
-    assert_eq!(one(Format::Count, true, QueryOutput::CountLines), "3\n");
-    assert_eq!(one(Format::Count, true, QueryOutput::CountMatches), "4\n");
+    assert_eq!(
+        one(Format::Count, true, QueryOutput::summary(Brief::Count)),
+        "3\n"
+    );
+    assert_eq!(
+        one(
+            Format::Count,
+            true,
+            QueryOutput::summary(Brief::CountMatches)
+        ),
+        "4\n"
+    );
     assert_eq!(
         one(
             Format::FilesWithMatches,
             true,
-            QueryOutput::FilesWithMatches
+            QueryOutput::summary(Brief::Files)
         ),
         "a.txt\n"
     );
@@ -295,7 +311,7 @@ fn color_palette_is_rgs() {
         ..cfg(Format::Count)
     };
     assert_eq!(
-        alpha(c, QueryOutput::CountLines),
+        alpha(c, QueryOutput::summary(Brief::Count)),
         "\x1b[0m\x1b[35ma.txt\x1b[0m:3\n\x1b[0m\x1b[35msub/b.txt\x1b[0m:1\n"
     );
     let c = OutputConfig {
@@ -303,7 +319,7 @@ fn color_palette_is_rgs() {
         ..cfg(Format::FilesWithMatches)
     };
     assert_eq!(
-        alpha(c, QueryOutput::FilesWithMatches),
+        alpha(c, QueryOutput::summary(Brief::Files)),
         "\x1b[0m\x1b[35ma.txt\x1b[0m\n\x1b[0m\x1b[35msub/b.txt\x1b[0m\n"
     );
 }

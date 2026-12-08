@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::matching::{MatchMode, Print};
+use crate::matching::{Brief, MatchMode, Print};
 use crate::query::QueryRequest;
 use crate::sink::DocMatches;
 use crate::sink::MatchSink;
@@ -251,7 +251,13 @@ fn word_and_line_rules_narrow_every_kind_of_term() {
         ]);
         assert_eq!(lines(false, "Foo", ci), want_ci, "store_docs={store_docs}");
         // -l never lists a file from the index alone.
-        let (_, rec) = word_query(&index, false, &["foo"], word, QueryOutput::FilesWithMatches);
+        let (_, rec) = word_query(
+            &index,
+            false,
+            &["foo"],
+            word,
+            QueryOutput::summary(Brief::Files),
+        );
         let files: Vec<&str> = rec.seen.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(files, ["w1.txt", "w2.txt"], "store_docs={store_docs}");
         // Counts mode counts the wrapped matches, and says it is inexact.
@@ -298,7 +304,12 @@ fn files_with_matches_needs_no_fetch_for_probe_exact_literals() {
     let tmp = tempfile::tempdir().unwrap();
     let index = staged(tmp.path(), true);
     std::fs::remove_file(index.join(DOCS_SHARD)).unwrap();
-    let (out, rec) = ok(&index, false, &["printk"], QueryOutput::FilesWithMatches);
+    let (out, rec) = ok(
+        &index,
+        false,
+        &["printk"],
+        QueryOutput::summary(Brief::Files),
+    );
     // Membership is the whole answer: no counts are claimed.
     assert_eq!(
         rec.shape(),
@@ -315,7 +326,12 @@ fn count_matches_total_is_the_matching_pass() {
         let tmp = tempfile::tempdir().unwrap();
         let index = staged(tmp.path(), store_docs);
         // `aa` in `aaaa`: the probe counts 3 overlapping, rg counts 2.
-        let (out, rec) = ok(&index, false, &["aa"], QueryOutput::CountMatches);
+        let (out, rec) = ok(
+            &index,
+            false,
+            &["aa"],
+            QueryOutput::summary(Brief::CountMatches),
+        );
         assert_eq!(out.queries[0].total_matches, 2, "store_docs={store_docs}");
         assert_eq!(out.queries[0].docs_matched, 1, "store_docs={store_docs}");
         assert!(out.queries[0].counts_exact, "store_docs={store_docs}");
@@ -325,7 +341,12 @@ fn count_matches_total_is_the_matching_pass() {
             "store_docs={store_docs}"
         );
         // A term that cannot overlap itself answers from the probe count.
-        let (_, rec) = ok(&index, false, &["printk"], QueryOutput::CountMatches);
+        let (_, rec) = ok(
+            &index,
+            false,
+            &["printk"],
+            QueryOutput::summary(Brief::CountMatches),
+        );
         let spans: Vec<u64> = rec.seen.iter().map(|s| s.matched_spans).collect();
         assert_eq!(spans, vec![3, 1], "store_docs={store_docs}");
     }
@@ -336,7 +357,12 @@ fn count_lines_counts_matched_lines_not_matches() {
     for store_docs in LAYOUTS {
         let tmp = tempfile::tempdir().unwrap();
         let index = staged(tmp.path(), store_docs);
-        let (out, rec) = ok(&index, false, &["printk"], QueryOutput::CountLines);
+        let (out, rec) = ok(
+            &index,
+            false,
+            &["printk"],
+            QueryOutput::summary(Brief::Count),
+        );
         let got: Vec<(u64, u64)> = rec
             .seen
             .iter()
@@ -432,7 +458,12 @@ fn counts_and_emit_split_on_self_overlap() {
             "store_docs={store_docs}"
         );
         assert!(!counts.queries[0].counts_exact, "store_docs={store_docs}");
-        let (spans, _) = ok(&index, false, &["aa"], QueryOutput::CountMatches);
+        let (spans, _) = ok(
+            &index,
+            false,
+            &["aa"],
+            QueryOutput::summary(Brief::CountMatches),
+        );
         assert_eq!(spans.queries[0].total_matches, 2, "store_docs={store_docs}");
         assert!(spans.queries[0].counts_exact, "store_docs={store_docs}");
     }
@@ -440,9 +471,9 @@ fn counts_and_emit_split_on_self_overlap() {
 
 const OUTPUTS: [QueryOutput; 4] = [
     MATCHES,
-    QueryOutput::CountLines,
-    QueryOutput::CountMatches,
-    QueryOutput::FilesWithMatches,
+    QueryOutput::summary(Brief::Count),
+    QueryOutput::summary(Brief::CountMatches),
+    QueryOutput::summary(Brief::Files),
 ];
 
 #[test]
@@ -500,7 +531,12 @@ fn probe_exact_and_stale_docs_merge_into_one_ascending_stream() {
     // Count-matches keeps the probe's count for an unfetched doc and rg's
     // count of the current bytes for a stale one.
     let mut rec = Recorder::default();
-    let req = request(&index, &manifest, &terms, QueryOutput::CountMatches);
+    let req = request(
+        &index,
+        &manifest,
+        &terms,
+        QueryOutput::summary(Brief::CountMatches),
+    );
     run_query(&req, &mut rec).unwrap();
     let spans: Vec<u64> = rec.seen.iter().map(|s| s.matched_spans).collect();
     assert_eq!(spans, vec![1, 3, 1, 1, 1]);

@@ -2,7 +2,7 @@
 
 use super::*;
 
-use crate::matching::Print;
+use crate::matching::{Brief, DocSearch, MatchMode, Print};
 use crate::output::{Format, MatchWriter, OutputConfig};
 
 fn cfg(format: Format) -> OutputConfig {
@@ -98,7 +98,7 @@ fn probe_only_documents_still_print_counts() {
         written(
             &index,
             &["printk"],
-            QueryOutput::FilesWithMatches,
+            QueryOutput::summary(Brief::Files),
             cfg(Format::FilesWithMatches)
         ),
         "a.c\nb.c\n"
@@ -107,7 +107,7 @@ fn probe_only_documents_still_print_counts() {
         written(
             &index,
             &["printk"],
-            QueryOutput::CountMatches,
+            QueryOutput::summary(Brief::CountMatches),
             cfg(Format::Count)
         ),
         "a.c:3\nb.c:1\n"
@@ -123,7 +123,7 @@ fn count_lines_prints_rgs_line_counts() {
             written(
                 &index,
                 &["printk"],
-                QueryOutput::CountLines,
+                QueryOutput::summary(Brief::Count),
                 cfg(Format::Count)
             ),
             "a.c:2\nb.c:1\n",
@@ -165,6 +165,13 @@ fn the_wire_report_carries_counts_only() {
     }
 }
 
+fn strip_times(got: &str) -> String {
+    got.lines()
+        .filter(|l| !l.ends_with(" seconds spent searching") && !l.ends_with(" seconds total"))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
 #[test]
 fn stats_follow_the_lines() {
     // rg --no-heading --stats printk, without its two lines of times.
@@ -172,17 +179,84 @@ fn stats_follow_the_lines() {
         let tmp = tempfile::tempdir().unwrap();
         let index = staged(tmp.path(), store_docs);
         let got = printed(&index, &["--stats", "--no-heading"], &["printk"]);
-        let timeless: String = (got.lines())
-            .filter(|l| !l.ends_with(" seconds spent searching") && !l.ends_with(" seconds total"))
-            .map(|l| format!("{l}\n"))
-            .collect();
         assert_eq!(
-            timeless,
+            strip_times(&got),
             "a.c:printk one\na.c:printk two printk\nb.c:tail printk\n\n\
              4 matches\n3 matched lines\n2 files contained matches\n2 files searched\n\
              53 bytes printed\n53 bytes searched\n",
             "store_docs={store_docs}"
         );
+    }
+}
+
+/// rg -c, --count-matches and -l print their lines, then the block of
+/// `--stats`: every match counted, no bytes printed.
+#[test]
+fn stats_follow_the_summary_modes() {
+    let block = "\n4 matches\n3 matched lines\n2 files contained matches\n2 files searched\n\
+                 0 bytes printed\n53 bytes searched\n";
+    for store_docs in LAYOUTS {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = staged(tmp.path(), store_docs);
+        for (flag, lines) in [
+            ("-c", "a.c:2\nb.c:1\n"),
+            ("--count-matches", "a.c:3\nb.c:1\n"),
+            ("-l", "a.c\nb.c\n"),
+        ] {
+            let got = printed(&index, &["--stats", flag], &["printk"]);
+            assert_eq!(
+                strip_times(&got),
+                format!("{lines}{block}"),
+                "{flag} store_docs={store_docs}"
+            );
+        }
+        // `--stats -l` still reports inexact counts, and `--expr --stats -c` keeps per-leaf counts.
+        let manifest = read_manifest(&index).unwrap();
+        let terms = vec!["printk".to_string()];
+        let files_stats = QueryOutput::Summary {
+            kind: Brief::Files,
+            stats: true,
+        };
+        let out = run_query(
+            &request(&index, &manifest, &terms, files_stats),
+            &mut crate::sink::Discard,
+        )
+        .unwrap();
+        assert!(!out.queries[0].counts_exact, "store_docs={store_docs}");
+        let expr: crate::expr::Expr = "printk AND tail".parse().unwrap();
+        let count_stats = QueryOutput::Summary {
+            kind: Brief::Count,
+            stats: true,
+        };
+        let req = crate::query::QueryRequest {
+            expr: Some(&expr),
+            ..request(&index, &manifest, &[], count_stats)
+        };
+        let out = run_query(&req, &mut crate::sink::Discard).unwrap();
+        assert_eq!(out.queries[0].leaves.len(), 2, "store_docs={store_docs}");
+    }
+}
+
+/// The summary printer finds the empty match at the end of a file with no
+/// final newline, which the lines printer skips: rg -c '$' counts it.
+#[test]
+fn stats_of_the_summary_modes_find_the_empty_match_at_the_end() {
+    let doc = b"Cursor no newline Cursor";
+    for (kind, printed, matches) in [
+        (Brief::Count, "1\n", 1),
+        (Brief::CountMatches, "1\n", 1),
+        (Brief::Files, "", 1),
+    ] {
+        let output = QueryOutput::Summary { kind, stats: true };
+        let m = crate::matching::matcher("", Some("$"), MatchMode::default())
+            .unwrap()
+            .unwrap();
+        let found = DocSearch::new(m, output, MatchMode::default())
+            .doc("f", doc)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.printed, printed.as_bytes(), "{kind:?}");
+        assert_eq!(found.stats.matches(), matches, "{kind:?}");
     }
 }
 
