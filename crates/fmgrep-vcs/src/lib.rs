@@ -5,9 +5,11 @@
 //! optional lock, follows no replace ref, never fetches a missing object,
 //! never prompts, and reads nothing on stdin.
 
+mod attributes;
 mod index;
 mod repo;
 
+pub use attributes::{Files, Value, Values};
 pub use index::Entry as Tracked;
 pub use repo::{Head, Kind, Repo, system_attributes, system_config};
 

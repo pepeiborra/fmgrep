@@ -384,8 +384,11 @@ dependencies = [
 name = "fmgrep-vcs"
 version = "0.2.0"
 dependencies = [
+ "bstr",
+ "gix-attributes",
  "gix-config",
  "gix-discover",
+ "gix-glob",
  "gix-hash",
  "gix-index",
  "gix-path",
@@ -447,6 +450,23 @@ dependencies = [
  "gix-date",
  "gix-error",
  "gix-macros",
+]
+
+[[package]]
+name = "gix-attributes"
+version = "0.38.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d036e63be361bc5ec653cbf41c8cef56313a518082b0730cc41bfefccafca66d"
+dependencies = [
+ "bstr",
+ "gix-error",
+ "gix-glob",
+ "gix-parallel",
+ "gix-path",
+ "gix-quote",
+ "gix-trace",
+ "smallvec",
+ "unicode-bom",
 ]
 
 [[package]]
@@ -697,6 +717,17 @@ dependencies = [
  "gix-trace",
  "gix-validate",
  "winreg",
+]
+
+[[package]]
+name = "gix-quote"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5069a7ec021bb47abe9f12dcc075d292e8cf4a9dff5fffd38595b39c6b419aaa"
+dependencies = [
+ "bstr",
+ "gix-error",
+ "gix-utils",
 ]
 
 [[package]]

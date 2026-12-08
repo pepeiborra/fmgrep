@@ -781,6 +781,21 @@ fn each_unsound_checkout_gets_the_servers_answer_and_the_reason() {
     r.same("", &["-l", "printk"]);
 }
 
+/// A checkout whose git settings are all empty (no setting in its config
+/// file, nor in the global or system ones) converts nothing: the search
+/// merges its local changes, as a local index does.
+#[test]
+fn a_checkout_with_no_settings_merges_its_local_changes() {
+    let r = Remote::new(&FILES);
+    r.s.write(&r.client, &[("a.c", "none\n")]);
+    std::fs::write(r.client.join(".git/config"), "").unwrap();
+    // No installation config file either, which a machine may have.
+    let mut cmd = r.command(&r.addr, &r.client, &["-l", "printk"]);
+    let out = r.tried(|| cmd.env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap());
+    assert_eq!(r.warnings(&out), "");
+    assert_eq!(stdout(&out), "dir/b.c\ndir/sub/c.h\ne.c\n");
+}
+
 /// A repository whose commit converts `*.bat` to CRLF on checkout: the blob
 /// holds LF and every checkout CRLF, so git status is clean. The client
 /// merges its changes as a local index of its checkout does, `\r` and `$`
