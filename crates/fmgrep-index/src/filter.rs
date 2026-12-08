@@ -252,20 +252,32 @@ impl PathFilter {
         failed.map_or(Ok(()), Err)
     }
 
-    /// Whether a search with no PATH has no live file to search. For a
-    /// bounded cover only its indexed ids are considered, plus added docs.
+    /// Whether a search has no live file to search; with a PATH it is never
+    /// known to have none here. For a bounded cover only its indexed ids are
+    /// considered, plus added docs.
+    /// With `check`, the paths of a bounded cover's ids are checked first, as
+    /// a search that nothing has checked the manifest for needs: one UTF-8
+    /// pass over each range, not a decoding of each path. A cover that is
+    /// not bounded (a search from the root) checks none up front: that pass
+    /// would read the whole table on every miss.
     pub fn excludes_all(
         &self,
         paths: &Paths<'_>,
+        check: bool,
         gone: impl Fn(usize) -> bool,
     ) -> Result<bool, String> {
-        if !self.paths.iter().all(|p| p.name.is_empty()) {
-            return Ok(false);
-        }
         let files = paths.indexed();
         let cover = self.cover(files)?;
         let whole = 0..files.len();
         let covered = cover.as_deref().unwrap_or(std::slice::from_ref(&whole));
+        if check && cover.is_some() {
+            covered
+                .iter()
+                .try_for_each(|r| files.check_range(r.clone()))?;
+        }
+        if !self.paths.iter().all(|p| p.name.is_empty()) {
+            return Ok(false);
+        }
         let globs = self.globs();
         let mut keep = self.keeper();
         for id in covered.iter().cloned().flatten() {

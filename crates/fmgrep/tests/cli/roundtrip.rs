@@ -620,6 +620,41 @@ fn a_damaged_path_is_refused_by_what_reads_it() {
     }
 }
 
+/// A search without a server that finds nothing still reads the paths of
+/// the files it searched: a damaged path inside the searched folder that no
+/// binary search read exits 2 from the folder. A damaged path outside the
+/// folder is not read from it, and from the root, with no filter, the search
+/// ends as on a good index.
+#[test]
+fn a_miss_refuses_a_damaged_path_inside_the_searched_folder() {
+    let sb = crate::git::Sandbox::new();
+    let names: Vec<String> = (0..30).map(|i| format!("sub/f{i:02}.c")).collect();
+    let mut files: Vec<(&str, &str)> = vec![("a.c", "zz\n"), ("z.c", "zz\n")];
+    files.extend(names.iter().map(|n| (n.as_str(), "zz\n")));
+    let tree = sb.repo("tree", &files);
+    let (index_dir, _) = sb.index(&tree, "idx");
+    let path = index_dir.join("manifest.bin");
+    let mut raw = std::fs::read(&path).unwrap();
+    // Damage the "f" of sub/f13.c, which no binary search of the folder reads.
+    let at = raw.windows(9).rposition(|w| w == b"sub/f13.c").unwrap() + 4;
+    assert_eq!(raw[at], b'f');
+    raw[at] = 0xFF;
+    std::fs::write(&path, raw).unwrap();
+    let index = index_dir.display().to_string();
+    let words = format!(
+        "error: {} holds a path that is not UTF-8; re-run `index`\n",
+        path.display()
+    );
+    let from_sub = sb.run(&tree.join("sub"), &["--index", &index, "-F", "missing"]);
+    assert_eq!(from_sub.status.code(), Some(2), "{}", stderr(&from_sub));
+    assert!(from_sub.stdout.is_empty());
+    assert_eq!(stderr(&from_sub), words);
+    // From the root there is no filter: the search ends as on a good index.
+    let from_root = sb.run(&tree, &["--index", &index, "-F", "missing"]);
+    assert_eq!(from_root.status.code(), Some(1), "{}", stderr(&from_root));
+    assert!(from_root.stdout.is_empty() && from_root.stderr.is_empty());
+}
+
 /// `status` is not a search: under `FMGREP_VERBOSE=1` it prints the same
 /// stdout, exits the same and prints no spans, on a good index and on a
 /// refused one.

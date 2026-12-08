@@ -30,7 +30,7 @@
 
 - A watchman that is poisoned or out of open files is asked once: fmgrep prints its own words with what to do (`watchman shutdown-server`, `ulimit -n`) and checks every file, instead of failing the same way at every call. A limit of inotify watches or instances is explained with the sysctl to raise (`fs.inotify.max_user_watches`). On Linux, fmgrep no longer asks watchman for a watch when it holds nearly all the inotify instances the system allows, which poisons it. See [docs/watchman.md](docs/watchman.md).
 
-- A search with no matches from a subdirectory checks that a file was searched from the files the cwd and globs keep, plus the files added since indexing. 0.2.0 read the path table of the whole index again.
+- A search with no matches from a subdirectory checks that a file was searched from the files the cwd and globs keep, plus the files added since indexing. It also refuses a damaged path among those files, with exit 2 and the error; 0.2.0 ended with exit 1 and no message. 0.2.0 read the path table of the whole index again.
 
 - A search through a server from a checkout whose changed files match nothing prints the server's output as it comes, as for a clean checkout, instead of one frame per file. The request has a new field `render_corpus` ([docs/protocol.md](docs/protocol.md)) that adds the client's files and bytes to `--stats`.
 

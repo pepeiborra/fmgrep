@@ -54,6 +54,10 @@ pub struct Loaded {
     pub load_wall: Duration,
     band: boolean::ReadBand,
     locate_us: f64,
+    /// Whether something has checked every manifest path already: a server
+    /// at start, the stat pass of the files layout. Stored docs of a
+    /// standalone search have not, and a zero-hit check reads the cover.
+    paths_checked: bool,
 }
 
 impl Loaded {
@@ -148,6 +152,7 @@ pub fn load(
     let (docs, blobs) =
         tracing::info_span!("open").in_scope(|| open(index_dir, manifest, corpus_root, ask))?;
     let (files, docs_ref) = (&manifest.files, &docs);
+    let paths_checked = checked.is_some() || !docs.stored();
     #[cfg(any(test, feature = "test-support"))]
     let hooks = crate::hooks::Hooks::here();
     let load_id = load.id();
@@ -178,6 +183,7 @@ pub fn load(
         load_wall: load_start.elapsed(),
         band: boolean::ReadBand::DEFAULT,
         locate_us: read::locate_us(None),
+        paths_checked,
     };
     covers(index.num_files_indexed(), manifest)?;
     Ok((index, loaded))
@@ -262,6 +268,7 @@ pub fn listed(root: &Path, files: &[String]) -> Result<(DocfmIndex, Loaded), Str
         load_wall: Duration::ZERO,
         band: boolean::ReadBand::DEFAULT,
         locate_us: read::locate_us(None),
+        paths_checked: true,
     };
     Ok((DocfmIndex::empty(), loaded))
 }
@@ -323,9 +330,11 @@ pub fn answer_started(
     let matched = |q: &QueryReport| q.total_matches > 0 || q.docs_matched > 0;
     if let Some(f) = &req.filter
         && !report.queries.iter().any(matched)
-        && f.excludes_all(&loaded.docs.paths(&req.manifest.files), |id| {
-            loaded.docs.is_gone(id)
-        })?
+        && f.excludes_all(
+            &loaded.docs.paths(&req.manifest.files),
+            !loaded.paths_checked,
+            |id| loaded.docs.is_gone(id),
+        )?
     {
         if req.report_none {
             report.none_searched = true;
