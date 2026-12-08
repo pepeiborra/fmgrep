@@ -53,5 +53,5 @@ use fmgrep_index::{
 };
 use fmgrep_vcs as vcs;
 
-pub use cli::run;
+pub use cli::{run, run_oneshot};
 pub use fmgrep_index::{DocMeta, discover_index_meta, plain_literal};

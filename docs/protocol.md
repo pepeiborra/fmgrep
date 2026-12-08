@@ -70,6 +70,7 @@ response line each, after any [frames](#streamed-output).
 | `filename` | bool | true | false: one file PATH; human output omits its path except under `-l` |
 | `stream` | bool | false | send the output as [frames](#streamed-output) |
 | `rendered` | bool | false | with `stream`: frames of the printed bytes, not one per event; refused without `stream` (-32602) |
+| `render_corpus` | [files, bytes] | absent | add these unsigned counts to the rendered statistics when the client's files did not match; refused without rendered statistics (-32602) |
 | `stats` | bool | false | `--stats`: modes `lines`, `only`, `count`, `count_matches` and `files` print rg's statistics after each term's output, and `lines` reports matches (below) |
 | `format` | u32 | absent | the manifest format the client reads; a server of another answers -32001 |
 | `commit` | string | absent | the served commit (hex id) the client compared its checkout with; a server that serves another, or none, answers -32001 |
@@ -159,9 +160,10 @@ of at most 64 KiB, cut wherever the 64 KiB fall, and the client copies
 them to its stdout. The result is the same `{"report"}`. A query that
 searched no file sends what the local search prints before its error
 (statistics, rg's JSON summary), and its report carries
-`none_searched`. A request without `rendered` gets one frame per event,
-as before: a client that puts files of its own between the server's needs
-it.
+`none_searched`. When no local file matched, the client can send
+`render_corpus` with the number and bytes of files it searched. The server
+adds those counts to the rendered statistics. A client with local matches
+asks for one frame per event so it can merge the matching files in path order.
 
 ```text
 > {"jsonrpc":"2.0","id":7,"method":"query","params":{"terms":["hello"],"mode":"lines","stream":true,"rendered":true}}
@@ -275,8 +277,8 @@ Serving continues after any error.
 `fmgrep --server ADDR [OPTIONS] PATTERN [PATH]...` (or `-e PATTERN... [PATH]...`) takes every search flag but
 `--index` and prints what the local search prints. It sends one `query`
 (the pattern, several `-e` as one `or` expression, or the expression) with `stream: true` and `rendered: true`,
-and copies the frames to its stdout; only a search that must put files of
-its own between the server's ([From a checkout](#from-a-checkout)) asks
+and copies the frames to its stdout; only a search whose files of
+its own match, to be put between the server's ([From a checkout](#from-a-checkout)), asks
 for a frame per file, and prints each through its own writer. `--json`
 alone and `--approx-counts` send `mode` `counts`, with no `rendered`. `--color auto`, line numbers and
 headings follow the client's stdout, as in rg. `--shutdown` stops the

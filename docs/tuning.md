@@ -84,7 +84,6 @@ ms with two decimals, is shown here as `t`):
 ```text
 note: span                 thread  start ms  took ms
 note: search                    0         t        t
-note:   locate                  0         t        t
 note:   manifest                0         t        t
 note:   load                    0         t        t
 note:     open                  0         t        t
@@ -96,7 +95,6 @@ note:       discovery           2         t        t
 note:     wait                  0         t        t
 note:   query                   0         t        t
 note:   save                    0         t        t
-note:   drop                    0         t        t
 note: flush                     0         t        t
 note: total                               t
 ```
@@ -106,17 +104,16 @@ start in ms from the start of the program, and how long it took. A span
 is inside the span above it with one less indent. The spans of one
 thread under one parent follow each other, so they add up to the parent,
 less the code between them. In `search` that code builds the scope of
-the PATHs before `load`; when nothing matched, it checks after `save`
-that some file was in scope; and it writes the end of the output after
-`drop`. A span on another thread runs beside them.
+the PATHs before `load`. After `save`, it checks that some file was in
+scope when nothing matched, then writes the end of the output. A span on
+another thread runs beside them.
 At the top, `search` and `flush` follow each other the same way, and
 `flush` ends just before `total`. A row is there only when its code ran:
 with `--store-docs`, `check` holds no `watchman`, `stat` or `discovery`.
 
 | span | what it times |
 |---|---|
-| `search` | the search of the local index: from the end of the argv parse or, when a local index answers in place of `--server` or `FMGREP_SERVER`, from just after the warning |
-| `locate` | find the index directory |
+| `search` | the search of the local index: from the moment the index is found, which is after the argv parse and, when a local index answers in place of `--server` or `FMGREP_SERVER`, after the warning |
 | `manifest` | map and decode `manifest.bin`: its header and tables, not its path text |
 | `load` | `open`, `index` and `wait`, then note the files that changed |
 | `open` | open the documents and the shard files |
@@ -128,12 +125,16 @@ with `--store-docs`, `check` holds no `watchman`, `stat` or `discovery`.
 | `wait` | after the index load, wait for `check` and `discovery` to end |
 | `query` | answer the terms and write their matches to the output buffer, which goes to stdout each time it fills |
 | `save` | save the watchman token and what differs |
-| `drop` | free the loaded index and documents |
-| `flush` | write what the output buffer still holds: all the output with `--approx-counts`, or with `--json` when it prints no matches; other modes write it after `drop`, in no span |
+| `flush` | write what the output buffer still holds: all the output with `--approx-counts`, or with `--json` when it prints no matches; other modes write it after `save`, in no span |
 
 `total` is the time from the start of the program to the tree. The
 process start and exit are outside it: the wall time of the process
-minus `total` is their cost. A search that fails prints the spans it
+minus `total` is their cost. Finding the index (the walk up from the
+cwd, or opening `--index`) happens before the spans are recorded, so it
+has no row. Its time is inside `total`, in the gap before `search`: the
+`start ms` of `search` is the time before it, the argv parse and finding
+the index. The executable does not free the loaded index and documents
+at exit: the process reclaims them, and no span times it. A search that fails prints the spans it
 opened, before the error. A search that a server answers, `serve`,
 `index` and `status` print no spans. Without the variable no span is recorded, and
 stdout, stderr and the exit status do not change.

@@ -18,14 +18,15 @@ use super::{Outcome, print, render};
 use crate::expr::{REGEX_REFUSAL, TERMS_REFUSAL};
 use crate::fetch::{Ask, Skip};
 use crate::manifest::{Checked, DOCS_SHARD, Manifest};
+use crate::merge::{self, Part};
 use crate::output::WRITE_FAILED;
 use crate::output::writer::Pipe;
 use crate::query::{Loaded, answer, load};
 use crate::remote::{Conn, RpcError};
 use crate::sharded::DocfmIndex;
-use crate::sink::{Discard, MatchSink};
+use crate::sink::{Discard, DocMatches, MatchSink};
 use crate::source::DOCS_STAMPS;
-use crate::wire::{MAX_SKIP, OutputReport, ServeStatus};
+use crate::wire::{MAX_SKIP, OutputReport, QueryReport, ServeStatus};
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -117,6 +118,38 @@ enum Answer {
     Rendered(Rendered),
 }
 
+/// Adds the client's counts to the rendered statistics. The query log still
+/// counts the files the server searched.
+struct WithCorpus<'a> {
+    inner: &'a mut dyn MatchSink,
+    extra: (usize, u64),
+}
+
+impl MatchSink for WithCorpus<'_> {
+    fn corpus(&mut self, docs: usize, bytes: u64) -> Result<(), String> {
+        let (extra_docs, extra_bytes) = self.extra;
+        let docs = docs
+            .checked_add(extra_docs)
+            .ok_or("error: render_corpus files overflow")?;
+        let bytes = bytes
+            .checked_add(extra_bytes)
+            .ok_or("error: render_corpus bytes overflow")?;
+        self.inner.corpus(docs, bytes)
+    }
+
+    fn term_start(&mut self, term: &str) -> Result<(), String> {
+        self.inner.term_start(term)
+    }
+
+    fn doc(&mut self, m: DocMatches<'_>) -> Result<(), String> {
+        self.inner.doc(m)
+    }
+
+    fn term_end(&mut self, report: &QueryReport) -> Result<(), String> {
+        self.inner.term_end(report)
+    }
+}
+
 /// What `serve` serves.
 pub struct ServeRequest<'a> {
     pub index_dir: &'a Path,
@@ -204,7 +237,10 @@ impl Served<'_> {
             // Output so far precedes an error, as in a local search.
             _ if p.stream && p.rendered => {
                 let mut frames = Frames::new(out);
-                let rendered = render(p, false, &mut frames, run);
+                let rendered = render(p, false, &mut frames, |sink| match p.render_corpus {
+                    Some(extra) => run(&mut WithCorpus { inner: sink, extra }),
+                    None => run(sink),
+                });
                 let sent = frames.flush();
                 rendered.and_then(|report| {
                     sent.map_err(|e| format!("{WRITE_FAILED} matches: {e}"))?;
@@ -365,6 +401,9 @@ fn respond(session: &mut Served<'_>, line: &str, out: &mut dyn Write) -> (String
                     Some("skip needs commit and stream".to_owned())
                 }
                 _ if p.rendered && !p.stream => Some("rendered needs stream".to_owned()),
+                _ if p.render_corpus.is_some() && !p.rendered_corpus() => {
+                    Some("render_corpus needs rendered statistics".to_owned())
+                }
                 _ if p.skip.len() > MAX_SKIP => Some(format!(
                     "skip lists {} files; the limit is {MAX_SKIP}",
                     p.skip.len()
@@ -662,12 +701,14 @@ pub fn status_on(conn: &mut Conn) -> Result<ServeStatus, String> {
 
 /// `p` (with `stream` and `rendered`) answered by the server: its output
 /// copied to `out` as it comes, as a local search prints it, then the
-/// report. The search fails as a local one does when it searched no file.
+/// report, over the client's `part` when it searched files that matched
+/// nothing. The search fails as a local one does when it searched no file.
 /// The first frame, or the result, prints what `held` holds: the server
 /// took the query.
 pub fn rendered(
     conn: &mut Conn,
     p: &QueryParams,
+    part: Option<&Part>,
     json: bool,
     out: &mut dyn Write,
     held: &mut super::HeldDiagnostics,
@@ -689,6 +730,10 @@ pub fn rendered(
     let report = match p.mode {
         Mode::Counts => conn.decode(result)?,
         _ => conn.decode::<Rendered>(result)?.report,
+    };
+    let report = match part {
+        Some(part) => merge::report(report, &part.report),
+        None => report,
     };
     let report = super::searched(report, p)?;
     match printed {

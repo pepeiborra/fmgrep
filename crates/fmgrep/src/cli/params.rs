@@ -72,6 +72,10 @@ pub struct QueryParams {
     /// server's output as it is has no use for the events.
     #[serde(default, skip_serializing_if = "is_false")]
     pub rendered: bool,
+    /// With `rendered` statistics, the files and bytes the client searched,
+    /// none of which matched: the server adds them to its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_corpus: Option<(usize, u64)>,
     /// Print rg's statistics after each term's output, in modes that print them.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stats: bool,
@@ -103,6 +107,15 @@ pub enum Mode {
     CountMatches,
     Only,
     JsonMatches,
+}
+
+impl QueryParams {
+    /// Whether the rendered output holds the corpus: rg's statistics, or the
+    /// summary of `--json --matches`.
+    pub fn rendered_corpus(&self) -> bool {
+        self.rendered
+            && ((self.stats && self.mode.prints_stats()) || self.mode == Mode::JsonMatches)
+    }
 }
 
 impl Mode {
@@ -180,6 +193,7 @@ impl Default for QueryParams {
             filename: true,
             stream: false,
             rendered: false,
+            render_corpus: None,
             stats: false,
             format: None,
             commit: None,

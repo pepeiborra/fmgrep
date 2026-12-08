@@ -20,8 +20,9 @@ use crate::filter::SearchPath;
 use crate::index::{INDEX_DIR, IndexRequest, run_index};
 use crate::manifest::{BLOBS_SHARD, MANIFEST_FORMAT, Manifest, read_manifest};
 use crate::output::{MatchWriter, WRITE_FAILED};
-use crate::query::{answer as answer_local, load};
+use crate::query::{Loaded, answer_started, load};
 use crate::remote::{Conn, Server, Source};
+use crate::sharded::DocfmIndex;
 use crate::sink::{Discard, MatchSink};
 use crate::wire::{IndexSummary, OutputReport, ServeStatus};
 use crate::{baseline, checkout, merge};
@@ -40,7 +41,8 @@ pub enum Outcome {
 }
 
 fn serve(a: &ServeArgs, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<Outcome, String> {
-    let (found, manifest) = open_index(a.path.as_deref())?;
+    let found = locate(a.path.as_deref().unwrap_or(Path::new(".")))?;
+    let manifest = open_index(&found)?;
     let req = ServeRequest {
         index_dir: &found.index_dir,
         manifest: &manifest,
@@ -63,8 +65,8 @@ fn status(a: &StatusArgs, env: Env, out: &mut dyn Write) -> Result<Outcome, Stri
         Some(path) => format!("in {}", path.display()),
         None => "here".to_owned(),
     };
-    let note = match choose(None, a.server.as_deref(), env, start).map_err(String::from)? {
-        Choice::Index { note, .. } => note,
+    let (found, note) = match choose(None, a.server.as_deref(), env, start).map_err(String::from)? {
+        Choice::Index { found, note } => (found, note),
         Choice::Server(server, note) => match reach(&server, Some(start))? {
             Reached::Conn(mut conn) => {
                 let reply = serve::status_on(&mut conn)?;
@@ -73,10 +75,10 @@ fn status(a: &StatusArgs, env: Env, out: &mut dyn Write) -> Result<Outcome, Stri
                 serve::report(out, a.json, &first, &reply)?;
                 return Ok(Outcome::Done);
             }
-            Reached::Index { note, .. } => Some(note),
+            Reached::Index { found, note } => (found, Some(note)),
         },
     };
-    let (found, manifest) = open_index(Some(start))?;
+    let manifest = open_index(&found)?;
     let facts = status::check(&found.index_dir, &manifest, root_of(&found, &manifest))?;
     let dir = std::fs::canonicalize(&found.index_dir).unwrap_or(found.index_dir);
     let note = note.unwrap_or_default();
@@ -97,20 +99,16 @@ fn status(a: &StatusArgs, env: Env, out: &mut dyn Write) -> Result<Outcome, Stri
     Ok(Outcome::Done)
 }
 
-/// The index found from `start` (else the cwd) and its manifest. A
-/// files-source dotdir reads the tree it sits in, not the manifest's.
-fn open_index(start: Option<&Path>) -> Result<(Located, Manifest), String> {
-    let span = tracing::info_span!("locate").entered();
-    let found = locate(start.unwrap_or(Path::new(".")))?;
+/// The manifest of the index already located at `found`. A files-source
+/// dotdir reads the tree it sits in, not the manifest's.
+fn open_index(found: &Located) -> Result<Manifest, String> {
     if !found.index_dir.join(BLOBS_SHARD).is_file() {
         return Err(format!(
             "error: {} has no {BLOBS_SHARD}",
             found.index_dir.display()
         ));
     }
-    drop(span);
-    let manifest = tracing::info_span!("manifest").in_scope(|| read_manifest(&found.index_dir))?;
-    Ok((found, manifest))
+    tracing::info_span!("manifest").in_scope(|| read_manifest(&found.index_dir))
 }
 
 /// `typed`, resolved from the cwd, as `p`'s PATHs into the indexed `tree`.
@@ -379,6 +377,7 @@ fn search(
     out: &mut dyn Write,
     tty: bool,
     printing: bool,
+    retain: Option<&mut Option<LocalState>>,
 ) -> Result<Outcome, String> {
     let patterns = !s.fixed_strings && s.expr.is_none() && s.expr_json.is_none();
     let (typed, mut errors) = existing_paths(&s.paths());
@@ -391,6 +390,7 @@ fn search(
         printing,
         &typed,
         !errors.is_empty(),
+        retain,
     );
     // A PATH that exists, with no file the index or the added files hold:
     // rg would search it, an index cannot.
@@ -531,6 +531,7 @@ fn find(
     printing: bool,
     typed: &[String],
     missing: bool,
+    retain: Option<&mut Option<LocalState>>,
 ) -> Result<Outcome, String> {
     if s.shutdown {
         let addr = s
@@ -554,8 +555,7 @@ fn find(
         Err(Unchosen::Bad(e)) => return Err(e),
         Err(Unchosen::Missing(e)) if s.index.is_none() && env().is_err() => return Err(e),
         Err(_) if ignore => return Err(NEEDS_SERVER.to_owned()),
-        // No index: `local` fails to find it again, inside its spans.
-        Err(_) => return local(s.index.as_deref(), p, typed, s.json, out),
+        Err(Unchosen::Missing(e)) => return Err(e),
     };
     // With `ignore`, a server that cannot be reached is an error.
     let fallback = (!ignore).then_some(cwd);
@@ -584,8 +584,7 @@ fn find(
             found.index_dir.display()
         );
     }
-    // `local` finds the index again, inside its spans.
-    local(s.index.as_deref(), p, typed, s.json, out)
+    local(found, p, typed, s.json, out, retain)
 }
 
 /// Why a search with `--ignore-local-changes` fails that no server answers.
@@ -602,17 +601,24 @@ fn local_index_answers(found: &Located, addr: &str) -> String {
     )
 }
 
-/// A search of the index at or above `index`, else above the cwd.
+/// What the executable keeps mapped until its search output is flushed.
+type LocalState = (Option<(DocfmIndex, Loaded)>, Manifest);
+
+/// A search of the index already located at `found`. With `retain`, the
+/// index, the loaded state and the manifest are left there for the caller to
+/// keep, not dropped.
 fn local(
-    index: Option<&Path>,
+    found: Located,
     mut p: QueryParams,
     typed: &[String],
     json: bool,
     out: &mut dyn Write,
+    retain: Option<&mut Option<LocalState>>,
 ) -> Result<Outcome, String> {
+    // Finding the index ran before this: its time is in no span.
     crate::verbose::record_spans();
     let _span = tracing::info_span!("search").entered();
-    let (found, manifest) = open_index(index)?;
+    let manifest = open_index(&found)?;
     let tree = tree_of(&found, &manifest, typed);
     rebase(
         &mut p,
@@ -623,6 +629,7 @@ fn local(
     )?;
     p.scope(tree.as_deref());
     let req = p.request(&found.index_dir, &manifest, root_of(&found, &manifest))?;
+    let mut state = None;
     let report = render(&p, json, out, |sink| {
         let mut left_out = Vec::new();
         let loaded = load(
@@ -634,16 +641,21 @@ fn local(
             &mut left_out,
         );
         print_diagnostics(std::mem::take(&mut left_out));
-        let (index, mut loaded) = loaded?;
+        let (index, loaded) = state.insert(loaded?);
         loaded.note_stale(&req.manifest.files);
-        let report = answer_local(&index, &mut loaded, &req, sink, &mut left_out);
+        let report = answer_started(index, loaded, &req, sink, &mut left_out);
         print_diagnostics(left_out);
-        tracing::info_span!("drop").in_scope(|| drop((index, loaded)));
         report
     });
     drop(req);
-    // Off the exit path: dropping a large tree's paths costs milliseconds.
-    let _ = std::thread::Builder::new().spawn(move || drop(manifest));
+    match retain {
+        Some(retain) => *retain = Some((state, manifest)),
+        None => {
+            tracing::info_span!("drop").in_scope(|| drop(state));
+            // Off the exit path: dropping a large tree's paths costs milliseconds.
+            let _ = std::thread::Builder::new().spawn(move || drop(manifest));
+        }
+    }
     report.map(Outcome::Query)
 }
 
@@ -918,7 +930,7 @@ fn answer(
             if let Some((_, (skip, _))) = ours {
                 p.skip = skip;
             }
-            serve::rendered(conn, &p, json, out, held)
+            serve::rendered(conn, &p, None, json, out, held)
         }
     };
     answered
@@ -941,7 +953,8 @@ fn searched(report: OutputReport, p: &QueryParams) -> Result<OutputReport, Strin
 /// `p` answered by the client for its files `local` under `top`, and by
 /// the server for every other file, the skip list `skip` left out; the
 /// files printed in path order. What the client's part leaves out goes to
-/// `held`.
+/// `held`. When none of the client's files matched, the server's output is
+/// the search's: it is copied as it is, as for a checkout with no change.
 #[allow(clippy::too_many_arguments)]
 fn merged(
     conn: &mut Conn,
@@ -957,6 +970,13 @@ fn merged(
     let req = p.request(Path::new(""), &manifest, Some(top))?;
     let part = merge::part(&req, p.stats, top, local, &mut held.entries)?;
     p.skip = skip;
+    if p.mode != Mode::Counts && !part.has_matches() {
+        p.rendered = true;
+        if p.rendered_corpus() {
+            p.render_corpus = Some(part.corpus()).filter(|&c| c != (0, 0));
+        }
+        return serve::rendered(conn, &p, Some(&part), json, out, held);
+    }
     render(&p, json, out, |sink| {
         let mut both = merge::Merge::new(sink, &part);
         let server = serve::remote(conn, &p, &mut both, held)?;
@@ -1009,7 +1029,7 @@ pub fn dispatch_to(
     out: &mut dyn Write,
     tty: bool,
 ) -> Result<Outcome, String> {
-    dispatch_in(args, input, out, tty, true, || Ok(None))
+    dispatch_in(args, input, out, tty, true, || Ok(None), None)
 }
 
 /// [`dispatch_to`] with empty input, discarded output, and a search with no
@@ -1019,7 +1039,7 @@ pub fn dispatch(
     args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
 ) -> Result<Outcome, String> {
     let (mut input, mut out) = (std::io::empty(), std::io::sink());
-    dispatch_in(args, &mut input, &mut out, false, false, || Ok(None))
+    dispatch_in(args, &mut input, &mut out, false, false, || Ok(None), None)
 }
 
 /// Reads `FMGREP_SERVER`, when a search needs it.
@@ -1044,6 +1064,7 @@ fn dispatch_in(
     tty: bool,
     printing: bool,
     env: Env,
+    retain: Option<&mut Option<LocalState>>,
 ) -> Result<Outcome, String> {
     let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
@@ -1072,7 +1093,7 @@ fn dispatch_in(
             print::line(out, &trust::add(&a.host)?)?;
             Ok(Outcome::Done)
         }
-        None => search(&cli.search, env, input, out, tty, printing),
+        None => search(&cli.search, env, input, out, tty, printing, retain),
     }
 }
 
@@ -1137,13 +1158,31 @@ fn render(
 /// failure writing output, 2 bad argv / unreadable input / build refusal. A
 /// closed pipe is not a failure.
 pub fn run() {
+    let code = run_stdio(None);
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+/// [`run`] for the executable, which exits when the output is flushed: the
+/// process reclaims the index, the loaded state and the manifest of a search
+/// instead of unmapping them one by one.
+#[doc(hidden)]
+pub fn run_oneshot() -> ! {
+    let mut retained = None;
+    let code = run_stdio(Some(&mut retained));
+    std::mem::forget(retained);
+    std::process::exit(code);
+}
+
+fn run_stdio(retain: Option<&mut Option<LocalState>>) -> i32 {
     crate::verbose::start_clock();
     fmgrep_index::hooks::use_environment();
     let tty = std::io::stdout().is_terminal();
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut out = std::io::BufWriter::with_capacity(64 << 10, std::io::stdout().lock());
     let mut input = std::io::stdin().lock();
     let args = std::env::args_os().skip(1);
-    let dispatched = dispatch_in(args, &mut input, &mut out, tty, true, server_env);
+    let dispatched = dispatch_in(args, &mut input, &mut out, tty, true, server_env, retain);
     let mut result = dispatched.map(|o| match o {
         Outcome::Query(r) => r
             .queries
@@ -1159,13 +1198,15 @@ pub fn run() {
     {
         result = Err(format!("{WRITE_FAILED} output: {e}"));
     }
+    // A failed flush leaves bytes buffered: do not retry it on drop.
+    drop(out.into_parts());
     crate::verbose::print_spans();
     match result {
-        Ok(true) => {}
-        Ok(false) => std::process::exit(1),
+        Ok(true) => 0,
+        Ok(false) => 1,
         Err(m) => {
             eprintln!("{m}");
-            std::process::exit(if m.starts_with(WRITE_FAILED) { 1 } else { 2 });
+            if m.starts_with(WRITE_FAILED) { 1 } else { 2 }
         }
     }
 }

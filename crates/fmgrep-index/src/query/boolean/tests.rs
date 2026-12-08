@@ -1181,6 +1181,7 @@ fn answers(
             expr: Some(expr),
             ..crate::tests::support::request(index, &manifest, &[], output)
         };
+        loaded.docs.begin();
         answer_expr(
             &fm,
             &mut loaded,

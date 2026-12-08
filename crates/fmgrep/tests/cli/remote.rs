@@ -156,7 +156,7 @@ impl Remote {
 
     /// `args` from the client's top, once, and the `query` request it sent
     /// to the server, seen through a proxy that passes the connection on.
-    fn query_sent(&self, args: &[&str]) -> (Output, serde_json::Value) {
+    pub fn query_sent(&self, args: &[&str]) -> (Output, serde_json::Value) {
         use std::io::BufRead as _;
         use std::net::{Shutdown, TcpListener, TcpStream};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
