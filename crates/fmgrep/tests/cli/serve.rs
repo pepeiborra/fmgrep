@@ -819,3 +819,63 @@ fn a_client_below_the_served_tree_searches_its_subtree() {
     );
     shutdown(&mut server, &addr);
 }
+
+/// A search from outside the served tree, with no PATH, prints the server's
+/// paths from its root, as v0.2.0 did, in every output; inside the tree
+/// they are local and print as they do without a server.
+#[test]
+fn server_paths_print_from_the_served_root_as_in_v020() {
+    let (tmp, docs) = stage_files(&[("a.c", b"printk a\n")]);
+    std::fs::create_dir(docs.join("sub")).unwrap();
+    std::fs::write(docs.join("sub/c.c"), "printk c\n").unwrap();
+    std::fs::write(docs.join("sub/d.h"), "printk d\n").unwrap();
+    for store_docs in [false, true] {
+        let index = do_index(&docs, store_docs).display().to_string();
+        let mut server = Server::spawn(&["serve", &index, "--no-watch"]);
+        let addr = server.addr();
+        let from = |cwd: &Path, args: &[&str]| {
+            let out = run_in(cwd, &[&["--server", &addr][..], args].concat());
+            assert_eq!(stderr(&out), "", "{store_docs} {args:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let away = |args: &[&str]| from(tmp.path(), args);
+        let all = "a.c:printk a\nsub/c.c:printk c\nsub/d.h:printk d\n";
+        assert_eq!(away(&["printk"]), all, "{store_docs}");
+        assert_eq!(
+            away(&["--heading", "printk"]),
+            "a.c\nprintk a\n\nsub/c.c\nprintk c\n\nsub/d.h\nprintk d\n"
+        );
+        assert_eq!(away(&["-l", "printk"]), "a.c\nsub/c.c\nsub/d.h\n");
+        assert_eq!(away(&["-c", "printk"]), "a.c:1\nsub/c.c:1\nsub/d.h:1\n");
+        assert!(away(&["--color", "always", "-l", "printk"]).contains("\x1b[35ma.c\x1b[0m"));
+        let json = away(&["--json", "--matches", "printk"]);
+        let paths: Vec<String> = (json.lines())
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| v["type"] == "begin")
+            .map(|v| v["data"]["path"]["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(paths, ["a.c", "sub/c.c", "sub/d.h"], "{store_docs}");
+        assert_eq!(away(&["-g", "sub/*.c", "-l", "printk"]), "sub/c.c\n");
+        assert_eq!(away(&["-g", "!*.h", "-l", "printk"]), "a.c\nsub/c.c\n");
+        // The bytes printed are the local search's.
+        let printed = |text: &str| -> usize {
+            let line = text
+                .lines()
+                .find(|l| l.ends_with(" bytes printed"))
+                .unwrap();
+            line.split(' ').next().unwrap().parse().unwrap()
+        };
+        let local = run(&["--index", &index, "--stats", "printk"]);
+        let local = String::from_utf8(local.stdout).unwrap();
+        assert_eq!(printed(&away(&["--stats", "printk"])), printed(&local));
+        // The counts report holds no path.
+        let counts = ["--approx-counts", "printk"];
+        let local = run(&[&["--index", &index][..], &counts].concat());
+        assert_eq!(away(&counts).as_bytes(), local.stdout);
+        // Inside the tree, a place in the client's.
+        let inside = from(&docs, &["-l", "printk"]);
+        assert_eq!(inside, "a.c\nsub/c.c\nsub/d.h\n", "{store_docs}");
+        shutdown(&mut server, &addr);
+        std::fs::remove_dir_all(&index).unwrap();
+    }
+}

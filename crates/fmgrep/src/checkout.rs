@@ -45,7 +45,7 @@ pub fn short(id: &str) -> &str {
 /// Whether a served commit of `vcs` and `id` is a git commit by its full
 /// id: 40 lowercase hex digits (SHA-1) or 64 (SHA-256). Only such an id
 /// goes to git: a ref such as `HEAD` names whatever it points to here.
-fn git_commit(vcs: &str, id: &str) -> bool {
+pub(crate) fn git_commit(vcs: &str, id: &str) -> bool {
     vcs == "git" && full_id(id)
 }
 
