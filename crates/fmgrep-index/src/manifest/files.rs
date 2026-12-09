@@ -116,23 +116,76 @@ impl Serialize for Lens {
     }
 }
 
+/// The ends of consecutive byte ranges: range `i` runs from the end of
+/// range `i - 1` (0 for the first) to its own end. The words are read where
+/// they lie in the manifest's bytes. Nothing is checked when the table is
+/// made but its length: each read checks its own range, so a damaged end
+/// fails the reads that touch it and no others.
+#[derive(Clone)]
+pub struct EndTable {
+    store: Store,
+    /// Where the `len` ends start in `store`: little-endian u64 words.
+    at: usize,
+    len: usize,
+    /// What a range holds, for a refusal: "path".
+    what: &'static str,
+    /// The manifest, named in a refusal.
+    origin: Arc<Path>,
+}
+
+impl EndTable {
+    fn new(store: Store, at: usize, len: usize, what: &'static str, origin: &Path) -> Self {
+        Self {
+            store,
+            at,
+            len,
+            what,
+            origin: origin.into(),
+        }
+    }
+
+    /// The ends, as the decoder found them.
+    fn words(&self) -> &[U64] {
+        let ends = self.store.get(self.at..).unwrap_or_default();
+        <[U64]>::ref_from_prefix_with_elems(ends, self.len).map_or(&[], |(ends, _)| ends)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The byte range of range `id`: `None` unless it lies between the end
+    /// of the one before and the last end.
+    fn bounds(&self, id: usize) -> Option<Range<usize>> {
+        let ends = self.words();
+        let hi = ends.get(id)?.get();
+        let lo = id.checked_sub(1).map_or(0, |prev| ends[prev].get());
+        let last = ends.last()?.get();
+        (lo <= hi && hi <= last).then_some(usize::try_from(lo).ok()?..usize::try_from(hi).ok()?)
+    }
+
+    fn refusal(&self, why: &str) -> String {
+        format!("error: {} {why}; re-run `index`", self.origin.display())
+    }
+
+    /// The refusal of the range `id`.
+    fn invalid(&self, id: usize) -> String {
+        self.refusal(&format!("records an invalid range for {} {id}", self.what))
+    }
+}
+
 /// Corpus-relative paths by doc id, held as one text: path `i` runs from
 /// the end of path `i - 1` (0 for the first) to its own end. The ends and
 /// the text are read where they lie in the manifest's bytes.
 ///
-/// The decoder checks that the ends ascend and that the last one is the
-/// length of the text. Their UTF-8 is checked when they are read:
-/// [`Self::path`] checks one path, [`Self::checked`] all of them.
+/// The decoder checks that the last end is the length of the text, and no
+/// other end. A path is checked when it is read: [`Self::path`] checks its
+/// range and its UTF-8, [`Self::checked`] all of them.
 #[derive(Clone)]
 pub struct FileTable {
-    store: Store,
-    /// Where the `len` ends start in `store`: little-endian u64 words.
-    ends_at: usize,
-    /// Where the path text starts in `store`; it runs to the end.
+    ends: EndTable,
+    /// Where the path text starts in the manifest's bytes; it runs to the end.
     text_at: usize,
-    len: usize,
-    /// The manifest, named in a refusal.
-    origin: Arc<Path>,
 }
 
 impl Default for FileTable {
@@ -144,7 +197,7 @@ impl Default for FileTable {
 /// Equal when they hold the same paths.
 impl PartialEq for FileTable {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && (0..self.len).all(|id| self.raw(id) == other.raw(id))
+        self.len() == other.len() && (0..self.len()).all(|id| self.raw(id) == other.raw(id))
     }
 }
 
@@ -154,39 +207,37 @@ impl FileTable {
     // A table is never empty when built.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// The ends, as the decoder found them.
-    fn ends(&self) -> &[U64] {
-        let ends = self.store.get(self.ends_at..).unwrap_or_default();
-        <[U64]>::ref_from_prefix_with_elems(ends, self.len).map_or(&[], |(ends, _)| ends)
+        self.ends.len()
     }
 
     fn text(&self) -> &[u8] {
-        self.store.get(self.text_at..).unwrap_or_default()
+        self.ends.store.get(self.text_at..).unwrap_or_default()
     }
 
-    /// The bytes of path `id`, unchecked; `None` past the last path.
+    /// The bytes of path `id`, unchecked; `None` past the last path, and
+    /// for a path whose range is not between its neighbours' ends.
     pub fn raw(&self, id: usize) -> Option<&[u8]> {
-        let ends = self.ends();
-        let hi = ends.get(id)?.get();
-        let lo = id.checked_sub(1).map_or(0, |prev| ends[prev].get());
-        let (lo, hi) = (usize::try_from(lo).ok()?, usize::try_from(hi).ok()?);
-        self.text().get(lo..hi)
+        let range = self.ends.bounds(id)?;
+        // An end out of order also grows the path next to it, so the ends
+        // around the range must ascend too.
+        let ends = self.ends.words();
+        let before = id.checked_sub(2).map_or(0, |i| ends[i].get());
+        let after = ends.get(id + 1).map_or(range.end as u64, |end| end.get());
+        (before <= range.start as u64 && range.end as u64 <= after).then_some(())?;
+        self.text().get(range)
     }
 
     /// Path `id`, checked; `None` past the last path. A path that is not
     /// UTF-8, or that an end cuts inside a character, is refused with the
     /// manifest's name.
     pub fn path(&self, id: usize) -> Result<Option<&str>, String> {
-        if id >= self.len {
+        if id >= self.len() {
             return Ok(None);
         }
-        match self.raw(id).map(std::str::from_utf8) {
-            Some(Ok(path)) => Ok(Some(path)),
-            _ => Err(self.refusal("holds a path that is not UTF-8")),
-        }
+        let bytes = self.raw(id).ok_or_else(|| self.ends.invalid(id))?;
+        std::str::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| self.refusal("holds a path that is not UTF-8"))
     }
 
     /// Every path, checked once over the whole text: for the users of
@@ -195,7 +246,13 @@ impl FileTable {
     pub fn checked(&self) -> Result<Checked<'_>, String> {
         let text = std::str::from_utf8(self.text())
             .map_err(|_| self.refusal("holds a path that is not UTF-8"))?;
-        let ends = self.ends();
+        let ends = self.ends.words();
+        if let Some(i) = ends.windows(2).position(|w| w[0].get() > w[1].get()) {
+            return Err(self.refusal(&format!(
+                "records the end of path {} before the end of path {i}",
+                i + 1
+            )));
+        }
         if let Some(id) = ends
             .iter()
             .position(|e| usize::try_from(e.get()).map_or(true, |e| !text.is_char_boundary(e)))
@@ -210,12 +267,35 @@ impl FileTable {
     /// the range, then one boundary check of each end. Ids past the last
     /// path are ignored.
     pub fn check_range(&self, range: Range<usize>) -> Result<(), String> {
-        let range = range.start.min(self.len)..range.end.min(self.len);
+        let range = range.start.min(self.len())..range.end.min(self.len());
         if range.is_empty() {
             return Ok(());
         }
-        let ends = self.ends();
+        let ends = self.ends.words();
         let at = |id: usize| usize::try_from(ends[id].get()).ok();
+        // The ends of the range ascend from the one before it: else a path
+        // is not between its neighbours' ends, and the range is no text.
+        let mut prev = range
+            .start
+            .checked_sub(1)
+            .map_or(0, |first| ends[first].get());
+        let last = self.text().len() as u64;
+        for id in range.clone() {
+            let end = ends[id].get();
+            if end < prev || end > last {
+                return Err(self.ends.invalid(id));
+            }
+            prev = end;
+        }
+        // The ends next to the range ascend too: one out of order grows the
+        // path beside it (see [`Self::raw`]).
+        let before = range.start.checked_sub(2).map(|i| ends[i].get());
+        if before.is_some_and(|before| before > ends[range.start - 1].get()) {
+            return Err(self.ends.invalid(range.start));
+        }
+        if ends.get(range.end).is_some_and(|after| after.get() < prev) {
+            return Err(self.ends.invalid(range.end - 1));
+        }
         let lo = match range.start {
             0 => Some(0),
             first => at(first - 1),
@@ -254,13 +334,13 @@ impl FileTable {
     }
 
     fn refusal(&self, why: &str) -> String {
-        format!("error: {} {why}; re-run `index`", self.origin.display())
+        self.ends.refusal(why)
     }
 
     /// The table of the `len` ends at `ends_at` in `store`, cutting the
     /// text that runs from `text_at` to the end of `store`, read from the
-    /// manifest at `origin`. The caller has checked that the ends ascend
-    /// and that the last one is the length of the text.
+    /// manifest at `origin`. The caller has checked that the last end is
+    /// the length of the text.
     pub(super) fn from_parts(
         store: Store,
         ends_at: usize,
@@ -268,20 +348,10 @@ impl FileTable {
         len: usize,
         origin: &Path,
     ) -> Self {
-        let table = Self {
-            store,
-            ends_at,
+        Self {
+            ends: EndTable::new(store, ends_at, len, "path", origin),
             text_at,
-            len,
-            origin: origin.into(),
-        };
-        debug_assert_eq!(table.ends().len(), len);
-        debug_assert!(table.ends().is_sorted_by_key(|e| e.get()));
-        debug_assert_eq!(
-            table.ends().last().map_or(0, |e| e.get()),
-            table.text().len() as u64
-        );
-        table
+        }
     }
 }
 
@@ -388,7 +458,7 @@ impl<S: AsRef<str>> FromIterator<S> for FileTable {
 impl fmt::Debug for FileTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let paths =
-            (0..self.len).map(|id| String::from_utf8_lossy(self.raw(id).unwrap_or_default()));
+            (0..self.len()).map(|id| String::from_utf8_lossy(self.raw(id).unwrap_or_default()));
         f.debug_list().entries(paths).finish()
     }
 }

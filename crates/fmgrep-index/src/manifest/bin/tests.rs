@@ -317,7 +317,11 @@ fn fate(c: &[u8], what: &str) -> Fate {
     for (id, path) in each.iter().enumerate() {
         match path {
             Ok(path) => assert_eq!(path.map(str::as_bytes), files.raw(id), "{what}"),
-            Err(e) => assert_eq!(e, &refusal("holds a path that is not UTF-8"), "{what}"),
+            Err(e) => assert!(
+                e == &refusal("holds a path that is not UTF-8")
+                    || e == &refusal(&format!("records an invalid range for path {id}")),
+                "{what}: {e}"
+            ),
         }
     }
     match files.checked() {
@@ -465,17 +469,6 @@ fn a_short_file_is_refused_by_where_it_ends() {
 
 #[test]
 fn each_bad_section_is_refused_by_name() {
-    let m = small();
-    let (b, at) = (bytes(&m), offsets(&m));
-    let mut c = b.clone();
-    put(&mut c, at.path_ends + 8, get(&b, at.path_ends) - 1);
-    refused(&c, "records the end of path 1 before the end of path 0");
-    // An end past the next one: every path read alone could be UTF-8, so
-    // only the ascending ends, checked at open, refuse it.
-    let m = sample(&["a.c", "b.c", "c.c", "d.c"], 1, None);
-    let (mut c, at) = (bytes(&m), offsets(&m));
-    put(&mut c, at.path_ends + 8, 12);
-    refused(&c, "records the end of path 2 before the end of path 1");
     let (b, at) = (bytes(&small()), offsets(&small()));
     let mut c = b.clone();
     put(&mut c, at.label_ends + 8, 0);
@@ -497,6 +490,93 @@ fn each_bad_section_is_refused_by_name() {
         let mut c = b.clone();
         c[offset] = 0xFF;
         refused(&c, &format!("holds {what} that is not UTF-8"));
+    }
+}
+
+/// An end of a path that leaves the ends out of order is not checked at open:
+/// the paths it does not touch read back, the ones it does are refused
+/// when read, and the check of every path refuses it.
+#[test]
+fn path_ends_are_checked_when_read() {
+    let m = sample(&["a.c", "b.c", "c.c", "d.c"], 1, None);
+    let (mut b, at) = (bytes(&m), offsets(&m));
+    // Path 1 now ends at 13, past the end of path 2 (9).
+    put(&mut b, at.path_ends + 8, 13);
+    let got = read(&b).unwrap();
+    assert_eq!(got.files.path(0), Ok(Some("a.c")));
+    // Path 3 would start at 9, before the end of path 1: it is refused too.
+    for id in [1, 2, 3] {
+        assert_eq!(
+            got.files.path(id),
+            Err(refusal(&format!("records an invalid range for path {id}")))
+        );
+    }
+    assert_eq!(
+        got.files.checked().err(),
+        Some(refusal(
+            "records the end of path 2 before the end of path 1"
+        ))
+    );
+    assert!(got.files.check_range(0..1).is_ok());
+    for range in [1..2, 0..4] {
+        assert_eq!(
+            got.files.check_range(range),
+            Err(refusal("records an invalid range for path 1"))
+        );
+    }
+    // An end past the last one is no path either.
+    put(&mut b, at.path_ends + 8, 40);
+    let got = read(&b).unwrap();
+    assert_eq!(
+        got.files.path(1),
+        Err(refusal("records an invalid range for path 1"))
+    );
+    assert!(got.files.checked().is_err());
+}
+
+/// An end that is out of order grows the path next to it: it would read as
+/// the bytes of two paths joined. Wherever the ends go back, no path reads
+/// back as anything but what was written, as the open of 0.2.0 refused.
+#[test]
+fn an_end_out_of_order_never_grows_a_path() {
+    let names = ["a.c", "b.c", "c.c", "d.c"];
+    let written: Vec<u64> = vec![3, 6, 9, 12];
+    // The ends 3, 12, 9, 12 and 3, 6, 4, 12: paths 1 to 3 are refused.
+    for (at, end) in [(1, 12), (2, 4)] {
+        let m = sample(&names, 1, None);
+        let (mut b, offs) = (bytes(&m), offsets(&m));
+        put(&mut b, offs.path_ends + 8 * at, end);
+        let got = read(&b).unwrap();
+        assert_eq!(got.files.path(0), Ok(Some("a.c")));
+        for id in 1..4 {
+            let why = refusal(&format!("records an invalid range for path {id}"));
+            assert_eq!(got.files.path(id), Err(why.clone()), "{at} {end} {id}");
+            assert_eq!(
+                got.files.check_range(id..id + 1),
+                Err(why),
+                "{at} {end} {id}"
+            );
+        }
+    }
+    // Every end set to every value that leaves the ends out of order.
+    for at in 0..names.len() {
+        for end in 0..=14u64 {
+            let mut ends = written.clone();
+            ends[at] = end;
+            if ends.windows(2).all(|w| w[0] <= w[1]) {
+                continue;
+            }
+            let m = sample(&names, 1, None);
+            let (mut b, offs) = (bytes(&m), offsets(&m));
+            put(&mut b, offs.path_ends + 8 * at, end);
+            // The last end is the length of the text, checked at open.
+            let Ok(got) = read(&b) else { continue };
+            for (id, name) in names.iter().enumerate() {
+                if let Ok(Some(path)) = got.files.path(id) {
+                    assert_eq!(path, *name, "end {at} = {end}, path {id}");
+                }
+            }
+        }
     }
 }
 
@@ -661,48 +741,4 @@ fn values_are_checked_as_before() {
         &|m| m.commit = served(&[], "1a2b").commit,
         "reads documents from files but records a commit",
     );
-}
-
-/// The read-ahead covers the header and the tables, and never more than
-/// the file.
-#[test]
-fn the_tables_end_where_the_root_starts() {
-    for m in [small(), mid()] {
-        let b = bytes(&m);
-        assert_eq!(tables_len(&b), offsets(&m).root);
-        // Counts the file cannot hold ask for no read-ahead: decode
-        // refuses them.
-        for count in [u64::MAX, 1 << 26, b.len() as u64 / 16] {
-            for at in [16, 64] {
-                let mut c = b.clone();
-                put(&mut c, at, count);
-                assert_eq!(tables_len(&c), 0, "count {count} at {at}");
-                assert!(read(&c).is_err());
-            }
-        }
-    }
-    assert_eq!(tables_len(&bytes(&small())[..50]), 0);
-}
-
-/// A file of another kind or format is refused from its header alone: its
-/// counts size no read-ahead, however large the file.
-#[test]
-fn a_foreign_header_asks_for_no_read_ahead() {
-    // A count of 2^20 documents, and the bytes to hold their tables.
-    let n = 1 << 20;
-    let mut b = bytes(&small());
-    put(&mut b, 16, n);
-    b.resize(96 + 16 * (n as usize + 2), 0);
-    assert_eq!(tables_len(&b), b.len());
-    let format = 7u32.to_le_bytes();
-    for (at, with, why) in [
-        (0..8, &b"NOTMANIF"[..], "is not an fmgrep manifest"),
-        (8..12, &format[..], "unsupported manifest format 7"),
-    ] {
-        let mut c = b.clone();
-        c[at].copy_from_slice(with);
-        assert_eq!(tables_len(&c), 0, "{why}");
-        let err = read(&c).unwrap_err();
-        assert!(err.contains(why), "{err}");
-    }
 }

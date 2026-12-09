@@ -192,12 +192,12 @@ pub fn write_manifest(output: &Path, manifest: &Manifest) -> Result<(), String> 
 /// verbatim — but every table length must be lockstep.
 ///
 /// The file is mapped, and [`bin::decode`] views its tables in place. A
-/// search reads a few paths of the manifest, so the path text is not read
-/// here: each path is checked when it is read ([`FileTable::path`]), and
-/// the users of every path check the whole text once
+/// search reads a few paths of the manifest, so no path is read here: each
+/// path's end and text are checked when it is read ([`FileTable::path`]),
+/// and the users of every path check them all once
 /// ([`FileTable::checked`]). Everything else is checked here, before the
 /// manifest is used: the header, the file size against the counts, the
-/// path ends ascending, the labels, the root, and the values.
+/// last path end, the labels, the root, and the values.
 pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     let path = dir.join(MANIFEST_BIN);
     let cannot = |e: std::io::Error| format!("error: cannot read {}: {e}", path.display());
@@ -216,15 +216,6 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     // over a synced temporary file), and callers keep it unchanged while
     // loaded; a truncated file would fault, not read stale bytes.
     let map = unsafe { memmap2::Mmap::map(&file) }.map_err(cannot)?;
-    // The tables are read whole: with a cold cache, ask for them in large
-    // reads, not one fault per page. Not the text: a search reads a few
-    // paths. Nothing is asked for a file of another kind or format, or
-    // one too short for its counts: decode refuses it from its header.
-    // Advice changes no result, so a refusal of it is ignored.
-    #[cfg(unix)]
-    if let tables @ 1.. = bin::tables_len(&map) {
-        let _ = map.advise_range(memmap2::Advice::WillNeed, 0, tables);
-    }
     let manifest = bin::decode(map, &path)?;
     validate(&manifest, &path)?;
     Ok(manifest)

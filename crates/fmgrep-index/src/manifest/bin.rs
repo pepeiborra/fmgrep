@@ -184,27 +184,6 @@ fn ends_of<S: AsRef<[u8]>>(texts: impl Iterator<Item = S>) -> impl Iterator<Item
     })
 }
 
-/// How many bytes from the start of `bytes` hold the header and the four
-/// tables, as the header counts them: what [`decode`] reads of a file
-/// before the text. 0 unless `bytes` start with the magic and this format
-/// and hold every table the header counts: a file of another kind or
-/// format, or one too short for its counts, is refused from its header
-/// alone, and no count of it sizes a read.
-pub fn tables_len(bytes: &[u8]) -> usize {
-    if check_prefix(bytes, Path::new("")).is_err() {
-        return 0;
-    }
-    let Ok((head, _)) = OnDisk::read_from_prefix(bytes) else {
-        return 0;
-    };
-    let words = head.num_docs.get().checked_add(head.num_shards.get());
-    let len = words
-        .and_then(|w| w.checked_mul(16))
-        .and_then(|b| b.checked_add(size_of::<OnDisk>() as u64))
-        .and_then(|len| usize::try_from(len).ok());
-    len.filter(|&len| len <= bytes.len()).unwrap_or(0)
-}
-
 /// Refuse `bytes` unless they start with the magic, then this format.
 fn check_prefix(bytes: &[u8], path: &Path) -> Result<(), String> {
     match Prefix::read_from_prefix(bytes) {
@@ -229,8 +208,9 @@ fn truncated(path: &Path, len: usize, what: &str) -> String {
 
 /// Read `bytes`, the whole of the `manifest.bin` at `path`: its map, or
 /// its bytes. The path table and `doc_lens` view their tables where they
-/// lie in `bytes`. Every check but that of the path text is made here:
-/// the header, the sizes, the ends ascending, the labels and the root. A
+/// lie in `bytes`. Every check but those of the paths is made here: the
+/// header, the sizes, the shard labels and the root. A path's end and
+/// text are checked when it is read. A
 /// failure that the bytes show reads "error: `path` ...; re-run `index`".
 /// The checks of the values are the caller's ([`super::validate`]).
 pub fn decode(bytes: impl Bytes + 'static, path: &Path) -> Result<Manifest, String> {
@@ -259,7 +239,8 @@ pub fn decode(bytes: impl Bytes + 'static, path: &Path) -> Result<Manifest, Stri
     let (commit, rest) = split(rest, head.commit_len).ok_or_else(|| short("served commit"))?;
     let (why, rest) = split(rest, head.why_len).ok_or_else(|| short("why_no_commit"))?;
     let labels_len = last_end(label_ends, "shard label").map_err(&bad)?;
-    let paths_len = last_end(path_ends, "path").map_err(&bad)?;
+    // The last end only: each path's range is checked when it is read.
+    let paths_len = path_ends.last().map_or(0, |end| end.get());
     let (labels, paths) = split(rest, labels_len).ok_or_else(|| short("shard labels"))?;
     match split(paths, paths_len) {
         None => return Err(short("paths")),
