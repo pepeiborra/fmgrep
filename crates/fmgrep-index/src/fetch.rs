@@ -304,11 +304,15 @@ impl DocStore {
 
     /// Re-check what watchman and the saved baseline name instead of
     /// [`Self::stat_all`] and discovery, when they can say; stored docs
-    /// need no check.
-    pub fn replay(&self, files: Checked<'_>, left_out: &mut Vec<Diagnostic>) -> Learned {
+    /// need no check. A damaged row of the walk record is an error.
+    pub fn replay(
+        &self,
+        files: Checked<'_>,
+        left_out: &mut Vec<Diagnostic>,
+    ) -> Result<Learned, String> {
         match &self.source {
             Source::Files(f) => f.replay(files, &self.lens, left_out),
-            Source::Shard { .. } => Learned::Stored,
+            Source::Shard { .. } => Ok(Learned::Stored),
         }
     }
 
@@ -323,10 +327,14 @@ impl DocStore {
     /// Before a served query, re-check what watchman reports as changed
     /// since the last query; nothing for stored docs, or unless asked to.
     /// Whether it re-checked.
-    pub fn recheck(&self, files: Checked<'_>, left_out: &mut Vec<Diagnostic>) -> bool {
+    pub fn recheck(
+        &self,
+        files: Checked<'_>,
+        left_out: &mut Vec<Diagnostic>,
+    ) -> Result<bool, String> {
         match &self.source {
             Source::Files(f) => f.recheck(files, &self.lens, left_out),
-            Source::Shard { .. } => false,
+            Source::Shard { .. } => Ok(false),
         }
     }
 
@@ -359,10 +367,16 @@ impl DocStore {
     }
 
     /// Register the text files under the root that ascending `files` does
-    /// not list; nothing for stored docs.
-    pub fn discover(&self, files: Checked<'_>, left_out: &mut Vec<Diagnostic>) {
-        if let Source::Files(f) = &self.source {
-            f.discover(files, &self.lens, left_out);
+    /// not list; nothing for stored docs. A damaged row of the walk record
+    /// is an error.
+    pub fn discover(
+        &self,
+        files: Checked<'_>,
+        left_out: &mut Vec<Diagnostic>,
+    ) -> Result<(), String> {
+        match &self.source {
+            Source::Files(f) => f.discover(files, &self.lens, left_out),
+            Source::Shard { .. } => Ok(()),
         }
     }
 

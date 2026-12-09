@@ -691,7 +691,7 @@ fn pruned_added_tree_answers_like_a_fresh_index() {
     let stale = tmp.path().join("idx");
     index_it(&folder, &stale, false);
     let recorded = crate::source::Recorded::open(&stale).unwrap();
-    assert!(recorded.is_some_and(|r| r.is_dir("kb")));
+    assert!(recorded.is_some_and(|r| r.is_dir("kb").unwrap()));
     put(&folder, "sub/new.c", b"printk new\n");
     put(&folder, "b.c", b"printk added\nprintk printk aa\n");
     put(&folder, "new/deep/n.c", b"deep printk\n");
@@ -755,7 +755,10 @@ fn walk_record_missing_falls_back_and_malformed_is_refused() {
     std::fs::write(folder.join("sub/x.c"), b"printk added").unwrap();
     std::fs::remove_file(output.join("dirs.stamps")).unwrap();
     assert_eq!(printed(&output, &["-l"], &["printk"]), "a.c\nsub/x.c\n");
+    // The layout of an earlier index is not read: the tree is walked.
     std::fs::write(output.join("dirs.stamps"), b"fmdirs\0\x01\x01").unwrap();
+    assert_eq!(printed(&output, &["-l"], &["printk"]), "a.c\nsub/x.c\n");
+    std::fs::write(output.join("dirs.stamps"), b"fmdirs\0\x02\x01").unwrap();
     let err = query_it_err(&output, false, &["printk"]);
     assert!(
         err.contains("dirs.stamps") && err.contains("tampered"),

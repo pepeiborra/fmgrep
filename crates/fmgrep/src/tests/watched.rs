@@ -14,7 +14,9 @@ fn replays(index: &Path) -> bool {
     let docs =
         crate::fetch::DocStore::open(index, &manifest, None, crate::fetch::Ask::Load).unwrap();
     let mut found = Vec::new();
-    let learned = docs.replay(manifest.files.checked().unwrap(), &mut found);
+    let learned = docs
+        .replay(manifest.files.checked().unwrap(), &mut found)
+        .unwrap();
     crate::tests::note_entries(&found);
     matches!(learned, Learned::Answered { .. })
 }
@@ -1076,7 +1078,9 @@ fn watchman_skips_the_stat_pass() {
     let ((mut docs, learned), lates) = tried(&daemon, || {
         let ask = crate::fetch::Ask::Load;
         let docs = crate::fetch::DocStore::open(&output, &manifest, None, ask).unwrap();
-        let learned = docs.replay(manifest.files.checked().unwrap(), &mut Vec::new());
+        let learned = docs
+            .replay(manifest.files.checked().unwrap(), &mut Vec::new())
+            .unwrap();
         (docs, learned)
     });
     assert!(

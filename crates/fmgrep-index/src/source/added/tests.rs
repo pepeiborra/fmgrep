@@ -55,7 +55,9 @@ fn discovery_registers_text_files_missing_from_the_manifest() {
     }
     let mut files = open_files(&fix);
     files.exclude(&root.join("idx"));
-    files.discover(fix.paths(), &fix.lens, &mut Vec::new());
+    files
+        .discover(fix.paths(), &fix.lens, &mut Vec::new())
+        .unwrap();
     assert_eq!(live(&files), ["b.c", "new/deep/n.c"]);
     assert_eq!(
         files.snapshot().added[0],
@@ -81,7 +83,9 @@ fn the_note_of_added_files_reads_nothing_without_verbose() {
     let fix = stage_files(tmp.path(), &[b"printk"]);
     write(&fix.path, "new.c", b"printk");
     let files = open_files(&fix);
-    files.discover(fix.paths(), &fix.lens, &mut Vec::new());
+    files
+        .discover(fix.paths(), &fix.lens, &mut Vec::new())
+        .unwrap();
     // The list is held: a note that reads it waits.
     let held = files.known.added();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -103,7 +107,9 @@ fn read_of_an_added_file_turned_binary_drops_it_silently() {
     write(&fix.path, "x.c", b"printk");
     write(&fix.path, "y.c", b"printk");
     let files = open_files(&fix);
-    files.discover(fix.paths(), &fix.lens, &mut Vec::new());
+    files
+        .discover(fix.paths(), &fix.lens, &mut Vec::new())
+        .unwrap();
     assert_eq!(files.snapshot().added, [1, 2]);
     let epoch = files.epoch();
     std::fs::write(fix.path.join("x.c"), b"printk\0").unwrap();
@@ -127,7 +133,9 @@ fn read_of_an_added_file_that_became_unreadable_names_it() {
     let fix = stage_files(tmp.path(), &[b"printk"]);
     write(&fix.path, "x.c", b"printk");
     let files = open_files(&fix);
-    files.discover(fix.paths(), &fix.lens, &mut Vec::new());
+    files
+        .discover(fix.paths(), &fix.lens, &mut Vec::new())
+        .unwrap();
     assert_eq!(files.snapshot().added, [1]);
     let shut = fix.path.join("x.c");
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -154,7 +162,9 @@ fn added_utf16_file_is_found_and_read_as_utf8() {
     write(&fix.path, "u.c", &crate::binary::utf16le("printk ü\r\n"));
     write(&fix.path, "z.c", &crate::binary::utf16le("printk\0"));
     let files = open_files(&fix);
-    files.discover(fix.paths(), &fix.lens, &mut Vec::new());
+    files
+        .discover(fix.paths(), &fix.lens, &mut Vec::new())
+        .unwrap();
     assert_eq!(live(&files), ["u.c"]);
     assert_eq!(
         files.read_added(1, &mut Vec::new()).as_deref(),
@@ -203,11 +213,13 @@ fn discovered_with(
         let index = fix.path.parent().unwrap();
         files.record(super::super::Recorded::open(index).unwrap().unwrap());
     }
-    files.discover(
-        manifest,
-        &EndTable::from_lengths(vec![0; manifest.len()]).unwrap(),
-        left_out,
-    );
+    files
+        .discover(
+            manifest,
+            &EndTable::from_lengths(vec![0; manifest.len()]).unwrap(),
+            left_out,
+        )
+        .unwrap();
     files
 }
 
@@ -298,7 +310,7 @@ fn skipped_file_turned_text_is_found_once_reported_or_listed() {
             &fix.lens,
             &mut Vec::new()
         ),
-        Ok(1)
+        Ok(Some(1))
     );
     assert_eq!(live(&files), ["kb/k.bin"], "reported by watchman");
     set_mtime(&root.join("kb"), T0 + Duration::from_secs(1));
@@ -412,6 +424,6 @@ fn a_new_dir_that_cannot_be_listed_is_named_by_each_kind_of_load() {
     }];
     assert_eq!(full, want, "full walk");
     assert_eq!(recorded, want, "from a record");
-    assert_eq!(kept, Ok(1));
+    assert_eq!(kept, Ok(Some(1)));
     assert_eq!(replay, want, "replay");
 }

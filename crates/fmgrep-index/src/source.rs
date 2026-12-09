@@ -338,7 +338,7 @@ impl Known {
         files: Checked<'_>,
         lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
-    ) -> Result<usize, ()> {
+    ) -> Result<Option<usize>, String> {
         let root = &self.root;
         let (mut ids, mut dirs, mut scopes, mut kept) = (Vec::new(), Vec::new(), Vec::new(), 0);
         let (mut reported_ignores, mut new_dirs) = (Vec::new(), std::collections::HashSet::new());
@@ -347,8 +347,8 @@ impl Known {
             if rel.is_empty() || self.excluded(root, rel) {
                 continue;
             }
-            if !recorded.is_dir(parent) {
-                let top = unrecorded(Some(recorded), rel);
+            if !recorded.is_dir(parent)? {
+                let top = unrecorded(Some(recorded), rel)?;
                 if !top.rsplit('/').next().is_some_and(|n| n.starts_with('.')) {
                     new_dirs.insert(top);
                 }
@@ -356,7 +356,7 @@ impl Known {
             }
             if let Ok(id) = files.binary_search(rel) {
                 ids.push(id);
-            } else if recorded.is_dir(rel) {
+            } else if recorded.is_dir(rel)? {
                 dirs.push(rel.clone());
             } else if !name.starts_with('.') {
                 if std::fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.is_dir()) {
@@ -368,7 +368,7 @@ impl Known {
             kept += 1;
             if let Some(dir) = crate::walk::ignore_file_dir(rel) {
                 scopes.push(dir.to_owned());
-                if !recorded.is_ignore(rel) && root.join(rel).exists() {
+                if !recorded.is_ignore(rel)? && root.join(rel).exists() {
                     reported_ignores.push(rel.clone());
                 }
             }
@@ -376,17 +376,17 @@ impl Known {
         self.keep_ignores(reported_ignores);
         let kept = kept + new_dirs.len();
         if kept > journal::reported_cap(files.len()) {
-            return Err(());
+            return Ok(None);
         }
         scopes.extend(new_dirs.into_iter().map(str::to_owned));
-        let seek = |key: &str| files.partition_point(0..files.len(), |f| f < key);
+        let seek = |key: &str| Ok(files.partition_point(0..files.len(), |f| f < key));
         let (mut listed, mut seen) = (Vec::new(), std::collections::HashSet::new());
         while let Some(dir) = dirs.pop() {
             if !seen.insert(dir.clone()) {
                 continue;
             }
-            ids.extend(direct(&dir, files.len(), |i| &files[i], seek));
-            for (child, stamp) in recorded.child_dirs(&dir) {
+            ids.extend(direct(&dir, files.len(), |i| Ok(&files[i]), seek)?);
+            for (child, stamp) in recorded.child_dirs(&dir)? {
                 match std::fs::symlink_metadata(root.join(child)) {
                     Ok(m) if m.is_dir() && Stamp::of(&m) == stamp => {}
                     Ok(m) if m.is_dir() => dirs.push(child.to_owned()),
@@ -404,14 +404,15 @@ impl Known {
         self.stat_ids(&ids, files, lens, false, left_out);
         let prune = Arc::clone(recorded);
         let walked = crate::walk::walk_changed(root, listed.clone(), self.exclude.as_deref(), {
-            move |rel| prune.is_dir(rel)
+            move |rel| prune.is_dir(rel).unwrap_or(false)
         });
         self.left_out_unlisted(walked.unlisted, left_out);
         self.add(&self.text_only(root, added::unlisted(walked.files, files), left_out));
-        scopes.extend(self.apply_ignores(recorded.ignore_scopes(root, &listed), left_out));
+        let moved = recorded.ignore_scopes(root, &listed)?;
+        scopes.extend(self.apply_ignores(moved, left_out));
         self.discover_scopes(scopes, files, lens, left_out);
         self.complete.store(true, Ordering::Release);
-        Ok(kept)
+        Ok(Some(kept))
     }
 
     /// Keep `found` (ignore files) for the baseline.
@@ -478,12 +479,16 @@ fn ignores_changed(n: usize, served: bool) -> String {
 
 /// Added file `rel`, or its topmost ancestor the walk did not record: a
 /// replay walks that dir for any path under it.
-fn unrecorded<'a>(recorded: Option<&Recorded>, rel: &'a str) -> &'a str {
-    let new = |i: &usize| recorded.is_some_and(|r| !r.is_dir(&rel[..*i]));
-    match rel.match_indices('/').map(|(i, _)| i).find(new) {
-        Some(i) => &rel[..i],
-        None => rel,
+fn unrecorded<'a>(recorded: Option<&Recorded>, rel: &'a str) -> Result<&'a str, String> {
+    let Some(recorded) = recorded else {
+        return Ok(rel);
+    };
+    for (i, _) in rel.match_indices('/') {
+        if !recorded.is_dir(&rel[..i])? {
+            return Ok(&rel[..i]);
+        }
     }
+    Ok(rel)
 }
 
 /// What a search re-checked instead of every file, as it notes it.
@@ -637,29 +642,30 @@ impl Files {
     /// Re-check what may differ (what watchman names, plus the saved
     /// baseline) instead of [`Self::stat_all`] and discovery, unless no
     /// ask is due (a server's always is), or, saying why on stderr, when
-    /// watchman cannot say.
+    /// watchman cannot say. A damaged row of the walk record is an error:
+    /// the search stops, it does not check every file instead.
     pub fn replay(
         &self,
         files: Checked<'_>,
         lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
-    ) -> Learned {
+    ) -> Result<Learned, String> {
         let Some(index) = &self.index else {
-            return Learned::NotDue;
+            return Ok(Learned::NotDue);
         };
         if !self.known.each_query && !journal::due(files.len()) {
-            return Learned::NotDue;
+            return Ok(Learned::NotDue);
         }
         let _span = tracing::info_span!("watchman").entered();
         let (root, recorded) = match self.askable(files) {
             Ok(askable) => askable,
             Err(why) if self.known.each_query => {
                 *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
-                return Learned::Checked;
+                return Ok(Learned::Checked);
             }
             Err(why) => {
                 left_out.push(Diagnostic::Check(journal::cannot(&why)));
-                return Learned::Checked;
+                return Ok(Learned::Checked);
             }
         };
         let asked = std::time::Instant::now();
@@ -672,20 +678,17 @@ impl Files {
         }
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = answer.token;
         let Some(paths) = answer.paths else {
-            return Learned::Checked;
+            return Ok(Learned::Checked);
         };
         let applied = std::time::Instant::now();
-        let kept = match self.known.replay(recorded, &paths, files, lens, left_out) {
-            Ok(kept) => kept,
-            Err(()) => {
-                let over = journal::over(journal::reported_cap(files.len()));
-                left_out.push(Diagnostic::Check(over));
-                return Learned::Checked;
-            }
+        let Some(kept) = self.known.replay(recorded, &paths, files, lens, left_out)? else {
+            let over = journal::over(journal::reported_cap(files.len()));
+            left_out.push(Diagnostic::Check(over));
+            return Ok(Learned::Checked);
         };
         let n = paths.len();
         timed(format_args!("{}", named(n, kept)), asked, applied, left_out);
-        Learned::Answered { named: n, kept }
+        Ok(Learned::Answered { named: n, kept })
     }
 
     /// Why a server cannot use watchman at all, as its start found: not
@@ -711,23 +714,28 @@ impl Files {
     /// token, then re-check those paths; when watchman cannot say, check
     /// every file as a new load would. On stderr, why every file was
     /// checked, each time the reason changes, and a note once watchman
-    /// answers again. Whether it re-checked.
+    /// answers again. Whether it re-checked, or why a damaged stamps file
+    /// stops the query.
     pub fn recheck(
         &self,
         files: Checked<'_>,
         lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
-    ) -> bool {
+    ) -> Result<bool, String> {
         if self.index.is_none() || !self.known.each_query {
-            return false;
+            return Ok(false);
         }
         self.known.reload_rules();
         let why = match self.askable(files) {
-            Ok((root, recorded)) => self.ask_again(&root, recorded, files, lens, left_out),
+            Ok((root, recorded)) => self.ask_again(&root, recorded, files, lens, left_out)?,
             Err(why) => Some(journal::cannot(&why)),
         };
-        if why.is_some() {
-            self.check_all(files, lens, left_out);
+        if why.is_some()
+            && let Err(e) = self.check_all(files, lens, left_out)
+        {
+            // The token may have moved past paths no check applied.
+            *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Default::default();
+            return Err(e);
         }
         let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
         match (&why, said.is_some()) {
@@ -738,12 +746,13 @@ impl Files {
             _ => {}
         }
         *said = why;
-        true
+        Ok(true)
     }
 
     /// The ask and re-check of [`Self::recheck`]: why every file must be
     /// checked, if it must. The last token stays when watchman is only
-    /// late; it goes when its daemon is gone.
+    /// late; it goes when its daemon is gone. A damaged stamps file is an
+    /// error, and the token stays: every later query fails the same way.
     fn ask_again(
         &self,
         root: &Path,
@@ -751,20 +760,30 @@ impl Files {
         files: Checked<'_>,
         lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, String> {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let asked = std::time::Instant::now();
         let again = journal::again(root, last.as_ref());
-        if again.token.is_some() || !again.keep {
-            *last = again.token;
-        }
-        drop(last);
+        let moves = again.token.is_some() || !again.keep;
         let Some(paths) = again.paths else {
-            return again.why;
+            if moves {
+                *last = again.token;
+            }
+            return Ok(again.why);
         };
+        drop(last);
         let applied = std::time::Instant::now();
-        let Ok(kept) = self.known.replay(recorded, &paths, files, lens, left_out) else {
-            return Some(journal::over_since(journal::reported_cap(files.len())));
+        // The token moves only once the paths it reported are applied. After
+        // a damaged row the next query asks since the old token, is told the
+        // same paths and fails the same way: no change is dropped.
+        let replayed = self.known.replay(recorded, &paths, files, lens, left_out)?;
+        if moves {
+            *self.last.lock().unwrap_or_else(PoisonError::into_inner) = again.token;
+        }
+        let Some(kept) = replayed else {
+            return Ok(Some(journal::over_since(journal::reported_cap(
+                files.len(),
+            ))));
         };
         let n = paths.len();
         timed(
@@ -773,14 +792,19 @@ impl Files {
             applied,
             left_out,
         );
-        again.why
+        Ok(again.why)
     }
 
     /// What a new load finds: every doc statted, ignored ones too, then
     /// discovery, which marks again what the rules skip.
-    fn check_all(&self, files: Checked<'_>, lens: &EndTable, left_out: &mut Vec<Diagnostic>) {
+    fn check_all(
+        &self,
+        files: Checked<'_>,
+        lens: &EndTable,
+        left_out: &mut Vec<Diagnostic>,
+    ) -> Result<(), String> {
         self.known.stat_all(files, lens, true, left_out);
-        self.discover(files, lens, left_out);
+        self.discover(files, lens, left_out)
     }
 
     /// Once every doc is known, save the last token and what differs now
@@ -813,11 +837,9 @@ impl Files {
             baseline.extend(files.path(id)?.map(str::to_owned));
         }
         let recorded = self.known.recorded.as_deref();
-        baseline.extend(
-            snap.added
-                .iter()
-                .map(|&doc| unrecorded(recorded, &snap.names[doc - files.len()]).to_owned()),
-        );
+        for &doc in &snap.added {
+            baseline.push(unrecorded(recorded, &snap.names[doc - files.len()])?.to_owned());
+        }
         let ignores = self.known.new_ignores.lock();
         baseline.extend(
             ignores
@@ -1212,7 +1234,7 @@ mod tests {
 
     /// `fix`'s files with its record, after a replay of `reported`.
     #[cfg(unix)]
-    fn replayed(fix: &Fix, reported: &[&str]) -> (Files, Result<usize, ()>) {
+    fn replayed(fix: &Fix, reported: &[&str]) -> (Files, Result<Option<usize>, String>) {
         let mut files = open_files(fix);
         let recorded = Arc::new(Recorded::open(&fix.index).unwrap().unwrap());
         files.record(Recorded::open(&fix.index).unwrap().unwrap());
@@ -1254,7 +1276,7 @@ mod tests {
         let (files, kept) = replayed(&fix, &reported);
         assert_eq!(
             kept,
-            Ok(6),
+            Ok(Some(6)),
             "a path under an unrecorded dir counts as that dir"
         );
         let want = [STALE, GONE, FRESH, GONE, FRESH, FRESH];
@@ -1264,13 +1286,13 @@ mod tests {
         // dir in it whose stamp moved.
         std::fs::write(at("top.c"), b"x\n").unwrap();
         let (files, kept) = replayed(&fix, &["top.c"]);
-        assert_eq!(kept, Ok(1));
+        assert_eq!(kept, Ok(Some(1)));
         assert_eq!(files.kinds(), [STALE, GONE, FRESH, GONE, GONE, FRESH]);
         assert_eq!(added(&files), ["d/out/i.c", "top.c"], "kb did not move");
         let many: Vec<String> = (0..65).map(|i| format!("n{i}.c")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let (files, kept) = replayed(&fix, &many);
-        assert_eq!(kept, Err(()), "past 64, the cap of a small tree");
+        assert_eq!(kept, Ok(None), "past 64, the cap of a small tree");
         assert!(!files.changed(), "past the cap nothing is touched");
     }
 
@@ -1301,17 +1323,21 @@ mod tests {
         put("e/x.c");
         put("e/sub/y.c");
         put(".h/z.c");
-        assert_eq!(replay(&["e/sub/y.c", "e/sub", ".h/z.c"]), Ok(1), "e, once");
+        assert_eq!(
+            replay(&["e/sub/y.c", "e/sub", ".h/z.c"]),
+            Ok(Some(1)),
+            "e, once"
+        );
         assert_eq!(added_paths(&files, &fix), ["e/sub/y.c", "e/x.c"]);
         std::fs::write(fix.path.join("e/.ignore"), b"x.c\n").unwrap();
-        assert_eq!(replay(&["e/.ignore"]), Ok(1));
+        assert_eq!(replay(&["e/.ignore"]), Ok(Some(1)));
         assert_eq!(
             added_paths(&files, &fix),
             ["e/sub/y.c"],
             "e/x.c is ignored now"
         );
         std::fs::remove_file(fix.path.join("e/.ignore")).unwrap();
-        assert_eq!(replay(&["e"]), Ok(1), "a new dir itself");
+        assert_eq!(replay(&["e"]), Ok(Some(1)), "a new dir itself");
         assert_eq!(added_paths(&files, &fix), ["e/sub/y.c", "e/x.c"]);
     }
 
@@ -1323,13 +1349,19 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let fix = stage_reported(tmp.path(), &["a.c", "sub/b.c"]);
         let (files, _) = replayed(&fix, &[]);
-        files.check_all(fix.paths(), &fix.lens, &mut Vec::new());
+        files
+            .check_all(fix.paths(), &fix.lens, &mut Vec::new())
+            .unwrap();
         assert_eq!(files.kinds(), [FRESH, FRESH]);
         std::fs::write(fix.path.join("sub/.ignore"), b"b.c\n").unwrap();
-        files.check_all(fix.paths(), &fix.lens, &mut Vec::new());
+        files
+            .check_all(fix.paths(), &fix.lens, &mut Vec::new())
+            .unwrap();
         assert_eq!(files.kinds(), [FRESH, IGNORED]);
         std::fs::remove_file(fix.path.join("sub/.ignore")).unwrap();
-        files.check_all(fix.paths(), &fix.lens, &mut Vec::new());
+        files
+            .check_all(fix.paths(), &fix.lens, &mut Vec::new())
+            .unwrap();
         assert_eq!(files.kinds(), [FRESH, FRESH], "as a new load finds it");
         assert!(!files.warned(1));
     }
@@ -1350,10 +1382,43 @@ mod tests {
         write_walk(&fix.index, &walk, std::time::SystemTime::now()).unwrap();
         let recorded = Recorded::open(&fix.index).unwrap().unwrap();
         let r = Some(&recorded);
-        assert_eq!(unrecorded(r, "n.c"), "n.c");
-        assert_eq!(unrecorded(r, "old/n.c"), "old/n.c");
-        assert_eq!(unrecorded(r, "new/sub/n.c"), "new");
-        assert_eq!(unrecorded(r, "old/new/n.c"), "old/new");
-        assert_eq!(unrecorded(None, "new/sub/n.c"), "new/sub/n.c");
+        assert_eq!(unrecorded(r, "n.c"), Ok("n.c"));
+        assert_eq!(unrecorded(r, "old/n.c"), Ok("old/n.c"));
+        assert_eq!(unrecorded(r, "new/sub/n.c"), Ok("new"));
+        assert_eq!(unrecorded(r, "old/new/n.c"), Ok("old/new"));
+        assert_eq!(unrecorded(None, "new/sub/n.c"), Ok("new/sub/n.c"));
+    }
+
+    /// A damaged row of `dirs.stamps` stops a search, as one of
+    /// `manifest.bin` does: discovery and a replay fail, and re-running
+    /// `index` is the way out.
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_stamp_row_fails_discovery_and_replay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage_reported(tmp.path(), &["a.c"]);
+        let stamps = fix.index.join("dirs.stamps");
+        let mut bytes = std::fs::read(&stamps).unwrap();
+        *bytes.last_mut().unwrap() = 0xff;
+        std::fs::write(&stamps, bytes).unwrap();
+        std::fs::create_dir(fix.path.join("new")).unwrap();
+        std::fs::write(fix.path.join("new/x.c"), b"x\n").unwrap();
+        let want = format!(
+            "error: {} holds a path that is not UTF-8; re-run `index`",
+            stamps.display()
+        );
+
+        let mut files = open_files(&fix);
+        files.record(Recorded::open(&fix.index).unwrap().unwrap());
+        let mut out = Vec::new();
+        let err = files
+            .discover(fix.paths(), &fix.lens, &mut out)
+            .unwrap_err();
+        assert_eq!(err, want);
+        assert!(out.is_empty(), "no warning, no walk of the tree");
+        assert!(added_paths(&files, &fix).is_empty());
+
+        let (_, got) = replayed(&fix, &["new/x.c"]);
+        assert_eq!(got, Err(want));
     }
 }

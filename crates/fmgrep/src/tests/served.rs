@@ -45,8 +45,11 @@ fn serving(index: &Path) -> Served {
     let docs = DocStore::open(index, &manifest, None, crate::fetch::Ask::EachQuery).unwrap();
     let files = manifest.files.checked().unwrap();
     let mut found = Vec::new();
-    if !matches!(docs.replay(files, &mut found), Learned::Answered { .. }) {
-        docs.discover(files, &mut found);
+    if !matches!(
+        docs.replay(files, &mut found).unwrap(),
+        Learned::Answered { .. }
+    ) {
+        docs.discover(files, &mut found).unwrap();
         docs.stat_all(files, &mut found);
     }
     crate::tests::note_entries(&found);
@@ -134,7 +137,9 @@ impl Served {
 
     fn recheck(&mut self) -> (Vec<String>, Vec<String>) {
         let mut found = Vec::new();
-        self.docs.recheck(self.files.checked().unwrap(), &mut found);
+        self.docs
+            .recheck(self.files.checked().unwrap(), &mut found)
+            .unwrap();
         self.docs.begin();
         let paths = self.docs.paths(&self.files);
         let name = |&id: &usize| paths.path(id).unwrap().unwrap().to_owned();
@@ -148,6 +153,14 @@ impl Served {
         self.docs.checkpoint(&self.files, &mut found).unwrap();
         crate::tests::note_entries(&found);
         (read, gone)
+    }
+
+    /// One query's re-check that a damaged stamps file stops.
+    fn refused(&mut self) -> String {
+        let mut found = Vec::new();
+        self.docs
+            .recheck(self.files.checked().unwrap(), &mut found)
+            .unwrap_err()
     }
 
     fn read(&mut self) -> Vec<String> {
@@ -322,6 +335,77 @@ fn a_stopped_watchman_drops_the_token_until_a_daemon_gives_one() {
     assert_eq!(served.read_asked(&daemon), ["b.c", "c.c"]);
     assert_eq!(notes(), [AGAIN]);
     assert_eq!(daemon.sent(), ASKS);
+}
+
+/// A watchman that restarts moves the token before the full check that a
+/// damaged row stops: the next query must not ask since that token, which
+/// would leave out the paths the failed query never applied.
+#[test]
+fn a_damaged_stamp_row_fails_the_query_after_a_watchman_restart_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((folder, output, mut daemon)) =
+        indexed(tmp.path(), &[("a.c", b"printk\n"), ("d/b.c", b"none\n")])
+    else {
+        return;
+    };
+    let (mut served, _) = tried(&daemon, || serving(&output));
+    assert_eq!(served.asked(&daemon), (vec![], vec![]));
+    let stamps = output.join("dirs.stamps");
+    let end = std::fs::metadata(&stamps).unwrap().len() - 1;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stamps)
+        .unwrap();
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(end)).unwrap();
+    std::io::Write::write_all(&mut file, &[0xff]).unwrap();
+    drop(file);
+    put(&folder, "d/b.c", b"printk now\n");
+    daemon.restart();
+    daemon.watch(&folder);
+    let want = format!(
+        "error: {} holds a path that is not UTF-8; re-run `index`",
+        stamps.display()
+    );
+    assert_eq!(served.refused(), want);
+    assert_eq!(served.refused(), want, "the token did not pass d/b.c");
+}
+
+/// A damaged row of `dirs.stamps` that a query reads stops it, and stops
+/// every later one the same way: the paths watchman reported in the failed
+/// query are reported again, so no change is lost to a token that moved.
+#[test]
+fn a_damaged_stamp_row_fails_every_later_query() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((folder, output, daemon)) =
+        indexed(tmp.path(), &[("a.c", b"printk\n"), ("d/b.c", b"none\n")])
+    else {
+        return;
+    };
+    let (mut served, _) = tried(&daemon, || serving(&output));
+    assert_eq!(served.asked(&daemon), (vec![], vec![]));
+    // The last byte of the text is the last byte of the path `d`.
+    let stamps = output.join("dirs.stamps");
+    let end = std::fs::metadata(&stamps).unwrap().len() - 1;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stamps)
+        .unwrap();
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(end)).unwrap();
+    std::io::Write::write_all(&mut file, &[0xff]).unwrap();
+    drop(file);
+    put(&folder, "d/b.c", b"printk now\n");
+    let want = format!(
+        "error: {} holds a path that is not UTF-8; re-run `index`",
+        stamps.display()
+    );
+    assert_eq!(served.refused(), want);
+    put(&folder, "a.c", b"printk now\n");
+    assert_eq!(served.refused(), want, "the edit of d/b.c is not dropped");
+    assert_eq!(
+        served.refused(),
+        want,
+        "and stays so until the index is rebuilt"
+    );
 }
 
 #[test]

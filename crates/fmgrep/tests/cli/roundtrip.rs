@@ -620,11 +620,43 @@ fn a_damaged_path_is_refused_by_what_reads_it() {
     }
 }
 
+/// A damaged row of `dirs.stamps` or `ignores.stamps` is refused as a damaged
+/// path of the manifest is: exit 2, the file named and the advice to re-run
+/// `index`, and no answer. A search of a tree whose stamps differ from the disk is not damaged.
+#[test]
+fn a_damaged_stamp_row_is_refused_with_exit_2() {
+    let sb = crate::git::Sandbox::new();
+    let tree = sb.repo("tree", &[("a.c", "zz\n"), ("sub/b.c", "zz\n")]);
+    let index_dir = sb.path("idx");
+    let index = index_dir.display().to_string();
+    let out = sb.run(&tree, &["index", ".", "--output", &index]);
+    assert!(out.status.success(), "index: {}", stderr(&out));
+    let good = sb.run(&tree, &["--index", &index, "-l", "zz"]);
+    assert_eq!(good.status.code(), Some(0), "{}", stderr(&good));
+    // A directory that changed since the index is no damage.
+    std::fs::write(tree.join("sub/c.c"), "zz\n").unwrap();
+    let changed = sb.run(&tree, &["--index", &index, "-l", "zz"]);
+    assert_eq!(changed.status.code(), Some(0), "{}", stderr(&changed));
+    let path = index_dir.join("dirs.stamps");
+    let mut raw = std::fs::read(&path).unwrap();
+    *raw.last_mut().unwrap() = 0xFF;
+    std::fs::write(&path, raw).unwrap();
+    let out = sb.run(&tree, &["--index", &index, "-l", "zz"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "error: {} holds a path that is not UTF-8; re-run `index`\n",
+            path.display()
+        )
+    );
+}
+
 /// A search without a server that finds nothing still reads the paths of
 /// the files it searched: a damaged path inside the searched folder that no
-/// binary search read exits 2 from the folder. A damaged path outside the
-/// folder is not read from it, and from the root, with no filter, the search
-/// ends as on a good index.
+/// binary search read exits 2 from the folder. From the root, with no
+/// filter, the search ends as on a good index.
 #[test]
 fn a_miss_refuses_a_damaged_path_inside_the_searched_folder() {
     let sb = crate::git::Sandbox::new();
