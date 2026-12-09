@@ -430,7 +430,9 @@ Known limits of this first version:
 - An ignore file that differs from the commit puts its whole directory
   on the skip list.
 - Files that git ignores but rg searches are not seen: git status runs
-  without `--ignored`.
+  without `--ignored`. An anchored rule such as `/out/` in the global
+  excludes file is one: git roots it at the checkout's top, rg at the
+  directory it runs in.
 - When the server moves to a new commit during a search, the search
   stops and asks to be run again.
 - A pinned query carries the commit's id, not its VCS: the server

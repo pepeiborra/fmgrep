@@ -143,8 +143,9 @@ runs no git or watchman and prints no warning.
   its whole directory. At the top of a large tree, that passes the
   10,000-file limit, and the search falls back to the server's answer
   alone.
-- Files that git ignores but rg searches (a `!` rule in `.ignore`) are
-  not seen.
+- Files that git ignores but rg searches (a `!` rule in `.ignore`, or
+  an anchored rule such as `/out/` in the global excludes file, when
+  searching from a subdirectory or from above the checkout) are not seen.
 - When the server moves to a new commit during a search, the search
   stops and asks to be run again.
 - The client and the server must be the same fmgrep version.

@@ -20,7 +20,18 @@ answers, only slower. `fmgrep serve` needs it, unless given `--no-watch` or a `-
   the daemon when none runs, and asks it to watch the whole checkout. It
   keeps a record per checkout and served commit, and remembers each
   server's served commit per checkout
-  ([details](index-format.md#watchman)).
+  ([details](index-format.md#watchman)). Its `since` queries leave out
+  paths under directories ignored by the checkout's local ignore files
+  (`.gitignore`, `.ignore`, `.rgignore`, `.git/info/exclude`, and the
+  global git excludes file — up to 64 unambiguous terms matched
+  case-sensitively, while keeping ignore files reported even inside
+  hidden or ignored directories), so ignored build output (`out/`,
+  `target/`) stays off the 10,000-path git fallback; any `!`
+  negation in an ignore file that is read, unreadable or symlinked ignore file, or term
+  count past 64 falls back to full reporting. A repository that
+  appears inside the checkout is searched whole: ripgrep does not apply
+  the checkout's rules inside it, but the terms do, so a report of its
+  `.git` puts the repository on the skip list.
 - **`fmgrep serve`.** The server checks before every query, not once. So
   it asks watchman at any tree size, unless given `--no-watch`. It
   starts the daemon and asks it to watch even a small tree. A

@@ -26,6 +26,7 @@
   A repository with reftable refs still asks git for HEAD and its settings. On macOS with Apple's git, the first read of the installation's config file runs `git config` once, and a global excludes file with a pattern adds `ls-files -c -i`: two processes more than the table shows.
 
 - A later search of a tree that watchman watches asks it a clock and one query, which also gives the next token, over one connection: two commands where 0.2.0 sent five. The tokens and what they list are the same.
+- A search through a server from a git checkout passes the checkout's local ignore rules (`.gitignore`, `.ignore`, `.rgignore`, `.git/info/exclude` and the global git excludes file, up to 64 rules when no `!` negation appears in an ignore file that is read; an ignore file inside an ignored directory, such as `out/.gitignore`, is not read) to watchman so ignored build output (`out/`, `target/`, `bazel-*`) no longer sends the checkout past the 10,000-path limit back to git; 0.2.0 received every ignored change.
 
 - On Linux, fmgrep tells a network filesystem (NFS, CIFS, 9p, Ceph and the like) by `statfs(2)`, once for each device, and reads `/proc/self/mountinfo` only for a FUSE tree, to tell `virtiofs` from bindfs or EdenFS. 0.2.0 parsed the mount table at every search. A tree on a network filesystem is still refused.
 
