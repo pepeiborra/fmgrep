@@ -46,7 +46,7 @@ fn serving(index: &Path) -> Served {
     let files = manifest.files.checked().unwrap();
     let mut found = Vec::new();
     if !matches!(
-        docs.replay(files, &mut found).unwrap(),
+        docs.replay(&manifest.files, &mut found).unwrap(),
         Learned::Answered { .. }
     ) {
         docs.discover(files, &mut found).unwrap();
