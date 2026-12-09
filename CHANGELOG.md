@@ -25,6 +25,8 @@
 
   A repository with reftable refs still asks git for HEAD and its settings. On macOS with Apple's git, the first read of the installation's config file runs `git config` once, and a global excludes file with a pattern adds `ls-files -c -i`: two processes more than the table shows.
 
+  A filter that is configured but that no file uses (git-lfs set up globally, say) starts no probe: 0.2.0 ran one `git ls-files` for each of its `clean`, `smudge` and `process` settings, three for git-lfs, in a repository whose attributes never name it.
+
 - A later search of a tree that watchman watches asks it a clock and one query, which also gives the next token, over one connection: two commands where 0.2.0 sent five. The tokens and what they list are the same.
 - A search through a server from a git checkout passes the checkout's local ignore rules (`.gitignore`, `.ignore`, `.rgignore`, `.git/info/exclude` and the global git excludes file, up to 64 rules when no `!` negation appears in an ignore file that is read; an ignore file inside an ignored directory, such as `out/.gitignore`, is not read) to watchman so ignored build output (`out/`, `target/`, `bazel-*`) no longer sends the checkout past the 10,000-path limit back to git; 0.2.0 received every ignored change.
 
