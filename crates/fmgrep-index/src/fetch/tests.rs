@@ -895,3 +895,173 @@ fn a_skip_list_holds_its_paths_and_subtrees() {
     assert_eq!(all.ids().count(), files.len());
     assert!(all.holds_path("any/new"));
 }
+
+/// Whether a fetch can leave the calling thread for `store_docs`.
+fn pooled(store_docs: bool) -> bool {
+    match store_docs {
+        true => rayon::current_num_threads() > 1,
+        false => pool::pool(pool::Kind::Files).is_some(),
+    }
+}
+
+/// The ids `ids` fetched with `max_threads` above 1, and whether each ran on
+/// the caller.
+fn on_caller(fix: &Fix, ids: &[usize]) -> Vec<bool> {
+    let caller = std::thread::current().id();
+    let mut store = reader(fix);
+    let got = fetch_map_parallel(&mut store, fix, ids, 8, |_, _| {
+        std::thread::current().id() == caller
+    })
+    .unwrap();
+    got.into_iter().map(|(_, here)| here).collect()
+}
+
+#[test]
+fn inline_and_parallel_fetch_match_across_the_limits() {
+    let owned: Vec<Vec<u8>> = (0..16)
+        .map(|i| format!("doc {i} printk {}", "x".repeat(i % 7)).into_bytes())
+        .collect();
+    let docs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+    for store_docs in SOURCES {
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage(tmp.path(), &docs, store_docs);
+        for n in [0, 1, pool::INLINE_DOCS, pool::INLINE_DOCS + 1, 16] {
+            let ids: Vec<usize> = (0..n).collect();
+            let got = serial_vs_parallel(&fix, &ids, &|_, raw| hits_of(b"printk", raw));
+            let want: Vec<(usize, u64)> = ids.iter().map(|&i| (i, 1)).collect();
+            assert_eq!(got, want, "store_docs={store_docs} n={n}");
+            if n <= pool::INLINE_DOCS {
+                assert!(
+                    on_caller(&fix, &ids).iter().all(|&here| here),
+                    "store_docs={store_docs} n={n} stays on the caller"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_inline_limits_are_both_count_and_bytes() {
+    if !pooled(true) {
+        return;
+    }
+    let small = vec![b'x'; 100];
+    let half = vec![b'y'; pool::INLINE_BYTES / 2];
+    let over = vec![b'z'; pool::INLINE_BYTES / 2 + 1];
+    // Two documents: a single one runs on the caller whatever the rule says.
+    let few: Vec<&[u8]> = vec![&half, &half];
+    let huge: Vec<&[u8]> = vec![&half, &over];
+    let many: Vec<&[u8]> = vec![&small; pool::INLINE_DOCS + 1];
+    for store_docs in SOURCES.into_iter().filter(|&s| pooled(s)) {
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage(tmp.path(), &few, store_docs);
+        assert_eq!(
+            on_caller(&fix, &[0, 1]),
+            [true, true],
+            "1 MiB, store_docs={store_docs}"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage(tmp.path(), &huge, store_docs);
+        assert_eq!(
+            on_caller(&fix, &[0, 1]),
+            [false, false],
+            "1 MiB + 1, store_docs={store_docs}"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage(tmp.path(), &many, store_docs);
+        let ids: Vec<usize> = (0..many.len()).collect();
+        assert!(
+            on_caller(&fix, &ids).iter().all(|&here| !here),
+            "5 small documents, store_docs={store_docs}"
+        );
+    }
+}
+
+#[test]
+fn a_few_large_documents_are_read_off_the_caller_thread() {
+    let big = vec![b'x'; 600 << 10];
+    let docs: Vec<&[u8]> = vec![&big, &big];
+    for store_docs in SOURCES.into_iter().filter(|&s| pooled(s)) {
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage(tmp.path(), &docs, store_docs);
+        assert_eq!(
+            on_caller(&fix, &[0, 1]),
+            [false, false],
+            "two 600 KiB documents, store_docs={store_docs}"
+        );
+    }
+}
+
+/// Whether each of `ids` of `store` was read on the calling thread.
+fn read_on_caller(store: &mut DocStore, fix: &Fix, ids: &[usize]) -> Vec<bool> {
+    let caller = std::thread::current().id();
+    let got = fetch_map_parallel(store, fix, ids, 8, |_, _| {
+        std::thread::current().id() == caller
+    })
+    .unwrap();
+    got.into_iter().map(|(_, here)| here).collect()
+}
+
+#[test]
+fn added_and_grown_files_count_by_their_size_not_their_recorded_length() {
+    if !pooled(false) {
+        return;
+    }
+    let big = vec![b'x'; 600 << 10];
+    // Two files added since indexing: the manifest has no length for them.
+    let tmp = tempfile::tempdir().unwrap();
+    let fix = stage_files(tmp.path(), &[b"a"]);
+    let mut store = discovered(&fix, &[("e.c", &big), ("f.c", &big)]);
+    assert_eq!(read_on_caller(&mut store, &fix, &[1, 2]), [false, false]);
+    // Two files that grew: the manifest has their old, small length.
+    let tmp = tempfile::tempdir().unwrap();
+    let fix = stage_files(tmp.path(), &[b"a", b"b"]);
+    for rel in fix.paths().iter() {
+        std::fs::write(fix.path.join(rel), &big).unwrap();
+    }
+    let mut store = discovered(&fix, &[]);
+    assert_eq!(read_on_caller(&mut store, &fix, &[0, 1]), [false, false]);
+}
+
+#[test]
+fn concurrent_fetches_saturating_both_pools_do_not_deadlock() {
+    let n = pool::INLINE_DOCS + 8;
+    let owned: Vec<Vec<u8>> = (0..n)
+        .map(|i| format!("doc {i} {}", "z".repeat(i * 3 + 1)).into_bytes())
+        .collect();
+    let docs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+    let ids: Vec<usize> = (0..n).collect();
+    let want: Vec<(usize, u64)> = owned
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (i, b.len() as u64))
+        .collect();
+    let tmp = tempfile::tempdir().unwrap();
+    let fixes: Vec<Fix> = SOURCES
+        .iter()
+        .map(|&s| {
+            let dir = tmp.path().join(format!("s{s}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            stage(&dir, &docs, s)
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..16)
+            .map(|k| {
+                let (fix, ids, want) = (&fixes[k % 2], &ids, &want);
+                scope.spawn(move || {
+                    for _ in 0..4 {
+                        let mut store = reader(fix);
+                        let got =
+                            fetch_map_parallel(&mut store, fix, ids, 8, |_, raw| raw.len() as u64)
+                                .unwrap();
+                        assert_eq!(&got, want);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+}
