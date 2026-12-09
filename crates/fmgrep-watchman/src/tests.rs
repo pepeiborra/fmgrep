@@ -191,11 +191,13 @@ fn a_warm_question_is_a_clock_and_a_query() {
     assert_eq!(query[1], "/w");
     assert_eq!(query[2]["since"], "c:1:1");
     assert_eq!(query[2]["relative_root"], "sub");
+    assert_eq!(query[2]["case_sensitive"], true);
     assert_eq!(query[2]["expression"], json!(["not", ["dirname", "out"]]));
     assert!(query[2]["sync_timeout"].as_u64().unwrap() > 0);
     let (again, _) = w.warm(&old, Path::new("/w/sub"), None).unwrap();
     assert_eq!(again.clock, "c:1:3", "the new token, not the old one");
     assert!(fake.commands()[3][2].get("expression").is_none());
+    assert!(fake.commands()[3][2].get("case_sensitive").is_none());
 }
 
 /// A restart, the watch added again or deleted files pruned: no list.

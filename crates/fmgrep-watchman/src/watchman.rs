@@ -239,7 +239,8 @@ impl Watchman {
     /// A new token for now, and the paths under `root` that changed since
     /// `token`'s clock, in two calls on one connection: a clock, then a
     /// synced query, whose own clock is the new token. `exclude`, a watchman
-    /// expression, names the paths the answer leaves out. Refused on a fresh
+    /// expression evaluated case-sensitively, names the paths the answer leaves
+    /// out. Refused on a fresh
     /// instance (a restart, the watch added again, or deleted files pruned
     /// since; a recrawl is not one, it names what it statted), and when the
     /// query's clock shares the tick of the one before it (a crawl's tail).
@@ -267,6 +268,7 @@ impl Watchman {
             query["relative_root"] = json!(token.relative);
         }
         if let Some(exclude) = exclude {
+            query["case_sensitive"] = json!(true);
             query["expression"] = json!(["not", exclude]);
         }
         let reply = self.call(&json!(["query", token.watch, query]), root)?;

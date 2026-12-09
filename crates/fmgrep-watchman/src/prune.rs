@@ -9,11 +9,38 @@
 
 use std::path::Path;
 
+use serde_json::{Value, json};
+
 /// Exact basenames of directory-level ignore files besides `.git/info/exclude`.
 pub const IGNORE_FILES: [&str; 3] = [".gitignore", ".ignore", ".rgignore"];
 
 /// Maximum number of terms kept per checkout; beyond this, none are kept.
 pub const MAX_TERMS: usize = 64;
+
+/// Terms kept in a record's `extra["prune"]`; empty when absent or empty.
+pub fn kept(extra: &Value) -> Vec<String> {
+    let terms = extra.get("prune").and_then(Value::as_array);
+    let strings = terms.into_iter().flatten().filter_map(Value::as_str);
+    strings.map(str::to_owned).collect()
+}
+
+/// Watchman expression for paths that `terms` hide, excluding ignore files
+/// case-insensitively so rule edits stay reported; `None` when `terms` is
+/// empty.
+pub fn exclude(terms: &[String]) -> Option<Value> {
+    if terms.is_empty() {
+        return None;
+    }
+    let mut any = vec![json!("anyof")];
+    for t in terms {
+        any.push(json!(["match", t, "wholename", {"includedotfiles": true}]));
+    }
+    Some(json!([
+        "allof",
+        ["not", ["iname", IGNORE_FILES, "basename"]],
+        any
+    ]))
+}
 
 /// Whether `name` is an ignore-file basename (case-sensitive, matching the walk).
 pub fn is_ignore_file(name: &str) -> bool {
@@ -276,5 +303,27 @@ mod tests {
         assert_eq!(collect(top, &names, Some(&ex), Some(&gl)), None);
         write("exclude", "!local\n");
         assert_eq!(collect(top, &names, Some(&ex), None), None);
+    }
+
+    #[test]
+    fn kept_and_exclude_build_watchman_filter() {
+        assert_eq!(kept(&json!({})), Vec::<String>::new());
+        assert_eq!(kept(&json!({"prune": null})), Vec::<String>::new());
+        assert_eq!(kept(&json!({"prune": []})), Vec::<String>::new());
+        let terms = kept(&json!({"prune": ["**/out/**", "target/**"]}));
+        assert_eq!(terms, ["**/out/**", "target/**"]);
+        assert_eq!(exclude(&[]), None);
+        assert_eq!(
+            exclude(&terms),
+            Some(json!([
+                "allof",
+                ["not", ["iname", [".gitignore", ".ignore", ".rgignore"], "basename"]],
+                [
+                    "anyof",
+                    ["match", "**/out/**", "wholename", {"includedotfiles": true}],
+                    ["match", "target/**", "wholename", {"includedotfiles": true}],
+                ]
+            ]))
+        );
     }
 }

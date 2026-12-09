@@ -755,4 +755,53 @@ mod watchman_tests {
         );
         assert_eq!(ignore_files(&watch, &token), None);
     }
+
+    #[test]
+    fn remembered_prunes_watchman_query_from_extra_and_keeps_local_unpruned() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::tests::CACHE.set(Some(tmp.path().join("cache")));
+        let ticks = std::sync::atomic::AtomicUsize::new(10);
+        let fake = Fake::start(tmp.path(), move |cmd| match cmd[0].as_str().unwrap() {
+            "clock" => json!({"clock": format!("c:1:{}", ticks.fetch_add(1, Ordering::Relaxed))}),
+            "query" => json!({"is_fresh_instance": false, "clock": "c:1:99", "files": []}),
+            other => panic!("unexpected {other}"),
+        });
+        let sock = fake.sock().to_owned();
+        let (root, of) = (Path::new("/w/sub"), Of::commit("abc"));
+        remember(
+            root,
+            &of,
+            faked(&sock),
+            vec![],
+            json!({"prune": ["**/out/**"]}),
+        )
+        .unwrap();
+        assert!(matches!(remembered(root, &of), Remembered::Since { .. }));
+        let cmds = fake.commands();
+        let q = &cmds[1][2];
+        assert_eq!(q["case_sensitive"], true);
+        assert_eq!(
+            q["expression"],
+            json!([
+                "not",
+                fmgrep_watchman::prune::exclude(&["**/out/**".into()]).unwrap()
+            ])
+        );
+        // Empty prune terms, local `--index` ask(), and files-layout again() keep unpruned queries.
+        remember(root, &of, faked(&sock), vec![], json!({})).unwrap();
+        assert!(matches!(remembered(root, &of), Remembered::Since { .. }));
+        let idx = index("/i", 1);
+        save(root, &idx, faked(&sock), vec![], 64).unwrap();
+        assert!(
+            ask(root, &idx, 1000, false, &mut Vec::new())
+                .paths
+                .is_some()
+        );
+        assert!(again(root, Some(&faked(&sock))).paths.is_some());
+        let cmds = fake.commands();
+        for cmd_idx in [3, 5, 7] {
+            assert!(cmds[cmd_idx][2].get("expression").is_none());
+            assert!(cmds[cmd_idx][2].get("case_sensitive").is_none());
+        }
+    }
 }

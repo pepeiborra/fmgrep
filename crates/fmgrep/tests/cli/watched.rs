@@ -961,3 +961,149 @@ fn a_record_keeps_the_ignore_rules_as_terms() {
     assert!(logged(&r, &log, &path, &["-l", "printk"]).1.is_empty());
     assert_eq!(kept_terms(&r), None);
 }
+
+fn agrees(r: &Remote, log: &Path, path: &str) -> Vec<String> {
+    let args = ["-l", "printk"];
+    let (out, runs) = logged(r, log, path, &args);
+    assert_eq!(
+        stdout(&out),
+        stdout(&r.oracle("", &args)),
+        "{}",
+        stderr(&out)
+    );
+    runs
+}
+
+fn with<'a>(rest: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    FILES.iter().chain(rest).copied().collect()
+}
+
+/// Build output below an ignored directory is excluded by watchman so 16,000
+/// files stay off git, while ignore files inside it remain reported. A `!` line
+/// in one of them does not turn pruning off: neither git nor ripgrep reads an
+/// ignore file inside an excluded directory.
+#[test]
+fn build_output_in_an_ignored_directory_does_not_send_the_clone_to_git() {
+    let r = Remote::new(&with(&[(".gitignore", "out/\n")]));
+    let Some(daemon) = &r.daemon else {
+        return;
+    };
+    let (log, path) = logging_git(&r);
+    assert!(!agrees(&r, &log, &path).is_empty(), "git is asked once");
+    std::fs::create_dir_all(r.client.join("out/obj")).unwrap();
+    for i in 0..16_000 {
+        std::fs::write(r.client.join(format!("out/obj/{i}.o")), "printk obj\n").unwrap();
+    }
+    // The build is over before the edits: on macOS a burst this size
+    // overflows FSEvents, which drops events and says so only after a
+    // later cookie, so an edit made in the burst's tail can be missing from
+    // a synced query until watchman recrawls.
+    daemon.watch(&r.client);
+    r.s.write(
+        &r.client,
+        &[
+            ("out/.gitignore", "*\n"),
+            ("out/.hidden/.gitignore", "*\n"),
+            ("a.c", "none\n"),
+        ],
+    );
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+    r.s.write(
+        &r.client,
+        &[("out/obj/new.c", "printk new\n"), ("e.c", "none\n")],
+    );
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+    r.s.write(&r.client, &[("out/.hidden/.gitignore", "!keep\n")]);
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+    assert_eq!(kept_terms(&r), Some(vec!["**/out/**".to_owned()]));
+}
+
+/// Adding or removing an ignore rule hides or reveals files under it without
+/// needing a git run, and refreshes cleanly on a later git run.
+#[test]
+fn a_rule_that_changes_shows_and_hides_the_files_it_governs() {
+    let r = Remote::new(&with(&[("out/a.c", "printk tracked\n")]));
+    if r.daemon.is_none() {
+        return;
+    }
+    let (log, path) = logging_git(&r);
+    assert!(!agrees(&r, &log, &path).is_empty(), "git is asked once");
+    r.s.write(
+        &r.client,
+        &[(".gitignore", "out/\n"), ("out/a.c", "printk edited\n")],
+    );
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+    assert_eq!(kept_terms(&r), Some(vec!["**/out/**".to_owned()]));
+    r.s.write(&r.client, &[("out/a.c", "printk again\n")]);
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+    r.s.write(
+        &r.client,
+        &[(".gitignore", "\n"), ("out/new.c", "printk new\n")],
+    );
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+    r.s.write(&r.client, &[("out/next.c", "printk next\n")]);
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+    r.s.write(&r.client, &[(".gitignore", "out/\n")]);
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+    r.s.write(
+        &r.client,
+        &[(".gitignore", "\n"), (".git/info/exclude", "# no rule\n")],
+    );
+    assert!(!agrees(&r, &log, &path).is_empty(), "info/exclude moved");
+    r.s.write(&r.client, &[("out/last.c", "printk last\n")]);
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+}
+
+/// ripgrep stops the `.gitignore` of the checkout at a repository that
+/// appears below it, where its watchman terms do not: the ignored folder of
+/// the new repository is searched, with no git run.
+#[test]
+fn an_ignored_folder_of_a_nested_repository_is_searched() {
+    let r = Remote::new(&with(&[(".gitignore", "out/\n")]));
+    if r.daemon.is_none() {
+        return;
+    }
+    let (log, path) = logging_git(&r);
+    assert!(!agrees(&r, &log, &path).is_empty(), "git is asked once");
+    // No template: the new repository has no info/exclude of its own, which
+    // would put its whole folder on the skip list by itself.
+    r.s.git(&r.client, &["init", "-q", "--template=", "s1"]);
+    r.s.write(&r.client, &[("s1/out/x.c", "printk nested\n")]);
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+    r.s.write(&r.client, &[("s1/out/y.c", "printk again\n")]);
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+}
+
+/// A `!` line in an ignore file that git ignores disables pruning so edits to
+/// re-included files remain seen.
+#[test]
+fn a_negation_in_an_ignore_file_that_git_does_not_list_is_seen() {
+    let r = Remote::new(&with(&[
+        (".gitignore", "/out/*\n/.ignore\n"),
+        ("out/keep/deep/k.c", "none\n"),
+    ]));
+    if r.daemon.is_none() {
+        return;
+    }
+    let (log, path) = logging_git(&r);
+    r.s.write(&r.client, &[(".ignore", "!out/keep/\n")]);
+    assert!(!agrees(&r, &log, &path).is_empty(), "git is asked once");
+    assert_eq!(kept_terms(&r), None, "a negation turns pruning off");
+    r.s.write(&r.client, &[("out/keep/deep/k.c", "printk edited\n")]);
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+}
+
+/// Ignore terms match case-sensitively: `/tmp/` does not hide `Tmp/sub/t.c`.
+#[test]
+fn a_directory_that_differs_from_a_rule_in_case_only_is_reported() {
+    let r = Remote::new(&with(&[("Tmp/sub/t.c", "printk upper\n")]));
+    if r.daemon.is_none() {
+        return;
+    }
+    let (log, path) = logging_git(&r);
+    r.s.git(&r.client, &["config", "core.ignorecase", "false"]);
+    r.s.write(&r.client, &[(".git/info/exclude", "/tmp/\n")]);
+    assert!(!agrees(&r, &log, &path).is_empty(), "git is asked once");
+    r.s.write(&r.client, &[("Tmp/sub/t.c", "none\n")]);
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+}
