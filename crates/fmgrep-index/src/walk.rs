@@ -166,6 +166,98 @@ pub fn ignore_file_dir(rel: &str) -> Option<&str> {
     fmgrep_watchman::prune::ignore_file_basename(name).map(|_| dir)
 }
 
+/// A tree's root, open to stamp the names under it. On Unix each stamp is
+/// one `fstatat` against the root's descriptor, which resolves only the
+/// name, not every directory of the root's path again; elsewhere, a `stat`
+/// of the joined path.
+pub struct Root {
+    path: PathBuf,
+    #[cfg(unix)]
+    dir: Option<rustix::fd::OwnedFd>,
+}
+
+impl Root {
+    pub fn open(path: &Path) -> Self {
+        #[cfg(unix)]
+        use rustix::fs::{Mode, OFlags, open};
+
+        Self {
+            path: path.to_owned(),
+            #[cfg(unix)]
+            dir: open(
+                path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok(),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The stamp of directory `rel` (`""` the root, symlinks followed); a
+    /// symlink below the root is not followed. `None` unless it is a directory.
+    pub fn dir(&self, rel: &str) -> Option<Stamp> {
+        let stat = if rel.is_empty() {
+            self.stat(".", true)
+        } else {
+            self.stat(rel, false)
+        };
+        stat.filter(|&(dir, _)| dir).map(|(_, s)| s)
+    }
+
+    /// The stamp of the file `rel` below the root, symlinks followed; `None`
+    /// when absent.
+    pub fn file(&self, rel: &str) -> Option<Stamp> {
+        self.stat(rel, true).map(|(_, s)| s)
+    }
+
+    /// Whether `rel` is a directory, and its stamp.
+    #[cfg(unix)]
+    fn stat(&self, rel: &str, follow: bool) -> Option<(bool, Stamp)> {
+        use rustix::fs::{AtFlags, FileType, statat};
+        let Some(dir) = &self.dir else {
+            return stat_path(&self.path.join(rel), follow);
+        };
+        let flags = if follow {
+            AtFlags::empty()
+        } else {
+            AtFlags::SYMLINK_NOFOLLOW
+        };
+        let st = statat(dir, rel, flags).ok()?;
+        // The field types differ by platform: i64 here, narrower elsewhere.
+        #[allow(clippy::useless_conversion)]
+        let stamp = Stamp {
+            len: u64::try_from(st.st_size).unwrap_or(0),
+            mtime_ns: i64::try_from(st.st_mtime)
+                .unwrap_or(0)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(i64::try_from(st.st_mtime_nsec).unwrap_or(0)),
+        };
+        Some((
+            FileType::from_raw_mode(st.st_mode) == FileType::Directory,
+            stamp,
+        ))
+    }
+
+    #[cfg(not(unix))]
+    fn stat(&self, rel: &str, follow: bool) -> Option<(bool, Stamp)> {
+        stat_path(&self.path.join(rel), follow)
+    }
+}
+
+/// Whether `path` is a directory, and its stamp.
+fn stat_path(path: &Path, follow: bool) -> Option<(bool, Stamp)> {
+    let meta = if follow {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    };
+    meta.ok().map(|m| (m.is_dir(), Stamp::of(&m)))
+}
+
 /// `path`'s stamp, symlinks followed; `None` when absent.
 pub fn stamp(path: &Path) -> Option<Stamp> {
     std::fs::metadata(path).ok().map(|m| Stamp::of(&m))
@@ -1100,6 +1192,57 @@ mod tests {
         let none = read_batch(&dir, &gone, &String::as_str).unwrap();
         assert_eq!(none, [None]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_stamps_names_as_stat_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("d/e")).unwrap();
+        std::fs::write(real.join("f.txt"), b"text").unwrap();
+        std::os::unix::fs::symlink("d", real.join("to-d")).unwrap();
+        std::os::unix::fs::symlink("f.txt", real.join("to-f")).unwrap();
+        std::os::unix::fs::symlink("nowhere", real.join("broken")).unwrap();
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        for root in [&real, &linked] {
+            let tree = Root::open(root);
+            assert!(tree.dir.is_some(), "{root:?} is held open: statted by name");
+            for rel in [
+                "d", "d/e", "f.txt", "to-d", "to-f", "broken", "missing", "d/none", "a\0b",
+            ] {
+                let dir = stat_path(&root.join(rel), false).filter(|&(dir, _)| dir);
+                assert_eq!(tree.dir(rel), dir.map(|(_, s)| s), "dir {rel} of {root:?}");
+                let file = stat_path(&root.join(rel), true).map(|(_, s)| s);
+                assert_eq!(tree.file(rel), file, "file {rel} of {root:?}");
+            }
+            let own = std::fs::metadata(root).unwrap();
+            assert_eq!(tree.dir(""), Some(Stamp::of(&own)), "the root of {root:?}");
+        }
+        assert_eq!(Root::open(&real.join("missing")).dir(""), None);
+        let file = Root::open(&real.join("f.txt"));
+        assert!(file.dir.is_none(), "a file is no root descriptor");
+        assert_eq!(file.dir(""), None, "a file is no dir");
+        // A root that cannot be opened (no read permission) is statted by
+        // its path, and answers as the others do.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o311)).unwrap();
+        let shut = Root::open(&real);
+        if shut.dir.is_none() {
+            for rel in ["d", "d/e", "f.txt", "to-d", "to-f", "broken", "missing"] {
+                let dir = stat_path(&real.join(rel), false).filter(|&(dir, _)| dir);
+                assert_eq!(
+                    shut.dir(rel),
+                    dir.map(|(_, s)| s),
+                    "dir {rel} of a shut root"
+                );
+                let file = stat_path(&real.join(rel), true).map(|(_, s)| s);
+                assert_eq!(shut.file(rel), file, "file {rel} of a shut root");
+            }
+        }
+        // (A process that ignores permissions, root, opens it: nothing to test.)
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

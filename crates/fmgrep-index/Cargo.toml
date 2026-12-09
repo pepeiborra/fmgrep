@@ -37,6 +37,9 @@ termcolor = "1.4"
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 zerocopy = { version = "0.8", features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+
 [dev-dependencies]
 fmgrep-watchman = { path = "../fmgrep-watchman", version = "0.2.0", features = ["fake"] }
 tempfile = "3"

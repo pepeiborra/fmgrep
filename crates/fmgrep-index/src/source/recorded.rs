@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::Stamp;
 use crate::manifest::{FileTable, Store};
-use crate::walk::WalkNotes;
+use crate::walk::{Root, WalkNotes};
 
 use super::parallel;
 
@@ -447,7 +447,8 @@ impl Recorded {
         excluded: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Vec<PathBuf>, String> {
         let rows: Vec<usize> = (0..self.dirs.len()).collect();
-        let now = parallel(&rows, |&i| Ok(dir_stamp(root, self.dirs.path(i)?)));
+        let tree = Root::open(root);
+        let now = parallel(&rows, |&i| Ok(tree.dir(self.dirs.path(i)?)));
         let now = now.into_iter().collect::<Result<Vec<_>, String>>()?;
         // A parent sorts before its children.
         let mut live = vec![false; rows.len()];
@@ -480,8 +481,9 @@ impl Recorded {
     pub fn ignore_scopes(&self, root: &Path, changed: &[PathBuf]) -> Result<IgnoreScopes, String> {
         let table = &self.ignores;
         let rows: Vec<usize> = (0..table.len()).collect();
+        let tree = Root::open(root);
         let moved = parallel(&rows, |&i| {
-            let now = stat_ignore(root, table.path(i)?).unwrap_or(ABSENT);
+            let now = stat_ignore(&tree, table.path(i)?).unwrap_or(ABSENT);
             Ok(now != table.stamp(i)?)
         });
         let moved = moved.into_iter().collect::<Result<Vec<bool>, String>>()?;
@@ -536,20 +538,13 @@ pub struct IgnoreScopes {
     pub moved: Vec<String>,
 }
 
-/// The stamp of directory `rel` of `root` (`""` the root, symlinks
-/// followed), `None` unless it is a directory.
-fn dir_stamp(root: &Path, rel: &str) -> Option<Stamp> {
-    let meta = if rel.is_empty() {
-        std::fs::metadata(root)
-    } else {
-        std::fs::symlink_metadata(root.join(rel))
-    };
-    meta.ok().filter(|m| m.is_dir()).map(|m| Stamp::of(&m))
-}
-
-/// The stamp of the ignore file of an ignores row, `None` when absent.
-fn stat_ignore(root: &Path, rel: &str) -> Option<Stamp> {
-    crate::walk::stamp(&resolve(root, rel))
+/// The stamp of the ignore file of an ignores row, `None` when absent: one
+/// below the root is statted against the root, one outside it by its path.
+fn stat_ignore(tree: &Root, rel: &str) -> Option<Stamp> {
+    if rel.starts_with("../") || Path::new(rel).is_absolute() {
+        return crate::walk::stamp(&resolve(tree.path(), rel));
+    }
+    tree.file(rel)
 }
 
 /// `rel` of an ignores row against `root`: `../` climbs, an absolute path is itself.

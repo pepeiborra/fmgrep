@@ -389,6 +389,7 @@ dependencies = [
  "regex",
  "regex-automata",
  "regex-syntax",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
