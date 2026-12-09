@@ -24,6 +24,7 @@ pub mod manifest;
 pub mod matching;
 pub mod pattern;
 mod plan;
+mod pool;
 mod probe;
 pub mod query;
 pub mod served;

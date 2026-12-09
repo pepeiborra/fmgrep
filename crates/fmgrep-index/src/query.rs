@@ -170,6 +170,22 @@ pub fn load(
         tracing::info_span!("open").in_scope(|| open(index_dir, manifest, corpus_root, ask))?;
     let (files, docs_ref) = (&manifest.files, &docs);
     let paths_checked = checked.is_some() || !docs.stored();
+    // Stored docs have nothing to check: no thread.
+    if docs.stored() {
+        tracing::info_span!("check").in_scope(|| ());
+        let index = tracing::info_span!("index")
+            .in_scope(|| DocfmIndex::load(&blobs, manifest.num_docs, within))
+            .map_err(|e| format!("error: {e}"))?;
+        covers(index.num_files_indexed(), manifest)?;
+        let loaded = Loaded {
+            docs,
+            load_wall: load_start.elapsed(),
+            band: boolean::ReadBand::DEFAULT,
+            locate_us: read::locate_us(None),
+            paths_checked,
+        };
+        return Ok((index, loaded));
+    }
     #[cfg(any(test, feature = "test-support"))]
     let hooks = crate::hooks::Hooks::here();
     let load_id = load.id();

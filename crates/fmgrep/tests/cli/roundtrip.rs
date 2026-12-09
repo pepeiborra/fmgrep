@@ -1507,8 +1507,9 @@ fn span_rows(stderr: &str) -> (Vec<Row>, f64) {
 
 /// The span block of one search: each span under its parent and inside
 /// it; spans of one thread under one parent follow each other; `check`,
-/// `stat` and `discovery` run on other threads than the main one; `wait`
-/// ends after `check`; the top adds up to the total, and the total is
+/// `stat` and `discovery` run on other threads than the main one, and
+/// `wait` ends after `check`, unless the docs are stored: that load checks
+/// nothing, on no thread; the top adds up to the total, and the total is
 /// within the process's wall time.
 pub(crate) fn check_spans(err: &str, store_docs: bool, wall: Duration) {
     // Each figure is rounded to 0.01 ms.
@@ -1529,19 +1530,23 @@ pub(crate) fn check_spans(err: &str, store_docs: bool, wall: Duration) {
         ("open", Some("load")),
         ("index", Some("load")),
         ("check", Some("load")),
-        ("wait", Some("load")),
         ("query", Some("search")),
         ("save", Some("search")),
         ("flush", None),
     ];
+    // Stored docs have nothing to check: no thread, no wait.
     if !store_docs {
-        want.extend([("stat", Some("check")), ("discovery", Some("check"))]);
+        want.extend([
+            ("wait", Some("load")),
+            ("stat", Some("check")),
+            ("discovery", Some("check")),
+        ]);
     }
     want.sort();
     assert_eq!(shape, want, "{err}");
     let end = |r: &Row| r.start + r.took;
     for (i, r) in rows.iter().enumerate() {
-        let beside = ["check", "stat", "discovery"].contains(&&*r.name);
+        let beside = !store_docs && ["check", "stat", "discovery"].contains(&&*r.name);
         assert_eq!(r.thread != 0, beside, "{}: {err}", r.name);
         if let Some(p) = parent(i).map(|j| &rows[j]) {
             assert!(r.start >= p.start - ROUND, "{}: {err}", r.name);
@@ -1557,10 +1562,10 @@ pub(crate) fn check_spans(err: &str, store_docs: bool, wall: Duration) {
     if !store_docs {
         assert_eq!(at("stat").thread, at("check").thread, "{err}");
         assert_ne!(at("discovery").thread, at("check").thread, "{err}");
+        // The main thread waits for check, and check ends at its last exit,
+        // on its own thread or on discovery's.
+        assert!(end(at("wait")) >= end(at("check")) - ROUND, "{err}");
     }
-    // The main thread waits for check, and check ends at its last exit,
-    // on its own thread or on discovery's.
-    assert!(end(at("wait")) >= end(at("check")) - ROUND, "{err}");
     let (search, flush) = (at("search"), at("flush"));
     assert!(flush.start - end(search) < 5.0, "{err}");
     assert!(
