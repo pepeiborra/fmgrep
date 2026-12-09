@@ -541,7 +541,7 @@ pub fn again(root: &Path, last: Option<&Token>) -> Again {
             return renew(root, "no token from an earlier query");
         };
         let w = Watchman::at(last.sock.clone().into(), ASK_WAIT).served(true);
-        match warm(&w, last, root) {
+        match warm(&w, last, root, None) {
             Ok((token, paths)) => Again {
                 token: Some(token),
                 keep: false,
@@ -614,7 +614,7 @@ fn later(
             ..Asked::default()
         });
     };
-    let (token, mut paths) = warm(w, &record.token, root)?;
+    let (token, mut paths) = warm(w, &record.token, root, None)?;
     paths.extend(baseline.iter().cloned());
     Ok(Asked {
         token: Some(token),
@@ -631,8 +631,9 @@ fn warm(
     w: &Watchman,
     last: &Token,
     root: &Path,
+    exclude: Option<&serde_json::Value>,
 ) -> Result<(Token, Vec<String>), (String, Option<Token>)> {
-    match w.warm(last, root, None) {
+    match w.warm(last, root, exclude) {
         Ok(asked) => Ok(asked),
         Err(why) if w.late() || w.fatal() => Err((why, None)),
         Err(why) => match w.mark(root) {
@@ -741,7 +742,13 @@ fn look(root: &Path, of: &Of) -> Remembered {
         let why = match Record::read(root_str, of).and_then(same_socket) {
             Ok(record) => {
                 let w = Watchman::at(record.token.sock.clone().into(), CHECKOUT_WAIT);
-                match warm(&w, &record.token, root) {
+                let exclude = record
+                    .extra
+                    .as_ref()
+                    .filter(|_| record.baseline.is_some())
+                    .map(fmgrep_watchman::prune::kept)
+                    .and_then(|t| fmgrep_watchman::prune::exclude(&t));
+                match warm(&w, &record.token, root, exclude.as_ref()) {
                     Ok((token, changed)) => {
                         return match (record.baseline, record.extra) {
                             (Some(baseline), Some(extra)) => Remembered::Since {
