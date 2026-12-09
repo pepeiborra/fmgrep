@@ -430,22 +430,16 @@ pub fn converts(
         return converts(format!("core.autocrlf={v}"));
     }
     let listed = listed.ok_or("cannot read git's settings")?;
-    let keys = vcs::filter_keys(listed);
+    let names = vcs::filter_names(listed);
     let repo = vcs::Repo::discover(top).ok_or_else(|| vcs::no_repo(top))?;
     let full = repo.attributes(listed, vcs::Files::All)?;
-    for key in keys {
-        if let Some(name) = key
-            .strip_prefix("filter.")
-            .and_then(|k| k.rsplit_once('.'))
-            .map(|(name, _)| name)
-        {
-            let n = full.iter().filter(|(_, v)| v.filter.is(name)).count();
-            if n > 0 {
-                return converts(format!(
-                    "the filter {name} applies to {n} file{}",
-                    crate::verbose::plural(n)
-                ));
-            }
+    for name in &names {
+        let n = full.iter().filter(|(_, v)| v.filter.is(name)).count();
+        if n > 0 {
+            return converts(format!(
+                "the filter {name} applies to {n} file{}",
+                crate::verbose::plural(n)
+            ));
         }
     }
     // `core.eol` converts a file with `text` to CRLF; unset, it is the
@@ -520,7 +514,7 @@ fn unfixed(
             "crlf" => true,
             v => cfg!(windows) && v != "lf",
         };
-        let keys = vcs::filter_keys(listed);
+        let names = vcs::filter_names(listed);
         let args = [
             "check-attr",
             "-z",
@@ -542,11 +536,7 @@ fn unfixed(
                 b"ident" => *val == b"set",
                 b"eol" => *val == b"crlf",
                 b"text" => crlf_native && matches!(*val, b"set" | b"auto"),
-                b"filter" => keys.iter().any(|k| {
-                    k.strip_prefix("filter.")
-                        .and_then(|s| s.rsplit_once('.'))
-                        .is_some_and(|(n, _)| n.as_bytes() == *val)
-                }),
+                b"filter" => names.iter().any(|n| n.as_bytes() == *val),
                 b"crlf" | b"working-tree-encoding" => !matches!(*val, b"unspecified" | b"unset"),
                 _ => false,
             });

@@ -247,19 +247,24 @@ pub fn path_of(values: &[Option<&[u8]>]) -> Option<Option<String>> {
     Some(wins)
 }
 
-/// The keys of `listed` that `git config --get-regexp
-/// '^filter\..*\.(clean|smudge|process)$'` prints, in order.
-pub fn filter_keys(listed: &[u8]) -> Vec<String> {
-    let ends = |k: &[u8]| {
-        [&b".clean"[..], b".smudge", b".process"]
-            .iter()
-            .any(|s| k.ends_with(s))
-    };
-    (settings(listed))
-        .map(|(key, _)| key)
-        .filter(|k| k.starts_with(b"filter.") && ends(&k[b"filter.".len()..]))
-        .map(|k| String::from_utf8_lossy(k).into_owned())
-        .collect()
+/// The names of the filters that `git config --get-regexp
+/// '^filter\..*\.(clean|smudge|process)$'` lists, each once, in the order
+/// first seen: a filter with three commands, or a section an include
+/// repeats, is one name.
+pub fn filter_names(listed: &[u8]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (key, _) in settings(listed) {
+        let name = key.strip_prefix(b"filter.").and_then(|k| {
+            [&b".clean"[..], b".smudge", b".process"]
+                .iter()
+                .find_map(|s| k.strip_suffix(*s))
+        });
+        let name = name.map(String::from_utf8_lossy);
+        if let Some(name) = name.filter(|n| !names.iter().any(|m| m == n)) {
+            names.push(name.into_owned());
+        }
+    }
+    names
 }
 
 /// The NUL-terminated records of `out`.
@@ -404,7 +409,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::path::Path;
 
-    use super::{bool_or_str, command, filter_keys, listed, path_of, values};
+    use super::{bool_or_str, command, filter_names, listed, path_of, values};
     use crate::{git, line, records};
 
     /// A git built with gettext says its warnings in the user's language, and
@@ -521,18 +526,23 @@ mod tests {
         let top = tmp.path();
         git(top, &["init", "-q"]).unwrap();
         let config = "[Filter \"Up.x\"]\n\tClean = a\n\tsmudge\n[filter \"b\"]\n\tprocess = p\n\
-            \tclean = c\n\trequired = true\n[filter]\n\tclean = x\n[filter \"\"]\n\tsmudge = s\n";
+            \tclean = c\n\trequired = true\n[filter]\n\tclean = x\n[filter \"\"]\n\tsmudge = s\n\
+            [include]\n\tpath = again\n[include]\n\tpath = again\n";
         let file = top.join(".git/config");
         std::fs::write(&file, std::fs::read_to_string(&file).unwrap() + config).unwrap();
+        std::fs::write(top.join(".git/again"), "[filter \"b\"]\n\tclean = c\n").unwrap();
         let regex = r"^filter\..*\.(clean|smudge|process)$";
-        let old = git(top, &["config", "-z", "--get-regexp", regex]).unwrap();
-        let old = records(&old).map(|r| {
-            String::from_utf8_lossy(r)
-                .split('\n')
-                .next()
-                .unwrap()
-                .to_owned()
-        });
-        assert_eq!(filter_keys(&listed(top).unwrap()), old.collect::<Vec<_>>());
+        let said = git(top, &["config", "-z", "--get-regexp", regex]).unwrap();
+        let mut want: Vec<String> = Vec::new();
+        for r in records(&said) {
+            let key = String::from_utf8_lossy(r);
+            let key = key.split('\n').next().unwrap();
+            let name = key.strip_prefix("filter.").unwrap();
+            let name = name.rsplit_once('.').unwrap().0.to_owned();
+            if !want.contains(&name) {
+                want.push(name);
+            }
+        }
+        assert_eq!(filter_names(&listed(top).unwrap()), want);
     }
 }
