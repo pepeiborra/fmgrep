@@ -515,12 +515,16 @@ fn without_watchman_every_search_asks_git_and_says_so_once() {
     assert!(says(&text, &none), "back to the first reason: {text}");
 }
 
-/// The git commands of `runs`, as the word after `-C <dir>`: those the
-/// client runs. A library may run git once on its own, to find the
-/// installation's config file (`git config -lz --show-origin ...`): it has no `-C`.
-fn commands(runs: &[String]) -> Vec<&str> {
-    let ours = runs.iter().filter(|r| r.starts_with("-C "));
-    ours.filter_map(|r| r.split(' ').nth(2)).collect()
+/// The git commands of `runs`, allowing gix's installation config lookup.
+fn commands<'a>(r: &Remote, runs: &'a [String]) -> Vec<&'a str> {
+    let prefix = format!("-C {} ", r.client.display());
+    runs.iter()
+        // gix tries `--show-scope` and, where git is older than 2.26 and
+        // refuses it, asks again without.
+        .filter(|run| !run.starts_with("config -lz --show-origin --no-includes "))
+        .map(|run| run.strip_prefix(&prefix).unwrap_or(run))
+        .map(|run| run.split_once(' ').map_or(run, |(command, _)| command))
+        .collect()
 }
 
 /// One ask of git runs these commands and no more: the count only goes
@@ -533,14 +537,61 @@ fn one_ask_of_git_runs_few_processes() {
     let (out, runs) = unwatched(&r, &log, &path, &sock, &[], &["-l", "printk"]);
     assert_eq!(stdout(&out), "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n");
     let want = ["status"];
-    assert_eq!(commands(&runs), want, "without watchman: {runs:?}");
+    assert_eq!(commands(&r, &runs), want, "without watchman: {runs:?}");
     if r.daemon.is_none() {
         return;
     }
     let (out, runs) = logged(&r, &log, &path, &["-l", "printk"]);
     assert_eq!(stdout(&out), "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n");
     let want = ["status"];
-    assert_eq!(commands(&runs), want, "with watchman: {runs:?}");
+    assert_eq!(commands(&r, &runs), want, "with watchman: {runs:?}");
+}
+
+/// Attributes that convert nothing (`* -text`, `eol=lf`, a comment with
+/// the word filter) and a filter that no file uses, set twice (once through
+/// an include), start no attribute probe: the search asks git for `status`
+/// only, and with watchman the later ones ask it nothing.
+#[test]
+fn benign_attributes_and_an_unused_filter_start_no_attribute_probe() {
+    let attributes = "# the filter of a file is set below\n* -text\n*.txt eol=lf\n";
+    let files = [
+        (".gitattributes", attributes),
+        ("a.c", "printk a\n"),
+        ("b.txt", "printk b\n"),
+    ];
+    let r = Remote::new(&files);
+    let (log, path) = logging_git(&r);
+    let lfs = "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n\tsmudge = git-lfs smudge -- %f\n\
+        \tprocess = git-lfs filter-process\n";
+    let included = r.s.path("lfs.config");
+    std::fs::write(&included, lfs).unwrap();
+    let config = r.client.join(".git/config");
+    let text = format!("{lfs}[include]\n\tpath = {}\n", included.display());
+    std::fs::write(&config, std::fs::read_to_string(&config).unwrap() + &text).unwrap();
+    // The served answer alone cannot include this match.
+    r.s.write(&r.client, &[("local.c", "printk local\n")]);
+    let want = "a.c\nb.txt\nlocal.c\n";
+    let sock = r.s.path("no-daemon");
+    let (out, runs) = unwatched(&r, &log, &path, &sock, &[], &["-l", "printk"]);
+    assert_eq!(stdout(&out), want, "{}", stderr(&out));
+    assert_eq!(
+        commands(&r, &runs),
+        ["status"],
+        "without watchman: {runs:?}"
+    );
+    if r.daemon.is_none() {
+        return;
+    }
+    let (out, runs) = logged(&r, &log, &path, &["-l", "printk"]);
+    assert_eq!(stdout(&out), want, "{}", stderr(&out));
+    assert_eq!(
+        commands(&r, &runs),
+        ["status"],
+        "the first search: {runs:?}"
+    );
+    let (out, runs) = logged(&r, &log, &path, &["-l", "printk"]);
+    assert_eq!(stdout(&out), want, "{}", stderr(&out));
+    assert!(commands(&r, &runs).is_empty(), "the later search: {runs:?}");
 }
 
 /// A watchman that answers in between makes the line come again once it
