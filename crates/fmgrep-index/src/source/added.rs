@@ -285,7 +285,7 @@ impl Known {
     }
 
     pub fn read_added(&self, doc: usize, left_out: &mut Vec<Diagnostic>) -> Option<Vec<u8>> {
-        let slot = doc.checked_sub(self.state.len())?;
+        let slot = doc.checked_sub(self.num_docs)?;
         let rel = self.added().paths.get(slot)?.clone();
         let path = self.root.join(&rel);
         match crate::binary::read_text(&path) {
