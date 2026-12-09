@@ -17,7 +17,7 @@ use crate::tests::support::{T0, backdate, set_mtime};
 /// Live added paths, ascending by slot.
 fn live(files: &Files) -> Vec<String> {
     let snap = files.snapshot();
-    let n = files.known.state.len();
+    let n = files.known.num_docs;
     snap.added
         .iter()
         .map(|&id| snap.names[id - n].clone())
@@ -119,7 +119,13 @@ fn read_of_an_added_file_turned_binary_drops_it_silently() {
     assert_eq!(files.read_added(2, &mut left_out), None);
     assert_eq!(files.read_added(3, &mut left_out), None, "no such slot");
     assert!(files.snapshot().added.is_empty() && files.epoch() != epoch);
-    assert_eq!(files.known.state[0].load(Ordering::Acquire) & WARNED, 0);
+    assert!(
+        files
+            .known
+            .marks()
+            .first()
+            .is_none_or(|s| s.load(Ordering::Acquire) & WARNED == 0)
+    );
     assert!(left_out.is_empty(), "no news");
 }
 
@@ -363,7 +369,13 @@ fn an_ignore_file_edited_in_place_rewalks_its_dir_at_load() {
     let files = discovered(&fix, fix.paths(), false);
     assert_eq!(live(&files), ["sub/u.c"]);
     assert_eq!(files.snapshot().gone, [1]);
-    assert_eq!(files.known.state[1].load(Ordering::Acquire) & WARNED, 0);
+    assert!(
+        files
+            .known
+            .marks()
+            .get(1)
+            .is_none_or(|s| s.load(Ordering::Acquire) & WARNED == 0)
+    );
 }
 
 #[cfg(unix)]

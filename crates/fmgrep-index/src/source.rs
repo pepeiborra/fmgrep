@@ -140,7 +140,10 @@ const PARALLEL_STAT_MIN: usize = 64;
 struct Known {
     root: PathBuf,
     stamps: Stamps,
-    state: Vec<AtomicU8>,
+    /// Per doc, once one is not fresh: a clean load allocates nothing.
+    state: OnceLock<Box<[AtomicU8]>>,
+    /// Indexed docs.
+    num_docs: usize,
     /// Docs not [`FRESH`].
     changed: AtomicUsize,
     /// Bumped on every change of kind, and of the added set.
@@ -170,8 +173,15 @@ struct Known {
 }
 
 impl Known {
+    /// The states, none until a doc is not fresh.
+    fn marks(&self) -> &[AtomicU8] {
+        self.state.get().map_or(&[], |state| &state[..])
+    }
+
     fn kind(&self, id: usize) -> u8 {
-        self.state[id].load(Ordering::Acquire) & KIND
+        self.marks()
+            .get(id)
+            .map_or(FRESH, |s| s.load(Ordering::Acquire) & KIND)
     }
 
     fn set(&self, id: usize, kind: u8) {
@@ -184,7 +194,14 @@ impl Known {
     }
 
     fn update(&self, id: usize, kind: u8, force: bool) -> bool {
-        let Ok(old) = self.state[id].try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+        // A doc not marked is fresh, so nothing records that it is.
+        if kind == FRESH && self.state.get().is_none() {
+            return true;
+        }
+        let state = self
+            .state
+            .get_or_init(|| (0..self.num_docs).map(|_| AtomicU8::new(FRESH)).collect());
+        let Ok(old) = state[id].try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
             (force || s & KIND != IGNORED).then_some(s & WARNED | kind)
         }) else {
             return false;
@@ -206,11 +223,16 @@ impl Known {
         true
     }
 
+    /// Mark `id` as reported; whether this is the first time. The doc is
+    /// not fresh, so it has a state.
+    fn warn(&self, id: usize) -> bool {
+        self.marks()[id].fetch_or(WARNED, Ordering::AcqRel) & WARNED == 0
+    }
+
     /// Mark `id` gone unless ignored; the first exclusion of a doc per
     /// process adds an entry to `out`.
     fn exclude(&self, id: usize, path: &Path, why: &str, out: &mut Vec<Diagnostic>) {
-        let first = self.settle(id, GONE)
-            && self.state[id].fetch_or(WARNED, Ordering::AcqRel) & WARNED == 0;
+        let first = self.settle(id, GONE) && self.warn(id);
         if first {
             out.push(Diagnostic::Excluded {
                 path: path.to_owned(),
@@ -288,17 +310,17 @@ impl Known {
     ) {
         let gone = parallel(ids, |&id| self.stat(id, files, lens, force));
         let n = gone.iter().flatten().count();
-        if n * 2 > self.state.len() {
+        if n * 2 > self.num_docs {
             out.push(Diagnostic::MostlyGone {
                 gone: n,
-                files: self.state.len(),
+                files: self.num_docs,
                 root: self.root.clone(),
             });
         }
         for (&id, why) in ids.iter().zip(gone) {
             match why {
-                Some(_) if n * 2 > self.state.len() => {
-                    self.state[id].fetch_or(WARNED, Ordering::AcqRel);
+                Some(_) if n * 2 > self.num_docs => {
+                    self.warn(id);
                 }
                 Some(why) => self.exclude(id, &self.root.join(&files[id]), &why, out),
                 None => {}
@@ -313,7 +335,7 @@ impl Known {
         force: bool,
         out: &mut Vec<Diagnostic>,
     ) {
-        let ids: Vec<usize> = (0..self.state.len()).collect();
+        let ids: Vec<usize> = (0..self.num_docs).collect();
         self.stat_ids(&ids, files, lens, force, out);
     }
 
@@ -582,7 +604,8 @@ impl Files {
             known: Arc::new(Known {
                 root,
                 stamps,
-                state: (0..num_docs).map(|_| AtomicU8::new(FRESH)).collect(),
+                state: OnceLock::new(),
+                num_docs,
                 changed: AtomicUsize::new(0),
                 epoch: AtomicUsize::new(0),
                 exclude: None,
@@ -904,7 +927,7 @@ impl Files {
 
     pub fn snapshot(&self) -> Snapshot {
         let mut snap = Snapshot::default();
-        let num_docs = self.known.state.len();
+        let num_docs = self.known.num_docs;
         if self.changed() {
             for id in 0..num_docs {
                 match self.known.kind(id) {
@@ -1101,13 +1124,13 @@ mod tests {
 
     impl Files {
         fn kinds(&self) -> Vec<u8> {
-            (0..self.known.state.len())
+            (0..self.known.num_docs)
                 .map(|id| self.known.kind(id))
                 .collect()
         }
 
         fn warned(&self, id: usize) -> bool {
-            self.known.state[id].load(Ordering::Acquire) & WARNED != 0
+            self.known.marks()[id].load(Ordering::Acquire) & WARNED != 0
         }
     }
 
@@ -1128,6 +1151,25 @@ mod tests {
         assert_eq!(files.kinds(), [FRESH, STALE, GONE]);
         assert_eq!(stale_gone(&files), (vec![1], vec![2]));
         assert!(files.changed() && files.warned(2) && !files.warned(1));
+    }
+
+    #[test]
+    fn a_clean_stat_pass_allocates_no_state_and_the_first_change_allocates_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs: Vec<Vec<u8>> = (0..200).map(|i| format!("doc {i}").into_bytes()).collect();
+        let fix = stage_files(
+            tmp.path(),
+            &docs.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        );
+        let files = open_files(&fix);
+        files.stat_all(fix.paths(), &fix.lens, &mut Vec::new());
+        assert!(!files.changed() && files.known.state.get().is_none());
+        assert_eq!(files.kinds(), vec![FRESH; 200]);
+        assert!(files.snapshot().stale.is_empty());
+        std::fs::remove_file(fix.path.join(&fix.paths()[9])).unwrap();
+        files.stat_all(fix.paths(), &fix.lens, &mut Vec::new());
+        assert_eq!(files.known.state.get().map(|s| s.len()), Some(200));
+        assert_eq!(stale_gone(&files), (vec![], vec![9]));
     }
 
     #[test]
