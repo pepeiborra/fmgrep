@@ -5,6 +5,7 @@ use std::fmt::Write;
 use std::ops::{Range, RangeInclusive};
 
 use crate::diagnostic::Diagnostic;
+use crate::manifest::Lens;
 use crate::probe::{Answer, Query};
 use crate::sharded::{DocfmIndex, Walk};
 use crate::verbose::{Us, plural};
@@ -67,7 +68,7 @@ pub fn read_instead(
     terms: &[Option<Readable<'_>>],
     cover: &[Range<usize>],
     kept: impl Iterator<Item = usize>,
-    doc_lens: &[u64],
+    doc_lens: &Lens,
     costs: Costs,
     plans: bool,
     left_out: &mut Vec<Diagnostic>,
@@ -101,13 +102,12 @@ pub fn read_instead(
         .collect();
     let spreads: Vec<Spread> = (counted.iter().zip(terms.iter().flatten()))
         .map(|(a, t)| {
-            let bytes: u64 = a
-                .counts
-                .iter()
-                .map(|c| doc_lens[c.0.clone()].iter().sum::<u64>())
-                .sum();
+            let mut bytes = 0u64;
+            for id in a.counts.iter().flat_map(|c| c.0.clone()) {
+                bytes = bytes.saturating_add(doc_lens.length(id)?);
+            }
             let total: u64 = a.counts.iter().map(|c| c.1).sum();
-            Spread {
+            Ok(Spread {
                 busiest: a.counts.iter().map(|c| c.1).max().unwrap_or(0),
                 per_byte: total as f64 / bytes.max(1) as f64,
                 // A walked term's located files are read too, but its
@@ -116,19 +116,19 @@ pub fn read_instead(
                 // headers. Only its rows are charged, so it is read in
                 // place only when that costs less than its rows alone.
                 fetched: t.fetched && matches!(t.count, Count::Literal(_)),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     // Charging a fetched locate every kept file bounds it from above.
     let bound = Spread {
         busiest: spreads.iter().map(|s| s.busiest).max().unwrap_or(0),
         per_byte: f64::MAX,
         fetched: spreads.iter().any(|s| s.fetched),
     };
-    let (mut ids, mut bytes) = (Vec::new(), 0);
+    let (mut ids, mut bytes) = (Vec::new(), 0u64);
     for id in kept {
         ids.push(id);
-        bytes += doc_lens[id];
+        bytes = bytes.saturating_add(doc_lens.length(id)?);
         if !reads(bound, ids.len(), bytes, costs) {
             if plans {
                 let (read, locate) = estimates(bound, ids.len(), bytes, costs);

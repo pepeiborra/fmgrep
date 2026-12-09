@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use super::demote::ReadBand;
 use super::*;
+use crate::manifest::Lens;
 use crate::tests::support::{Rng, re, t};
 
 fn tree(rng: &mut Rng, depth: u32) -> Expr {
@@ -363,7 +364,7 @@ struct Walks {
     leaves: Vec<bool>,
     located_us: Vec<Option<f64>>,
     row_us: f64,
-    doc_lens: Vec<u64>,
+    doc_lens: Lens,
 }
 
 impl Walks {
@@ -383,7 +384,7 @@ fn unwalked(n: usize) -> Walks {
         leaves: vec![false; n],
         located_us: vec![None; n],
         row_us: 0.7,
-        doc_lens: Vec::new(),
+        doc_lens: Lens::from(Vec::new()),
     }
 }
 
@@ -776,7 +777,7 @@ fn decide_prices_a_walked_candidate_by_its_rows_bytes_and_sample() {
             leaves: vec![false, true],
             located_us: vec![located, None],
             row_us,
-            doc_lens,
+            doc_lens: Lens::from_iter(doc_lens),
         };
         let a = answer(exact.clone(), 40);
         let stage1 = [Some(&a), None];
@@ -946,7 +947,7 @@ fn a_sample_discounts_only_its_own_group() {
         leaves: vec![false, true, false, true],
         located_us: vec![None; 4],
         row_us: 0.5,
-        doc_lens: vec![1000; 40],
+        doc_lens: Lens::from_iter(vec![1000; 40]),
     };
     let a = answer((0..20).map(|d| (d, 2)).collect(), 40);
     let b = answer((20..40).map(|d| (d, 2)).collect(), 40);

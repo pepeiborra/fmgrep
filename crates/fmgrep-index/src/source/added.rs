@@ -10,7 +10,7 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use super::{IGNORED, Known, Recorded, parallel};
 use crate::binary::sniff_text;
 use crate::diagnostic::Diagnostic;
-use crate::manifest::{Checked, partition_ids};
+use crate::manifest::{Checked, Lens, partition_ids};
 
 /// Append-only: slot `i` is doc `num_docs + i` for the life of the process.
 #[derive(Default)]
@@ -76,7 +76,7 @@ impl super::Files {
     /// not list, and mark the indexed ones an ignore rule now skips; with a
     /// record, only changed and new directories are listed, and the dirs a
     /// changed ignore input affects.
-    pub fn discover(&self, files: Checked<'_>, lens: &[u64], left_out: &mut Vec<Diagnostic>) {
+    pub fn discover(&self, files: Checked<'_>, lens: &Lens, left_out: &mut Vec<Diagnostic>) {
         let known = &*self.known;
         let span = tracing::info_span!("discovery").entered();
         match &known.recorded {
@@ -204,7 +204,7 @@ impl Known {
         root: &Path,
         under: &Path,
         files: Checked<'_>,
-        lens: &[u64],
+        lens: &Lens,
         left_out: &mut Vec<Diagnostic>,
     ) {
         let walked = crate::walk::walk_paths(root, under, self.exclude.as_deref());
@@ -251,7 +251,7 @@ impl Known {
         &self,
         recorded: &Arc<Recorded>,
         files: Checked<'_>,
-        lens: &[u64],
+        lens: &Lens,
         left_out: &mut Vec<Diagnostic>,
     ) {
         let root = &self.root;

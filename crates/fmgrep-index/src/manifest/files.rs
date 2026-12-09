@@ -69,6 +69,18 @@ impl Lens {
     }
 }
 
+impl Lens {
+    /// The length of document `id`; an error past the last.
+    pub fn length(&self, id: usize) -> Result<u64, String> {
+        self.get(id).copied().ok_or_else(|| {
+            format!(
+                "error: doc id {id} out of range for index with {} doc(s)",
+                self.len()
+            )
+        })
+    }
+}
+
 impl Deref for Lens {
     type Target = [u64];
 

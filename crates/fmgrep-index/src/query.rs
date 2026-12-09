@@ -506,9 +506,10 @@ fn corpus(
     for id in f.kept(paths, ids, &mut failed) {
         let k = copies(paths, req.filter.as_ref(), id)?;
         n += 1;
-        kept = (kept.0 + k, kept.1 + m.doc_lens[id] * k as u64);
+        let len = m.doc_lens.length(id)?;
+        kept = (kept.0 + k, kept.1 + len * k as u64);
         if k > 1 {
-            let len = m.doc_lens[id] - docs.bom(id, path_of(paths, id)?)?;
+            let len = len.saturating_sub(docs.bom(id, path_of(paths, id)?)?);
             extra = (extra.0 + k - 1, extra.1 + len * (k - 1) as u64);
         }
     }
@@ -629,7 +630,8 @@ fn answer_terms(
             let mut failed = None;
             let kept = f.kept(
                 &paths,
-                ids.filter(|&i| manifest.doc_lens[i] > 0),
+                // A document whose range is damaged stays: reading it says so.
+                ids.filter(|&i| manifest.doc_lens.length(i) != Ok(0)),
                 &mut failed,
             );
             let file_us = boolean::read_band(loaded.band).min_us;

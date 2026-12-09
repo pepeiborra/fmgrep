@@ -10,7 +10,7 @@ use super::super::{Files, IGNORED, WARNED};
 #[cfg(unix)]
 use crate::diagnostic::Diagnostic;
 #[cfg(unix)]
-use crate::manifest::{Checked, FileTable};
+use crate::manifest::{Checked, FileTable, Lens};
 #[cfg(unix)]
 use crate::tests::support::{T0, backdate, set_mtime};
 
@@ -203,7 +203,11 @@ fn discovered_with(
         let index = fix.path.parent().unwrap();
         files.record(super::super::Recorded::open(index).unwrap().unwrap());
     }
-    files.discover(manifest, &vec![0; manifest.len()], left_out);
+    files.discover(
+        manifest,
+        &Lens::from_iter(vec![0; manifest.len()]),
+        left_out,
+    );
     files
 }
 
