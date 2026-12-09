@@ -105,7 +105,7 @@ output is not UTF-8, `bytes` (standard base64) replaces `text`.
 > {"jsonrpc":"2.0","id":4,"method":"query","params":{"terms":["greet"],"mode":"files"}}
 < {"jsonrpc":"2.0","id":4,"result":{"text":"README.md\napp/Main.hs\nsrc/Lib.hs\n","report":{"index_time_us":4305,"index_size_bytes":34456,"num_files_indexed":3,"queries":[{"term":"greet","latency_us":26,"total_matches":3,"docs_matched":3,"counts_exact":false}]}}}
 > {"jsonrpc":"2.0","id":5,"method":"status"}
-< {"jsonrpc":"2.0","id":5,"result":{"format":9,"store_docs":false,"files":3,"num_bytes":197,"index_size_bytes":34456,"load_us":4305,"root":"/src/demo"}}
+< {"jsonrpc":"2.0","id":5,"result":{"format":10,"store_docs":false,"files":3,"num_bytes":197,"index_size_bytes":34456,"load_us":4305,"root":"/src/demo"}}
 ```
 
 `root` is where the server reads the documents: the tree, or the index
@@ -123,7 +123,7 @@ than this field; a client ignores it where it does not know it. The text
 is the build's: it can name paths of the server's machine (the indexed
 directory, its git checkout, the global excludes file), as `root` does.
 Build with `--require-served-commit` to serve no index without a commit.
-`fmgrep status --server ADDR` prints them as `format: 9`, `commit: git
+`fmgrep status --server ADDR` prints them as `format: 10`, `commit: git
 <id>` and `why_no_commit: <why>`, and `none` for a field the reply leaves
 out.
 
@@ -267,7 +267,7 @@ Counting semantics:
 | -32602 | bad params | `` invalid params: missing field `terms` `` |
 | -32603 | the server hit a bug (a panic); it goes on serving | `error: internal error: index out of bounds: the len is 3 but the index is 7` |
 | -32000 | the search failed | `` error: invalid regex pattern "(": regex parse error: ... `` |
-| -32001 | `format` or `commit` is not this server's | `this server serves commit 81b12d8... of index format 9` |
+| -32001 | `format` or `commit` is not this server's | `this server serves commit 81b12d8... of index format 10` |
 
 The `id` is echoed, or null when the request has none that can be read.
 Serving continues after any error.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::manifest::{MANIFEST_FORMAT, validate};
+use crate::manifest::{EndTable, MANIFEST_FORMAT, validate};
 
 const AT: &str = "idx/manifest.bin";
 
@@ -27,7 +27,7 @@ fn sample(paths: &[&str], shards: usize, root: Option<&str>) -> Manifest {
                 )
             })
             .collect(),
-        doc_lens: doc_lens.into(),
+        doc_ends: EndTable::from_lengths(doc_lens).unwrap(),
         blob_lens: (0..shards as u64).map(|s| 100 + s).collect(),
         corpus_root: root.map(str::to_owned),
         commit: None,
@@ -155,7 +155,7 @@ fn a_manifest_reads_back_equal() {
     max.bom_bytes = u64::MAX;
     max.index_size_bytes = u64::MAX;
     max.build_time_us = u64::MAX;
-    max.doc_lens = vec![u64::MAX].into();
+    max.doc_ends = EndTable::from_lengths([u64::MAX]).unwrap();
     max.blob_lens = vec![u64::MAX];
     let mut before_epoch = small();
     before_epoch.index_started_ns = -5;
@@ -189,7 +189,7 @@ fn the_layout_is_fixed() {
     let m = sample(&["a.c", "é"], 1, Some("/r"));
     let want = [
         "666d6d616e696600", // magic
-        "09000000",         // format
+        "0a000000",         // format
         "00000000",         // flags: the files layout
         "0200000000000000", // num_docs
         "0900000000000000", // num_bytes
@@ -201,8 +201,8 @@ fn the_layout_is_fixed() {
         "0200000000000000", // bytes of corpus_root
         "0000000000000000", // bytes of the served commit
         "0000000000000000", // bytes of why_no_commit
-        "0100000000000000", // doc_lens
-        "0800000000000000",
+        "0100000000000000", // document ends: 1, then 1 + 8
+        "0900000000000000",
         "0300000000000000", // path ends
         "0500000000000000",
         "6400000000000000",                                       // blob_lens
@@ -218,7 +218,7 @@ fn the_layout_is_fixed() {
     let m = served(&["a"], "1a2b");
     let want = [
         "666d6d616e696600",                                       // magic
-        "09000000",                                               // format
+        "0a000000",                                               // format
         "01000000",                                               // flags: store_docs
         "0100000000000000",                                       // num_docs
         "0100000000000000",                                       // num_bytes
@@ -230,7 +230,7 @@ fn the_layout_is_fixed() {
         "0000000000000000",                                       // bytes of corpus_root
         "0800000000000000",                                       // bytes of the served commit
         "0000000000000000",                                       // bytes of why_no_commit
-        "0100000000000000",                                       // doc_lens
+        "0100000000000000",                                       // document ends
         "0100000000000000",                                       // path ends
         "6400000000000000",                                       // blob_lens
         "1b00000000000000",                                       // label ends
@@ -245,7 +245,7 @@ fn the_layout_is_fixed() {
     let m = unserved(&["a"], "a.c differs from HEAD");
     let want = [
         "666d6d616e696600",                                       // magic
-        "09000000",                                               // format
+        "0a000000",                                               // format
         "01000000",                                               // flags: store_docs
         "0100000000000000",                                       // num_docs
         "0100000000000000",                                       // num_bytes
@@ -257,7 +257,7 @@ fn the_layout_is_fixed() {
         "0000000000000000",                                       // bytes of corpus_root
         "0000000000000000",                                       // bytes of the served commit
         "1500000000000000",                                       // bytes of why_no_commit
-        "0100000000000000",                                       // doc_lens
+        "0100000000000000",                                       // document ends
         "0100000000000000",                                       // path ends
         "6400000000000000",                                       // blob_lens
         "1b00000000000000",                                       // label ends
@@ -292,8 +292,7 @@ fn every_truncation_is_refused() {
 enum Fate {
     /// Refused at open, with the advice to re-index.
     Open,
-    /// Opened; refused with the manifest's words by the first read of a
-    /// damaged path, and by the check of all of them.
+    /// Opened, with a path or document range that fails when read.
     Read,
     /// Reads back as a manifest that writes the same bytes.
     Whole,
@@ -313,6 +312,21 @@ fn fate(c: &[u8], what: &str) -> Fate {
         Ok(got) => got,
     };
     let files = &got.files;
+    let mut docs = Fate::Whole;
+    let mut start = 0;
+    for id in 0..files.len() {
+        let end = get(c, size_of::<OnDisk>() + 8 * id);
+        let expected = if start <= end && end <= got.num_bytes {
+            Ok(start..end)
+        } else {
+            docs = Fate::Read;
+            Err(refusal(&format!(
+                "records an invalid range for document {id}"
+            )))
+        };
+        assert_eq!(got.doc_ends.range(id), expected, "{what}");
+        start = end;
+    }
     let each: Vec<_> = (0..files.len()).map(|id| files.path(id)).collect();
     for (id, path) in each.iter().enumerate() {
         match path {
@@ -328,7 +342,7 @@ fn fate(c: &[u8], what: &str) -> Fate {
         Ok(all) => {
             assert!(each.iter().enumerate().all(|(id, p)| *p == Ok(all.get(id))));
             assert_eq!(bytes(&got), c, "{what}");
-            Fate::Whole
+            docs
         }
         Err(e) => {
             // The paths tile the text, so the text fails exactly when a
@@ -345,10 +359,8 @@ fn refusal(why: &str) -> String {
     format!("error: {AT} {why}; re-run `index`")
 }
 
-/// A changed byte is refused at open, refused where a path it damages is
-/// read, or reads back whole. A changed length or scalar reads back
-/// changed, as a changed JSON number did. Only a change of the path ends
-/// or of the path text opens and is refused when read.
+/// A changed byte is refused at open, refused on access to a damaged
+/// document or path, or reads back whole.
 #[test]
 fn every_byte_change_is_refused_or_reads_back_whole() {
     for m in [
@@ -359,7 +371,7 @@ fn every_byte_change_is_refused_or_reads_back_whole() {
     ] {
         let b = bytes(&m);
         let off = offsets(&m);
-        let ends = off.path_ends..off.path_ends + 8 * m.files.len();
+        let ends = size_of::<OnDisk>()..off.path_ends + 8 * m.files.len();
         let late = |i: usize| ends.contains(&i) || i >= off.paths;
         let mut seen = std::collections::BTreeMap::new();
         for at in 0..b.len() {
@@ -441,7 +453,7 @@ fn each_bad_header_is_refused_by_name() {
     refused(
         &c,
         &format!(
-            "is truncated: its {} byte(s) end inside its doc_lens",
+            "is truncated: its {} byte(s) end inside its document ends",
             b.len()
         ),
     );
@@ -580,6 +592,52 @@ fn an_end_out_of_order_never_grows_a_path() {
     }
 }
 
+/// An end of a document is not checked at open but for the last one, which
+/// is `num_bytes`: a damaged one fails the reads that touch it.
+#[test]
+fn document_ends_are_checked_when_read() {
+    // Documents of 1, 8, 15 and 22 bytes end at 1, 9, 24 and 46. The table
+    // starts right after the 96-byte header.
+    let m = sample(&["a.c", "b.c", "c.c", "d.c"], 1, None);
+    let mut b = bytes(&m);
+    let got = read(&b).unwrap();
+    assert_eq!(got.doc_ends.range(1), Ok(1..9));
+    assert_eq!(got.doc_ends.span(1..3), Ok(1..24));
+    assert_eq!(got.doc_ends.length(3), Ok(22));
+    // A run of documents is one span, an empty run an empty one, and a run
+    // that goes back is refused.
+    assert_eq!(got.doc_ends.span(0..2), Ok(0..9));
+    assert_eq!(got.doc_ends.span(3..3), Ok(24..24));
+    assert!(
+        got.doc_ends
+            .span(std::ops::Range { start: 2, end: 1 })
+            .is_err()
+    );
+    put(&mut b, 96 + 8, 100);
+    assert_eq!(fate(&b, "interior document end past the total"), Fate::Read);
+    let got = read(&b).unwrap();
+    assert_eq!(got.doc_ends.range(0), Ok(0..1));
+    assert_eq!(got.doc_ends.range(3), Ok(24..46));
+    for id in [1, 2] {
+        assert_eq!(
+            got.doc_ends.range(id),
+            Err(refusal(&format!(
+                "records an invalid range for document {id}"
+            )))
+        );
+    }
+    assert!(got.doc_ends.span(0..4).is_ok());
+    // A span reads its two end points only.
+    assert!(got.doc_ends.span(0..3).is_ok());
+    assert!(got.doc_ends.span(0..2).is_err());
+    assert!(got.doc_ends.range(4).is_err());
+    assert!(serde_json::to_string(&got).is_err());
+    // The last end is the total of the documents.
+    let mut b = bytes(&m);
+    put(&mut b, 96 + 24, 47);
+    refused(&b, "records documents of 47 byte(s) but 46 byte(s) in all");
+}
+
 /// A damaged path text opens. The path it damages is refused when it is
 /// read, with the manifest's words; the others read back; the check of
 /// every path refuses it with the words it had at open before.
@@ -670,7 +728,7 @@ fn a_manifest_the_layout_cannot_hold_is_not_written() {
     m.num_docs += 1;
     assert!(encode(&m, &mut Vec::new()).is_err());
     let mut m = small();
-    m.doc_lens = m.doc_lens[1..].to_vec().into();
+    m.doc_ends = EndTable::from_lengths([8, 15]).unwrap();
     assert!(encode(&m, &mut Vec::new()).is_err());
     let mut m = small();
     m.blob_lens.pop();
@@ -716,7 +774,7 @@ fn values_are_checked_as_before() {
     check(&|m| m.store_docs = true, "records a corpus_root");
     check(&|m| m.bom_bytes = m.num_bytes + 1, "BOM byte(s)");
     check(
-        &|m| m.doc_lens = m.doc_lens[..2].to_vec().into(),
+        &|m| m.doc_ends = EndTable::from_lengths([1, 8]).unwrap(),
         "per-doc tables skew (files=3 doc_lens=2)",
     );
     check(

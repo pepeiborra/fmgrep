@@ -506,7 +506,7 @@ fn corpus(
     for id in f.kept(paths, ids, &mut failed) {
         let k = copies(paths, req.filter.as_ref(), id)?;
         n += 1;
-        let len = m.doc_lens.length(id)?;
+        let len = m.doc_ends.length(id)?;
         kept = (kept.0 + k, kept.1 + len * k as u64);
         if k > 1 {
             let len = len.saturating_sub(docs.bom(id, path_of(paths, id)?)?);
@@ -631,7 +631,7 @@ fn answer_terms(
             let kept = f.kept(
                 &paths,
                 // A document whose range is damaged stays: reading it says so.
-                ids.filter(|&i| manifest.doc_lens.length(i) != Ok(0)),
+                ids.filter(|&i| manifest.doc_ends.length(i) != Ok(0)),
                 &mut failed,
             );
             let file_us = boolean::read_band(loaded.band).min_us;
@@ -644,7 +644,7 @@ fn answer_terms(
                 &readable,
                 c,
                 kept,
-                &manifest.doc_lens,
+                &manifest.doc_ends,
                 costs,
                 req.plans,
                 left_out,

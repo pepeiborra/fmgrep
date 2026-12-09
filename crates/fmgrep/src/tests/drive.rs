@@ -300,7 +300,7 @@ fn empty_docs_index_and_query_exactly() {
         assert_eq!(manifest.num_docs, 4, "store_docs={store_docs}");
         // Discovery sorts by relative path: the empties land at slots 2-3.
         assert_eq!(
-            *manifest.doc_lens,
+            lengths(&manifest.doc_ends),
             [19, 12, 0, 0],
             "store_docs={store_docs}"
         );
@@ -380,7 +380,7 @@ fn old_format_manifest_is_refused() {
     let err = query_it_err(tmp.path(), false, &["printk"]);
     assert!(
         err.contains("unsupported manifest format 1 in")
-            && err.contains("manifest.json (want 9); re-run `index`"),
+            && err.contains("manifest.json (want 10); re-run `index`"),
         "got: {err}"
     );
 }

@@ -47,9 +47,8 @@ pub fn status(
     m: &Manifest,
 ) -> Result<(), String> {
     if let Some(report) = json {
-        // Every path is printed, and the encoding checks the path text
-        // once. The paths are the only part of a manifest whose encoding
-        // can fail: a damaged one is refused in the manifest's words.
+        // The encoding checks every path and every document end: a damaged
+        // one is refused in the manifest's words.
         let json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
         return line(out, &json);
     }
@@ -109,7 +108,7 @@ fn matches(n: u64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{Commit, FileTable, MANIFEST_FORMAT, damaged};
+    use crate::manifest::{Commit, EndTable, FileTable, MANIFEST_FORMAT, damaged};
 
     fn manifest(files: FileTable) -> Manifest {
         Manifest {
@@ -121,7 +120,7 @@ mod tests {
             index_size_bytes: 0,
             build_time_us: 0,
             index_started_ns: 0,
-            doc_lens: std::iter::repeat_n(0, files.len()).collect(),
+            doc_ends: EndTable::from_lengths(std::iter::repeat_n(0, files.len())).unwrap(),
             files,
             blobs: vec![],
             blob_lens: vec![],
@@ -172,7 +171,7 @@ mod tests {
             index_started_ns: 5,
             files: ["a.c"].into_iter().collect(),
             blobs: vec!["shard-00000000-00000001.bin".into()],
-            doc_lens: vec![3].into(),
+            doc_ends: EndTable::from_lengths([3]).unwrap(),
             blob_lens: vec![11],
             corpus_root: None,
             commit: Some(Commit {

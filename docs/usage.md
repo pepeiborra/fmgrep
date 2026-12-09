@@ -185,7 +185,7 @@ index holds, and what changed since it was built.
 ```console
 $ fmgrep status
 a search here uses the local index /home/me/ghc/.fmgrep
-format: 9
+format: 10
 store_docs: false
 num_docs: 26787
 num_bytes: 88781005

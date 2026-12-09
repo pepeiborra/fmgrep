@@ -135,6 +135,11 @@ pub(crate) fn index_it(folder: &Path, output: &Path, store_docs: bool) -> IndexS
     }
 }
 
+/// The byte length of each document of `ends`.
+pub(crate) fn lengths(ends: &crate::manifest::EndTable) -> Vec<u64> {
+    (0..ends.len()).map(|id| ends.length(id).unwrap()).collect()
+}
+
 pub(crate) fn slice(bytes: &[u8], lens: &[u64]) -> Vec<Vec<u8>> {
     let offsets = shard_offsets(lens).unwrap();
     (0..lens.len())
@@ -147,7 +152,7 @@ pub(crate) fn slice(bytes: &[u8], lens: &[u64]) -> Vec<Vec<u8>> {
 pub(crate) fn read_back(dir: &Path) -> (Manifest, Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let manifest = read_manifest(dir).unwrap();
     let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
-    let docs = slice(&read(DOCS_SHARD), &manifest.doc_lens);
+    let docs = slice(&read(DOCS_SHARD), &lengths(&manifest.doc_ends));
     let blobs = slice(&read(BLOBS_SHARD), &manifest.blob_lens);
     (manifest, docs, blobs)
 }

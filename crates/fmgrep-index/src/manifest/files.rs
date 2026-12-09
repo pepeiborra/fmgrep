@@ -34,100 +34,6 @@ impl Deref for Store {
     }
 }
 
-/// `doc_lens`: the manifest's table read in place where this host can read
-/// its words as `u64` (little-endian, 8-aligned), else a copy.
-#[derive(Clone)]
-pub struct Lens(LensOf);
-
-#[derive(Clone)]
-enum LensOf {
-    Owned(Vec<u64>),
-    /// `len` words at `at` in `store`.
-    Viewed {
-        store: Store,
-        at: usize,
-        len: usize,
-    },
-}
-
-impl Lens {
-    /// The `words` at `at` in `store`.
-    pub(super) fn of(store: &Store, at: usize, words: &[U64]) -> Self {
-        let len = words.len();
-        let viewed = cfg!(target_endian = "little")
-            && store
-                .get(at..)
-                .is_some_and(|b| <[u64]>::ref_from_prefix_with_elems(b, len).is_ok());
-        Self(match viewed {
-            true => LensOf::Viewed {
-                store: store.clone(),
-                at,
-                len,
-            },
-            false => LensOf::Owned(words.iter().map(|w| w.get()).collect()),
-        })
-    }
-}
-
-impl Lens {
-    /// The length of document `id`; an error past the last.
-    pub fn length(&self, id: usize) -> Result<u64, String> {
-        self.get(id).copied().ok_or_else(|| {
-            format!(
-                "error: doc id {id} out of range for index with {} doc(s)",
-                self.len()
-            )
-        })
-    }
-}
-
-impl Deref for Lens {
-    type Target = [u64];
-
-    fn deref(&self) -> &[u64] {
-        match &self.0 {
-            LensOf::Owned(lens) => lens,
-            LensOf::Viewed { store, at, len } => store
-                .get(*at..)
-                .and_then(|b| <[u64]>::ref_from_prefix_with_elems(b, *len).ok())
-                .map_or(&[], |(lens, _)| lens),
-        }
-    }
-}
-
-impl From<Vec<u64>> for Lens {
-    fn from(lens: Vec<u64>) -> Self {
-        Self(LensOf::Owned(lens))
-    }
-}
-
-impl FromIterator<u64> for Lens {
-    fn from_iter<I: IntoIterator<Item = u64>>(lens: I) -> Self {
-        Vec::from_iter(lens).into()
-    }
-}
-
-impl PartialEq for Lens {
-    fn eq(&self, other: &Self) -> bool {
-        **self == **other
-    }
-}
-
-impl Eq for Lens {}
-
-impl fmt::Debug for Lens {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        (**self).fmt(f)
-    }
-}
-
-/// A JSON list of numbers, as a `Vec<u64>` would be.
-impl Serialize for Lens {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        (**self).serialize(s)
-    }
-}
-
 /// The ends of consecutive byte ranges: range `i` runs from the end of
 /// range `i - 1` (0 for the first) to its own end. The words are read where
 /// they lie in the manifest's bytes. Nothing is checked when the table is
@@ -139,14 +45,20 @@ pub struct EndTable {
     /// Where the `len` ends start in `store`: little-endian u64 words.
     at: usize,
     len: usize,
-    /// What a range holds, for a refusal: "path".
+    /// What a range holds, for a refusal: "path" or "document".
     what: &'static str,
     /// The manifest, named in a refusal.
     origin: Arc<Path>,
 }
 
 impl EndTable {
-    fn new(store: Store, at: usize, len: usize, what: &'static str, origin: &Path) -> Self {
+    pub(super) fn new(
+        store: Store,
+        at: usize,
+        len: usize,
+        what: &'static str,
+        origin: &Path,
+    ) -> Self {
         Self {
             store,
             at,
@@ -162,18 +74,72 @@ impl EndTable {
         <[U64]>::ref_from_prefix_with_elems(ends, self.len).map_or(&[], |(ends, _)| ends)
     }
 
+    /// The table of documents of the given lengths, as the index writes
+    /// them: the sums are checked, so a table never wraps past [`u64::MAX`].
+    pub fn from_lengths(lens: impl IntoIterator<Item = u64>) -> Result<Self, String> {
+        let (mut bytes, mut end) = (Vec::new(), 0u64);
+        for len in lens {
+            end = end.checked_add(len).ok_or_else(|| {
+                "error: document lengths sum past u64::MAX; refusing a skewed index".to_string()
+            })?;
+            bytes.extend_from_slice(U64::new(end).as_bytes());
+        }
+        let len = bytes.len() / 8;
+        let origin = Path::new(super::MANIFEST_BIN);
+        Ok(Self::new(Store::new(bytes), 0, len, "document", origin))
+    }
+
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// The byte range of range `id`: `None` unless it lies between the end
-    /// of the one before and the last end.
-    fn bounds(&self, id: usize) -> Option<Range<usize>> {
+    /// The end of the last range, 0 for none: the whole they cut up. In
+    /// O(1), whatever the table holds.
+    pub fn last(&self) -> u64 {
+        self.words().last().map_or(0, |end| end.get())
+    }
+
+    /// The ends, as the manifest writes them.
+    pub(super) fn ends(&self) -> impl Iterator<Item = u64> + '_ {
+        self.words().iter().map(|end| end.get())
+    }
+
+    /// The bytes that ranges `ids` cover together: `None` unless the end
+    /// before the first is at most the end of the last, which is at most
+    /// the last end of the table.
+    fn bounds(&self, ids: Range<usize>) -> Option<Range<u64>> {
         let ends = self.words();
-        let hi = ends.get(id)?.get();
-        let lo = id.checked_sub(1).map_or(0, |prev| ends[prev].get());
-        let last = ends.last()?.get();
-        (lo <= hi && hi <= last).then_some(usize::try_from(lo).ok()?..usize::try_from(hi).ok()?)
+        let at = |i: usize| match i.checked_sub(1) {
+            None => Some(0),
+            Some(prev) => ends.get(prev).map(|end| end.get()),
+        };
+        let (lo, hi) = (at(ids.start)?, at(ids.end)?);
+        (ids.start <= ids.end && lo <= hi && hi <= self.last()).then_some(lo..hi)
+    }
+
+    /// The bytes that documents `ids` cover together, as one range, in
+    /// O(1); an error names the manifest when one lies outside the table.
+    pub fn span(&self, ids: Range<usize>) -> Result<Range<u64>, String> {
+        self.bounds(ids.clone()).ok_or_else(|| match ids.len() {
+            1 => self.invalid(ids.start),
+            _ => self.refusal(&format!(
+                "records an invalid range for {}s {} to {}",
+                self.what,
+                ids.start,
+                ids.end.saturating_sub(1)
+            )),
+        })
+    }
+
+    /// The bytes of range `id`.
+    pub fn range(&self, id: usize) -> Result<Range<u64>, String> {
+        self.span(id..id.saturating_add(1))
+    }
+
+    /// The length of range `id`.
+    pub fn length(&self, id: usize) -> Result<u64, String> {
+        self.range(id).map(|r| r.end - r.start)
     }
 
     fn refusal(&self, why: &str) -> String {
@@ -183,6 +149,45 @@ impl EndTable {
     /// The refusal of the range `id`.
     fn invalid(&self, id: usize) -> String {
         self.refusal(&format!("records an invalid range for {} {id}", self.what))
+    }
+}
+
+impl Default for EndTable {
+    fn default() -> Self {
+        let origin = Path::new(super::MANIFEST_BIN);
+        Self::new(Store::new(Vec::<u8>::new()), 0, 0, "document", origin)
+    }
+}
+
+/// Equal when they hold the same ends.
+impl PartialEq for EndTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.words() == other.words()
+    }
+}
+
+impl Eq for EndTable {}
+
+impl fmt::Debug for EndTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.words()
+            .iter()
+            .map(|end| end.get())
+            .collect::<Vec<_>>()
+            .fmt(f)
+    }
+}
+
+/// The lengths of the ranges as a JSON list of numbers, which is what
+/// `status --json` prints; a damaged end fails the encoding.
+impl Serialize for EndTable {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(
+            (0..self.len)
+                .map(|id| self.length(id))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(serde::ser::Error::custom)?,
+        )
     }
 }
 
@@ -227,16 +232,17 @@ impl FileTable {
     }
 
     /// The bytes of path `id`, unchecked; `None` past the last path, and
-    /// for a path whose range is not between its neighbours' ends.
+    /// for a path whose range is not between its neighbours' ends. An end
+    /// out of order also grows the path next to it, which would read as the
+    /// bytes of both, so the ends around the range must ascend too.
     pub fn raw(&self, id: usize) -> Option<&[u8]> {
-        let range = self.ends.bounds(id)?;
-        // An end out of order also grows the path next to it, so the ends
-        // around the range must ascend too.
+        let range = self.ends.bounds(id..id.checked_add(1)?)?;
         let ends = self.ends.words();
         let before = id.checked_sub(2).map_or(0, |i| ends[i].get());
-        let after = ends.get(id + 1).map_or(range.end as u64, |end| end.get());
-        (before <= range.start as u64 && range.end as u64 <= after).then_some(())?;
-        self.text().get(range)
+        let after = ends.get(id + 1).map_or(range.end, |end| end.get());
+        (before <= range.start && range.end <= after).then_some(())?;
+        self.text()
+            .get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
     }
 
     /// Path `id`, checked; `None` past the last path. A path that is not
@@ -482,6 +488,15 @@ impl Serialize for FileTable {
         let checked = self.checked().map_err(serde::ser::Error::custom)?;
         s.collect_seq(checked.iter())
     }
+}
+
+/// The document ends `ends`, as a manifest at `idx/manifest.bin` whose
+/// table is damaged would give them.
+#[cfg(any(test, feature = "test-support"))]
+pub fn damaged_ends(ends: &[u64]) -> EndTable {
+    let bytes: Vec<u8> = ends.iter().flat_map(|e| e.to_le_bytes()).collect();
+    let at = Path::new("idx/manifest.bin");
+    EndTable::new(Store::new(bytes), 0, ends.len(), "document", at)
 }
 
 /// The table of `text` cut at ascending `ends`, as a manifest at

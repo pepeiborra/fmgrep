@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::Stamp;
 use crate::diagnostic::Diagnostic;
-use crate::manifest::{Checked, FileTable, Lens};
+use crate::manifest::{Checked, EndTable, FileTable};
 
 mod added;
 mod journal;
@@ -236,7 +236,7 @@ impl Known {
 
     /// Stat `id` against its stamp, an ignored doc only if `force`: why it
     /// is gone, if it is.
-    fn stat(&self, id: usize, files: Checked<'_>, lens: &Lens, force: bool) -> Option<String> {
+    fn stat(&self, id: usize, files: Checked<'_>, lens: &EndTable, force: bool) -> Option<String> {
         let (kind, why) = match std::fs::metadata(self.root.join(&files[id])) {
             // A damaged range stamps nothing: the doc is stale, and read whole.
             Ok(meta)
@@ -282,7 +282,7 @@ impl Known {
         &self,
         ids: &[usize],
         files: Checked<'_>,
-        lens: &Lens,
+        lens: &EndTable,
         force: bool,
         out: &mut Vec<Diagnostic>,
     ) {
@@ -306,7 +306,13 @@ impl Known {
         }
     }
 
-    fn stat_all(&self, files: Checked<'_>, lens: &Lens, force: bool, out: &mut Vec<Diagnostic>) {
+    fn stat_all(
+        &self,
+        files: Checked<'_>,
+        lens: &EndTable,
+        force: bool,
+        out: &mut Vec<Diagnostic>,
+    ) {
         let ids: Vec<usize> = (0..self.state.len()).collect();
         self.stat_ids(&ids, files, lens, force, out);
     }
@@ -330,7 +336,7 @@ impl Known {
         recorded: &Arc<Recorded>,
         paths: &[String],
         files: Checked<'_>,
-        lens: &Lens,
+        lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
     ) -> Result<usize, ()> {
         let root = &self.root;
@@ -445,7 +451,7 @@ impl Known {
         &self,
         scopes: Vec<String>,
         files: Checked<'_>,
-        lens: &Lens,
+        lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
     ) {
         let root = &self.root;
@@ -635,7 +641,7 @@ impl Files {
     pub fn replay(
         &self,
         files: Checked<'_>,
-        lens: &Lens,
+        lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
     ) -> Learned {
         let Some(index) = &self.index else {
@@ -706,7 +712,12 @@ impl Files {
     /// every file as a new load would. On stderr, why every file was
     /// checked, each time the reason changes, and a note once watchman
     /// answers again. Whether it re-checked.
-    pub fn recheck(&self, files: Checked<'_>, lens: &Lens, left_out: &mut Vec<Diagnostic>) -> bool {
+    pub fn recheck(
+        &self,
+        files: Checked<'_>,
+        lens: &EndTable,
+        left_out: &mut Vec<Diagnostic>,
+    ) -> bool {
         if self.index.is_none() || !self.known.each_query {
             return false;
         }
@@ -738,7 +749,7 @@ impl Files {
         root: &Path,
         recorded: &Arc<Recorded>,
         files: Checked<'_>,
-        lens: &Lens,
+        lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
     ) -> Option<String> {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
@@ -767,7 +778,7 @@ impl Files {
 
     /// What a new load finds: every doc statted, ignored ones too, then
     /// discovery, which marks again what the rules skip.
-    fn check_all(&self, files: Checked<'_>, lens: &Lens, left_out: &mut Vec<Diagnostic>) {
+    fn check_all(&self, files: Checked<'_>, lens: &EndTable, left_out: &mut Vec<Diagnostic>) {
         self.known.stat_all(files, lens, true, left_out);
         self.discover(files, lens, left_out);
     }
@@ -841,7 +852,7 @@ impl Files {
     }
 
     /// Stat every doc; each newly gone one adds an entry, in doc order.
-    pub fn stat_all(&self, files: Checked<'_>, lens: &Lens, left_out: &mut Vec<Diagnostic>) {
+    pub fn stat_all(&self, files: Checked<'_>, lens: &EndTable, left_out: &mut Vec<Diagnostic>) {
         let _span = tracing::info_span!("stat").entered();
         self.known.stat_all(files, lens, false, left_out);
     }
@@ -1033,7 +1044,7 @@ mod tests {
         pub(super) path: PathBuf,
         index: PathBuf,
         pub(super) files: FileTable,
-        pub(super) lens: Lens,
+        pub(super) lens: EndTable,
     }
 
     impl Fix {
@@ -1057,7 +1068,7 @@ mod tests {
             path,
             index: dir.to_path_buf(),
             files,
-            lens: Lens::from_iter(docs.iter().map(|d| d.len() as u64)),
+            lens: EndTable::from_lengths(docs.iter().map(|d| d.len() as u64)).unwrap(),
         }
     }
 
@@ -1195,7 +1206,7 @@ mod tests {
             path,
             index: dir.to_path_buf(),
             files: docs.iter().map(|d| d.to_string()).collect(),
-            lens: Lens::from_iter(vec![2; docs.len()]),
+            lens: EndTable::from_lengths(vec![2; docs.len()]).unwrap(),
         }
     }
 

@@ -355,7 +355,7 @@ pub struct Walked<'a> {
     pub located_us: &'a [Option<f64>],
     /// µs per located row: the index's measured cost, or its default.
     pub row_us: f64,
-    pub doc_lens: &'a crate::manifest::Lens,
+    pub doc_ends: &'a crate::manifest::EndTable,
 }
 
 /// A read sample: µs per document, and the share of the documents that
@@ -400,7 +400,7 @@ pub fn decide(
 ) {
     let mut sampled = None;
     // A damaged range sizes as nothing here: reading the document says so.
-    let size = |d: usize| walked.doc_lens.length(d).unwrap_or_default() as f64;
+    let size = |d: usize| walked.doc_ends.length(d).unwrap_or_default() as f64;
     let large = |d: usize| size(d) * BYTE_NS / 1000.0 > band.max_us;
     for g in std::mem::take(&mut plan.groups) {
         let a = stage1[g.reference].expect("a reference is probed before its candidates");
