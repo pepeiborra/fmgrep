@@ -34,11 +34,16 @@ empty is the default, and any other value that does not parse is an error.
 A search asks watchman what changed when the tree holds
 50,000 files or more, starting the daemon and adding the watch when they
 are missing, and says on stderr when watchman cannot answer; watchman's
-own `WATCHMAN_SOCK` names its socket. To keep fmgrep from watchman, set
-`WATCHMAN_SOCK` to a path where no daemon listens: fmgrep then starts no
-daemon, asks for no watch, uses no record of an earlier search and checks
-every file. `fmgrep serve` then refuses to start, unless given
-`--no-watch`. See [index-format.md](index-format.md#watchman).
+own `WATCHMAN_SOCK` names its socket. In a git checkout searching
+through a server, watchman's change queries leave out paths below
+directories ignored by the checkout's ignore files (`out/`, `target/`;
+up to 64 terms, and none when a `!` negation appears in an ignore
+file that is read) while still reporting the ignore files themselves.
+To keep fmgrep from watchman, set `WATCHMAN_SOCK` to a path where no
+daemon listens: fmgrep then starts no daemon, asks for no watch, uses no
+record of an earlier search and checks every file. `fmgrep serve` then
+refuses to start, unless given `--no-watch`. See
+[index-format.md](index-format.md#watchman).
 
 ## Logging queries
 
