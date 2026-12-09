@@ -288,7 +288,7 @@ impl Known {
     ) -> Result<(), String> {
         let root = &self.root;
         let changed = recorded.changes(root, &|rel| self.excluded(root, rel))?;
-        let moved = recorded.ignore_scopes(root, &changed)?;
+        let moved = recorded.ignore_scopes(root, &changed, None)?;
         let scopes = self.apply_ignores(moved, left_out);
         let prune = Arc::clone(recorded);
         let walked =

@@ -265,10 +265,11 @@ pub fn stamp(path: &Path) -> Option<Stamp> {
 
 /// `dir`'s ignore files, each stamped.
 pub fn ignore_files(dir: &Path) -> impl Iterator<Item = (&'static str, Option<Stamp>)> + '_ {
-    IGNORE_FILES
-        .into_iter()
-        .chain([GIT_EXCLUDE])
-        .map(|name| (name, stamp(&dir.join(name))))
+    ignore_names().map(|name| (name, stamp(&dir.join(name))))
+}
+
+pub(crate) fn ignore_names() -> impl Iterator<Item = &'static str> {
+    IGNORE_FILES.into_iter().chain([GIT_EXCLUDE])
 }
 
 /// `rel/name`, `name` alone at the root.
@@ -586,6 +587,9 @@ fn walk_within(
     prune: impl Fn(&str) -> bool + Send + Sync + 'static,
     limit: usize,
 ) -> Option<Walked> {
+    if dirs.is_empty() {
+        return Some(Walked::default());
+    }
     // The walker never filters its roots.
     let mut matcher = rules(root);
     let mut seeds = dirs.into_iter().filter(|dir| {

@@ -104,7 +104,7 @@ pub fn run_index(req: &IndexRequest<'_>) -> Result<IndexSummary, String> {
         let (blobs, blob_lens) = finish_sink(sink)?;
         if !req.store_docs {
             write_stamps(output, &docs.mtimes, &docs.file_lens)?;
-            write_walk(output, &docs.walk, started)?;
+            write_walk(output, req.folder, &docs.walk, started)?;
         }
         let commit = before
             .map(|b| served::after(b, req.folder, output, &docs.paths, &docs.lens, &docs.walk));

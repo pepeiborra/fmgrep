@@ -426,15 +426,21 @@ statted, and a reported directory and the parent of any other reported
 path are listed again one level (a recorded subdirectory whose stamp
 moved is listed in turn, a new one is walked). A reported directory that
 the index did not record, or a path under one, makes the search walk the
-topmost such directory in full, with the ignore files in it. The ignore
-files are checked as the stat pass checks them.
+topmost such directory in full, with the ignore files in it. Of the
+ignore files in `ignores.stamps` the search stats those outside the tree,
+those in its root, every `.git/info/exclude`, the symlinks and the racy
+ones, which watchman does not report or which never match, and the others when
+watchman reports them or the baseline names them. When watchman reports
+nothing and the baseline is empty, that is all the search stats: it reads no
+directory stamp and no path of the manifest.
 
 After it answers, a search saves its token and what differs now as the new
 baseline: the stale and gone files, each added file, or its topmost
 directory the index did not record, and each ignore file the index did not
-record, so that later searches walk its directory again and print the
-warning above. The write is a rename, so two searches at once leave one
-whole record.
+record, and each recorded ignore file that was edited or deleted since the
+index, until it is put back (its size and mtime equal the recorded ones), so
+that later searches walk its directory again and print the warning above.
+The write is a rename, so two searches at once leave one whole record.
 
 Without `--no-watch`, `serve` reads the record once, at its start, as a
 search does, whatever the size of the tree. Before each query it takes
@@ -635,6 +641,13 @@ sentinel and the 2 s rule are those of `dirs.stamps`. An ignore file
 stamped within 2 s of the index start has its directory walked again at
 every load, but is not counted as changed: no warning, and `status` does
 not list it.
+
+Two runs of rows, each ascending by path: first the rows that a search
+checks whether or not watchman reports them (those outside the tree, in its
+root, every `.git/info/exclude`, the symlinks, a global excludes file given as a
+relative path (`conf/ignore`) and the racy ones), then the other ignore
+files in the tree, which a search that asks watchman checks when it is
+told they changed.
 
 ## docs.shard
 

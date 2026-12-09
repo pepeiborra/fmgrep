@@ -42,7 +42,13 @@ fn walk_record_round_trips_and_racy_or_unstatted_dirs_never_match() {
         ],
         skipped: Vec::new(),
     };
-    write_walk(tmp.path(), &walk, UNIX_EPOCH + Duration::from_secs(10_000)).unwrap();
+    write_walk(
+        tmp.path(),
+        tmp.path(),
+        &walk,
+        UNIX_EPOCH + Duration::from_secs(10_000),
+    )
+    .unwrap();
     let recorded = Recorded::open(tmp.path()).unwrap().expect("written");
     let dirs = [
         ("", at(1000)),
@@ -249,6 +255,18 @@ fn dirs_out_of_order_are_refused_by_changes() {
     assert!(recorded.changes(tmp.path(), &|_| false).is_ok());
 }
 
+/// A global excludes file given as a relative path with a slash is outside
+/// every directory's rules: watchman never reports it as one, so it is
+/// checked at every load, as 0.2.0 stat'ed every row.
+#[test]
+fn a_relative_excludes_file_with_a_slash_is_always_checked() {
+    let root = Path::new("/nonexistent/root");
+    assert!(always(root, "conf/ignore", at(1)));
+    assert!(always(root, "ignore", at(1)));
+    assert!(!always(root, "a/.ignore", at(1)));
+    assert!(!always(root, "a/b/.gitignore", at(1)));
+}
+
 /// A count that leaves an always-checked row out of the run is refused: a
 /// replay checks only the rows of the run and those watchman reports, so an
 /// ignore file outside the tree would never be looked at again.
@@ -322,7 +340,7 @@ fn recorded_tree(tmp: &Path, files: &[&str]) -> (PathBuf, Recorded) {
     }
     crate::tests::support::backdate(&tmp.join("outer"));
     let walk = crate::for_each_index_doc(&root, None, |_, _, _, _| Ok(())).unwrap();
-    write_walk(tmp, &walk, std::time::SystemTime::now()).unwrap();
+    write_walk(tmp, &root, &walk, std::time::SystemTime::now()).unwrap();
     (root, Recorded::open(tmp).unwrap().unwrap())
 }
 
@@ -339,7 +357,7 @@ fn ignore_scopes_name_the_dir_of_a_moved_row_and_the_root_above_it() {
     ];
     let (root, recorded) = recorded_tree(tmp.path(), &files);
     let scopes = || {
-        let got = recorded.ignore_scopes(&root, &[]).unwrap();
+        let got = recorded.ignore_scopes(&root, &[], None).unwrap();
         (got.scopes, got.moved)
     };
     let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -417,7 +435,7 @@ fn a_new_ignore_file_in_a_changed_dir_is_a_scope() {
     std::fs::write(root.join("e/g.c"), b"x\n").unwrap();
     let changed = recorded.changes(&root, &|_| false).unwrap();
     assert_eq!(changed, [root.join("c"), root.join("e")]);
-    let got = recorded.ignore_scopes(&root, &changed).unwrap();
+    let got = recorded.ignore_scopes(&root, &changed, None).unwrap();
     assert_eq!(
         (got.scopes, got.found, got.moved),
         (
@@ -426,6 +444,6 @@ fn a_new_ignore_file_in_a_changed_dir_is_a_scope() {
             vec![]
         )
     );
-    let none = recorded.ignore_scopes(&root, &[]).unwrap();
+    let none = recorded.ignore_scopes(&root, &[], None).unwrap();
     assert!(none.scopes.is_empty(), "only a changed dir is checked");
 }
