@@ -97,7 +97,7 @@ pub struct WalkNotes {
 }
 
 /// The ignore files a directory may hold, besides [`GIT_EXCLUDE`].
-const IGNORE_FILES: [&str; 3] = [".gitignore", ".ignore", ".rgignore"];
+pub use fmgrep_watchman::prune::IGNORE_FILES;
 const GIT_EXCLUDE: &str = ".git/info/exclude";
 
 /// rg's default walk: ignore files honoured, hidden names and symlinks skipped.
@@ -120,13 +120,62 @@ pub fn own_rules(root: &Path) -> ignore::IncrementalIgnore {
     builder.build_matchers().remove(0)
 }
 
+/// Watchman glob terms for the ignore rules of the checkout at `top`, or
+/// `None` when pruning is off; see [`fmgrep_watchman::prune::collect`]. Of the
+/// root-relative ignore files `names`, only those in a directory that
+/// ripgrep's walk enters are read: the rules decide, so an ignore file inside
+/// an ignored directory (`out/.gitignore` under `out/`) is not. Every other
+/// file is read, and one that cannot be read leaves no terms.
+pub fn prune_terms(
+    top: &Path,
+    names: &[String],
+    exclude: Option<&str>,
+    global_excludes: Option<&Path>,
+) -> Option<Vec<String>> {
+    let kept = reachable_ignore_files(top, names, global_excludes);
+    fmgrep_watchman::prune::collect(top, &kept, exclude, global_excludes)
+}
+
+/// The ignore files among `names` that the walk of `top` may read. The
+/// walk is rg's, but for the ignore files above `top` (the client refuses
+/// them before it gets here) and the global excludes file, which is `global_excludes`
+/// and nothing else; a hidden directory that no rule ignores is entered.
+fn reachable_ignore_files(
+    top: &Path,
+    names: &[String],
+    global_excludes: Option<&Path>,
+) -> Vec<String> {
+    let mut builder = builder(top);
+    builder
+        .current_dir(top)
+        .hidden(false)
+        .parents(false)
+        .git_global(false);
+    if let Some(global) = global_excludes {
+        // A missing file adds no rule; collect fails closed on any other error.
+        let _ = builder.add_ignore(global);
+    }
+    let mut rules = builder.build_matchers().remove(0);
+    let mut kept = Vec::new();
+    for name in names {
+        let (dir, base) = name.rsplit_once('/').unwrap_or(("", name));
+        let listed = fmgrep_watchman::prune::ignore_file_basename(base).is_some()
+            && !name.starts_with(".git/")
+            && !name.contains("/.git/");
+        if listed && (dir.is_empty() || !rules.matched(dir, true).is_ignore()) {
+            kept.push(name.clone());
+        }
+    }
+    kept
+}
+
 /// The directory whose rules ignore file `rel` changes, if it is one.
 pub fn ignore_file_dir(rel: &str) -> Option<&str> {
     if let Some(dir) = rel.strip_suffix(GIT_EXCLUDE) {
         return (dir.is_empty() || dir.ends_with('/')).then(|| dir.trim_end_matches('/'));
     }
     let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-    IGNORE_FILES.contains(&name).then_some(dir)
+    fmgrep_watchman::prune::ignore_file_basename(name).map(|_| dir)
 }
 
 /// `path`'s stamp, symlinks followed; `None` when absent.
@@ -1315,5 +1364,263 @@ mod tests {
         let (reads, held) = crate::tests::support::held_at_most(|| rg_reads_in(dir));
         assert_eq!(reads, Ok(false));
         assert!(held < 1 << 20, "held {held} bytes");
+    }
+
+    fn wild(term: &[&str], path: &[&str]) -> bool {
+        fn name(p: &[u8], n: &[u8]) -> bool {
+            match (p.first(), n.first()) {
+                (None, None) => true,
+                (Some(b'*'), _) => name(&p[1..], n) || (!n.is_empty() && name(p, &n[1..])),
+                (Some(b'?'), Some(_)) => name(&p[1..], &n[1..]),
+                (Some(a), Some(b)) => a == b && name(&p[1..], &n[1..]),
+                _ => false,
+            }
+        }
+        match term.split_first() {
+            None => path.is_empty(),
+            Some((&"**", [])) => !path.is_empty(),
+            Some((&"**", rest)) => (0..=path.len()).any(|i| wild(rest, &path[i..])),
+            Some((t, r)) => path
+                .split_first()
+                .is_some_and(|(n, m)| name(t.as_bytes(), n.as_bytes()) && wild(r, m)),
+        }
+    }
+
+    #[test]
+    fn what_a_term_hides_is_ignored_by_the_walk() {
+        let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: usize| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as usize % n
+        };
+        let names = [
+            "a", "b", "ab", "bb", "out", ".x", "*", "a*", "*b", "?", "a?", "**", "o*t",
+        ];
+        let plain = ["a", "b", "ab", "bb", "out", ".x", "a.o"];
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("rules");
+        let mut checked = 0;
+        for _ in 0..4000 {
+            let dir = ["", "a", "a/b"][next(3)];
+            let parts: Vec<_> = (0..1 + next(3)).map(|_| names[next(13)]).collect();
+            let (a, b) = (["", "/"][next(2)], ["", "/"][next(2)]);
+            let line = format!("{a}{}{b}", parts.join("/"));
+            let l = line.as_bytes();
+            let text = match next(6) {
+                0 => [l, b"\n"].concat(),
+                1 => ["\u{feff}".as_bytes(), l, b"\n"].concat(),
+                2 => ["\u{feff}\u{feff}".as_bytes(), l].concat(),
+                3 => [b"\xff\n", l, b"\n"].concat(),
+                4 => [l, b"\n\xff\n!a\nout/\n"].concat(),
+                _ => [b"b\n", l, b"\r\n\xC3"].concat(),
+            };
+            let Some(terms) = fmgrep_watchman::prune::translate([(dir, &*text)]) else {
+                continue;
+            };
+            std::fs::write(&file, &text).unwrap();
+            let base = Path::new("/r").join(dir);
+            let mut b = ignore::gitignore::GitignoreBuilder::new(&base);
+            let _ = b.add(&file);
+            let rules = b.build().unwrap();
+            let prefix: Vec<_> = dir.split('/').filter(|d| !d.is_empty()).collect();
+            for _ in 0..40 {
+                let path: Vec<_> = (0..1 + next(4)).map(|_| plain[next(7)]).collect();
+                let full: Vec<_> = prefix.iter().chain(&path).copied().collect();
+                for t in &terms {
+                    if wild(&t.split('/').collect::<Vec<_>>(), &full) {
+                        checked += 1;
+                        let p = base.join(path.join("/"));
+                        assert!(rules.matched_path_or_any_parents(p, false).is_ignore());
+                    }
+                }
+            }
+        }
+        assert!(checked > 500, "{checked}");
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+
+    /// A checkout from `path=text|path=text` (`;` in a text is a line break),
+    /// and the paths of its ignore files.
+    fn layout(spec: &str) -> (tempfile::TempDir, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        let mut names = Vec::new();
+        for file in spec.split('|') {
+            let (path, text) = file.split_once('=').unwrap();
+            let full = tmp.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text.replace(';', "\n") + "\n").unwrap();
+            if fmgrep_watchman::prune::ignore_file_basename(path.rsplit('/').next().unwrap())
+                .is_some()
+            {
+                names.push(path.to_owned());
+            }
+        }
+        (tmp, names)
+    }
+
+    fn terms_of(tmp: &tempfile::TempDir, names: &[String]) -> Option<Vec<String>> {
+        let exclude = tmp.path().join(".git/info/exclude").display().to_string();
+        prune_terms(tmp.path(), names, Some(&exclude), None)
+    }
+
+    /// What the comparison with the walk below cannot show: the terms.
+    #[test]
+    fn terms_of_rules_that_name_a_directory_to_skip() {
+        let cases: &[(&str, Option<&str>)] = &[
+            // A glob rule hides its directory from the walk as well.
+            (
+                ".gitignore=bazel-*/|bazel-out/.gitignore=!k",
+                Some("**/bazel-*/**"),
+            ),
+            (".gitignore=a/b/|a/b/.gitignore=!k", Some("a/b/**")),
+            // a/b/ is anchored at the root: x/a/b is entered, its file is read.
+            (".gitignore=a/b/|x/a/b/.gitignore=!k", None),
+            // A hidden directory that no rule ignores is entered.
+            (".gitignore=out/|.github/.gitignore=!out/", None),
+            // out/** leaves out/.gitignore in force, and `!sub/` enters out/sub.
+            (
+                ".gitignore=out/**|out/.gitignore=!sub/|out/sub/.gitignore=x/",
+                None,
+            ),
+        ];
+        for (spec, want) in cases {
+            let (tmp, names) = layout(spec);
+            let terms = terms_of(&tmp, &names).map(|t| t.join(","));
+            assert_eq!(terms.as_deref(), *want, "{spec}");
+        }
+    }
+
+    #[test]
+    fn case_variants_are_read_when_the_walk_can_open_the_canonical_name() {
+        let (tmp, names) =
+            layout(".gitignore=out/**|out/.Ignore=!keep/;!keep/**|out/keep/a=needle");
+        let aliases = tmp.path().join("out/.ignore").exists();
+        let want = if aliases {
+            None
+        } else {
+            Some(vec!["out/**".to_owned()])
+        };
+        assert_eq!(terms_of(&tmp, &names), want);
+        let folds = fmgrep_watchman::prune::FOLDS_CASE;
+        assert_eq!(ignore_file_dir("out/.Ignore"), folds.then_some("out"));
+        assert_eq!(ignore_file_dir(".Gitignore"), folds.then_some(""));
+        assert_eq!(ignore_file_dir("out/.ignore"), Some("out"));
+        assert_eq!(
+            walked(tmp.path()).0.iter().any(|p| p == "out/keep/a"),
+            aliases
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_ignore_file_leaves_no_terms_unless_the_walk_skips_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (rule, want) in [("out/", None), ("pkg/", Some("**/pkg/**"))] {
+            let (tmp, names) = layout(&format!(".gitignore={rule}|pkg/.gitignore=gen/"));
+            let file = tmp.path().join("pkg/.gitignore");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o0)).unwrap();
+            if std::fs::read(&file).is_ok() {
+                return; // root reads it anyway
+            }
+            let terms = terms_of(&tmp, &names).map(|t| t.join(","));
+            assert_eq!(terms.as_deref(), want, "{rule:?}");
+        }
+    }
+
+    /// The files and directories that `ignore` walks as ripgrep does: ignore
+    /// files, hidden files included, no global rules, no parent directories.
+    fn walked(top: &Path) -> (Vec<String>, Vec<String>) {
+        let (mut files, mut dirs) = (Vec::new(), vec![String::new()]);
+        let walk = ignore::WalkBuilder::new(top)
+            .hidden(false)
+            .parents(false)
+            .git_global(false)
+            .add_custom_ignore_filename(".rgignore")
+            .filter_entry(|e| e.file_name() != ".git")
+            .build();
+        for entry in walk.map(Result::unwrap) {
+            let rel = entry.path().strip_prefix(top).unwrap().to_str().unwrap();
+            match entry.file_type().unwrap().is_file() {
+                true => files.push(rel.to_owned()),
+                false if !rel.is_empty() => dirs.push(rel.to_owned()),
+                false => {}
+            }
+        }
+        (files, dirs)
+    }
+
+    /// Whether a term hides `path` (a file): watchman globs as gitignore-style
+    /// overrides, which match a path below `X/**` and not `X` itself.
+    fn pruned(terms: &[String], path: &str) -> bool {
+        let mut globs = ignore::overrides::OverrideBuilder::new("");
+        for term in terms {
+            globs.add(term).unwrap();
+        }
+        globs.build().unwrap().matched(path, false).is_whitelist()
+    }
+
+    #[test]
+    fn pruned_paths_are_never_searched() {
+        let prunes = [
+            ".gitignore=out/;.venv/|out/.gitignore=!keep|out/keep=x|.venv/lib/a.py=x|src/main.rs=x",
+            ".gitignore=/out/|out/a=x|src/out/a=x|src/out/.gitignore=inner/|src/out/inner/b=x",
+            ".gitignore=build/|pkg/.gitignore=gen/;build/|pkg/gen/a=x|pkg/gen/.gitignore=!z|pkg/build/.ignore=!z|pkg/src/a=x|build/pkg/.gitignore=src/",
+            ".gitignore=build\u{c};out/|build\u{c}/a=x|build/.gitignore=!k|.ignore=pad\u{a0}|pad\u{a0}/b=x|pad/.gitignore=!k|out/c=x",
+            ".ignore=tmp|tmp/.rgignore=!q|tmp/q=x|d/tmp=x|d/.gitignore=logs/|d/logs/l=x",
+            // A rule that is no term still hides its directory from the walk.
+            ".gitignore={x}/;out\t;keep/|x/.gitignore=!k|out/.gitignore=!k|keep/.gitignore=!k",
+            ".gitignore=out/\r;build\r|out/.gitignore=!k|build/.ignore=!k|out/a=x",
+            ".gitignore=out\u{a0};keep/|out/.gitignore=!k|keep/a=x",
+            ".gitignore=out/**|out/.gitignore=x/|out/sub/.gitignore=!keep|out/x/.gitignore=!keep|out/sub/a=x",
+        ];
+        // Layouts that must read a file with a `!`: no terms.
+        let reads = [
+            ".gitignore=out/**|out/.gitignore=!keep",
+            ".gitignore=/out/**|out/.gitignore=!keep",
+            ".gitignore={x}/;logs/|{x}/.gitignore=!k",
+            ".gitignore=out\t|Out/.gitignore=!k",
+            ".gitignore=out\r;keep/|out\r/.gitignore=!k",
+            ".gitignore=out\u{a0};keep/|out\u{a0}/.gitignore=!k",
+            ".gitignore=out/|.ignore=!out/|out/.gitignore=!k",
+            ".gitignore=out/|.rgignore=!out/|out/.gitignore=!k",
+            ".gitignore=out/|a/.gitignore=!/out/|out/.gitignore=!k",
+        ];
+        let layouts = prunes.iter().map(|s| (s, true));
+        for (spec, prunes) in layouts.chain(reads.iter().map(|s| (s, false))) {
+            let (tmp, names) = layout(spec);
+            let terms = terms_of(&tmp, &names);
+            let (searched, dirs) = walked(tmp.path());
+            assert!(!searched.is_empty(), "{spec}");
+            let some = terms.as_ref().is_some_and(|t| !t.is_empty());
+            assert_eq!(some, prunes, "{spec}: {terms:?}");
+            // The ignore files kept are the ones in a directory the walk
+            // enters, no more and no fewer, so the cap and the `!` rule only
+            // see what ripgrep reads.
+            let kept = reachable_ignore_files(tmp.path(), &names, None);
+            for name in &names {
+                let dir = name.rsplit_once('/').map_or("", |(d, _)| d);
+                assert_eq!(
+                    dirs.iter().any(|d| d == dir),
+                    kept.contains(name),
+                    "{name} in {spec}"
+                );
+            }
+            for path in searched.iter().filter(|_| some) {
+                let ignore_file =
+                    fmgrep_watchman::prune::is_ignore_file(path.rsplit('/').next().unwrap());
+                let terms = terms.as_deref().unwrap();
+                assert!(
+                    ignore_file || !pruned(terms, path),
+                    "{path} is searched but pruned by {terms:?} in {spec}"
+                );
+            }
+        }
     }
 }

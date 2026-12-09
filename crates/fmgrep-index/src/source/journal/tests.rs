@@ -721,4 +721,38 @@ mod watchman_tests {
             assert!(reported(&token).contains(&name), "rep {i}");
         }
     }
+
+    #[test]
+    fn ignore_files_lists_ignored_and_hidden_files_only() {
+        let Some(daemon) = live() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let watch = canonical(tmp.path());
+        let root = watch.join("sub");
+        for rel in [
+            "other/.gitignore",
+            "sub/.gitignore",
+            "sub/dir/.ignore",
+            "sub/out/.rgignore",
+            "sub/out/.hidden/.gitignore",
+            "sub/.git/info/exclude",
+            "sub/.git/.gitignore",
+            "sub/nested/.git/.gitignore",
+        ] {
+            put(&watch, rel);
+        }
+        daemon.watch(&watch);
+        let token = at(&daemon).mark(&root).unwrap();
+        let mut got = ignore_files(&root, &token).unwrap();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                ".gitignore",
+                "dir/.ignore",
+                "out/.hidden/.gitignore",
+                "out/.rgignore"
+            ]
+        );
+        assert_eq!(ignore_files(&watch, &token), None);
+    }
 }

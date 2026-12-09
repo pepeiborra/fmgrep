@@ -57,7 +57,7 @@ pub fn skip_list(
                 baseline,
                 extra,
                 changed,
-            } => match since(top, baseline, &extra, changed, commit) {
+            } => match since(top, &token, baseline, &extra, changed, commit) {
                 Ok((skip, extra)) => {
                     if let Err(line) = remember(top, &of, token, skip.clone(), extra) {
                         left_out.push(Diagnostic::Unsaved(line));
@@ -121,8 +121,9 @@ pub fn skip_list(
     let same = settings(top) == listed;
     let took = asked.elapsed();
     if same {
-        let extra = json!({"git": git, "stamps": stamps, "env": env(), "index": index,
+        let mut extra = json!({"git": git, "stamps": stamps, "env": env(), "index": index,
             "moves": moves, "entries": entries, "settings": digest(&listed)});
+        set_prune(&mut extra, collect_prune(top, &token, exclude.as_deref()));
         if let Err(line) = remember(top, &of, token, skip.clone(), extra) {
             left_out.push(Diagnostic::Unsaved(line));
         }
@@ -303,6 +304,7 @@ fn note(
 /// a move of a list of ref tables counts as one of HEAD, a commit too.
 fn since(
     top: &Path,
+    token: &crate::source::Token,
     mut skip: Vec<String>,
     extra: &Value,
     changed: Vec<String>,
@@ -356,6 +358,7 @@ fn since(
     if !moved.is_empty() {
         extra["stamps"] = json!(now);
     }
+    let mut ignore_changed = false;
     for p in changed {
         if p == ".git" || p.starts_with(".git/") {
             continue;
@@ -363,8 +366,14 @@ fn since(
         if p.rsplit('/').next() == Some(".gitattributes") {
             return Err(format!("{p} changed"));
         }
+        // ripgrep stops the outer ignore rules at a nested repository, where
+        // the watchman terms do not: its whole tree is searched.
+        if let Some(dir) = p.strip_suffix("/.git") {
+            skip.push(format!("{dir}/"));
+        }
         if let Some(dir) = crate::walk::ignore_file_dir(&p) {
             skip.push(format!("{dir}/"));
+            ignore_changed |= !p.contains("/.git/");
         }
         // Gone, or below a symlink now: it may have been a directory of
         // tracked files.
@@ -373,12 +382,40 @@ fn since(
         }
         skip.push(p);
     }
+    if ignore_changed {
+        let exclude = git.get(INFO_EXCLUDE).map(String::as_str);
+        set_prune(&mut extra, collect_prune(top, token, exclude));
+    }
     skip.sort_unstable();
     skip.dedup();
     if skip.len() > MAX_SKIP {
         return Err(format!("more than {MAX_SKIP} paths changed"));
     }
     Ok((skip, extra))
+}
+
+/// Where `info/exclude` lies among [`git_inputs`]'s paths (`extra["git"]`).
+const INFO_EXCLUDE: usize = 5;
+
+fn set_prune(extra: &mut Value, terms: Option<Vec<String>>) {
+    match terms {
+        Some(terms) => extra["prune"] = json!(terms),
+        None => {
+            if let Some(obj) = extra.as_object_mut() {
+                obj.remove("prune");
+            }
+        }
+    }
+}
+
+fn collect_prune(
+    top: &Path,
+    token: &crate::source::Token,
+    exclude: Option<&str>,
+) -> Option<Vec<String>> {
+    let global = ignore::gitignore::gitconfig_excludes_path();
+    let names = crate::source::ignore_files(top, token)?;
+    crate::walk::prune_terms(top, &names, exclude, global.as_deref())
 }
 
 /// The list of ref tables of a reftable repository, in a git directory.
@@ -419,7 +456,7 @@ fn git_inputs(top: &Path, listed: &[u8]) -> Result<Inputs, String> {
     if let Some(name) = branch.filter(|n| n.starts_with("refs/")) {
         lines.push(show(repo.path(&name)));
     }
-    let exclude = Some(lines[5].clone());
+    let exclude = Some(lines[INFO_EXCLUDE].clone());
     let index = lines[1].clone();
     let mut moves = vec![lines[0].clone(), lines[4].clone()];
     moves.extend(lines.get(names.len()).cloned());

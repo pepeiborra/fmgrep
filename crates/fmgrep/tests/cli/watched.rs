@@ -914,3 +914,50 @@ fn a_commit_asks_git_again_while_attributes_follow_head() {
     assert!(bare(runs).iter().any(|r| r.starts_with("status")));
     assert_eq!(stdout(&out), stdout(&r.oracle("", &["-l", "printk"])));
 }
+
+fn kept_terms(r: &Remote) -> Option<Vec<String>> {
+    let found: Vec<_> = std::fs::read_dir(r.s.path("cache/fmgrep"))
+        .unwrap()
+        .filter_map(|e| {
+            let t = std::fs::read_to_string(e.unwrap().path()).ok()?;
+            let rec: serde_json::Value = serde_json::from_str(&t).ok()?;
+            rec["extra"]["entries"]
+                .is_string()
+                .then(|| rec["extra"]["prune"].clone())
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    serde_json::from_value(found[0].clone()).unwrap()
+}
+
+/// Ignore rules are kept at the first git ask, updated without git when
+/// watchman reports an ignore file, and cleared when a `!` line appears.
+#[test]
+fn a_record_keeps_the_ignore_rules_as_terms() {
+    let r = Remote::new(&FILES);
+    if r.daemon.is_none() {
+        return;
+    }
+    let (log, path) = logging_git(&r);
+    let terms = |t: &[&str]| Some(t.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+    r.s.write(
+        &r.client,
+        &[(".gitignore", "out/\n"), ("dir/.ignore", "/gen\n")],
+    );
+    assert!(
+        logged(&r, &log, &path, &["-l", "printk"])
+            .1
+            .iter()
+            .any(|r| r.contains("status"))
+    );
+    assert_eq!(kept_terms(&r), terms(&["**/out/**", "dir/gen/**"]));
+    r.s.write(&r.client, &[(".gitignore", "out/\nbuild/\n")]);
+    assert!(logged(&r, &log, &path, &["-l", "printk"]).1.is_empty());
+    assert_eq!(
+        kept_terms(&r),
+        terms(&["**/build/**", "**/out/**", "dir/gen/**"])
+    );
+    r.s.write(&r.client, &[("dir/.ignore", "/gen\n!gen/keep\n")]);
+    assert!(logged(&r, &log, &path, &["-l", "printk"]).1.is_empty());
+    assert_eq!(kept_terms(&r), None);
+}
