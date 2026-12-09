@@ -443,6 +443,74 @@ impl Index<usize> for Checked<'_> {
     }
 }
 
+/// The paths of a manifest, in ascending order, whichever way they are
+/// read: a [`Checked`] table cannot fail, a [`FileTable`] checks each path it
+/// reads and no others.
+#[allow(clippy::len_without_is_empty)]
+pub trait Paths: Copy + Sync {
+    fn len(&self) -> usize;
+
+    /// Path `id`; an id past the last path is refused.
+    fn path(&self, id: usize) -> Result<&str, String>;
+
+    /// The first id in `range` whose path fails `pred`, as
+    /// [`slice::partition_point`].
+    fn partition_point(
+        &self,
+        range: Range<usize>,
+        pred: impl FnMut(&str) -> bool,
+    ) -> Result<usize, String>;
+
+    /// The id of `path`, if listed.
+    fn find(&self, path: &str) -> Result<Option<usize>, String> {
+        let at = self.partition_point(0..self.len(), |p| p < path)?;
+        Ok(match at < self.len() && self.path(at)? == path {
+            true => Some(at),
+            false => None,
+        })
+    }
+}
+
+impl Paths for Checked<'_> {
+    fn len(&self) -> usize {
+        Checked::len(self)
+    }
+
+    fn path(&self, id: usize) -> Result<&str, String> {
+        self.get(id)
+            .ok_or_else(|| format!("error: path {id} is past the last of {}", self.len()))
+    }
+
+    fn partition_point(
+        &self,
+        range: Range<usize>,
+        pred: impl FnMut(&str) -> bool,
+    ) -> Result<usize, String> {
+        Ok(Checked::partition_point(self, range, pred))
+    }
+}
+
+impl Paths for &FileTable {
+    fn len(&self) -> usize {
+        FileTable::len(self)
+    }
+
+    fn path(&self, id: usize) -> Result<&str, String> {
+        match FileTable::path(self, id)? {
+            Some(path) => Ok(path),
+            None => Err(self.ends.invalid(id)),
+        }
+    }
+
+    fn partition_point(
+        &self,
+        range: Range<usize>,
+        pred: impl FnMut(&str) -> bool,
+    ) -> Result<usize, String> {
+        FileTable::partition_point(self, range, pred)
+    }
+}
+
 /// The first index in `range` where `pred` fails, as
 /// [`slice::partition_point`] over the indices: `pred` holds on a prefix
 /// of `range` and fails on the rest.

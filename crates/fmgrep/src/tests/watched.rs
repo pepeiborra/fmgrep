@@ -14,9 +14,7 @@ fn replays(index: &Path) -> bool {
     let docs =
         crate::fetch::DocStore::open(index, &manifest, None, crate::fetch::Ask::Load).unwrap();
     let mut found = Vec::new();
-    let learned = docs
-        .replay(manifest.files.checked().unwrap(), &mut found)
-        .unwrap();
+    let learned = docs.replay(&manifest.files, &mut found).unwrap();
     crate::tests::note_entries(&found);
     matches!(learned, Learned::Answered { .. })
 }
@@ -473,6 +471,29 @@ fn a_search_watchman_cannot_answer_says_why_and_checks_every_file() {
     assert!(why.len() == 1 && why[0].starts_with(gone), "{why:?}");
     assert_eq!(record(tmp.path()), kept);
     assert_eq!(printed(&output, &["-l"], &["printk"]), "a.c\nb.c\n");
+}
+
+/// A manifest path that is damaged refuses the search that must read every
+/// path, with the error alone: the replay's "checked every file" is only said
+/// once the check it announces can run.
+#[test]
+fn a_refusal_is_not_preceded_by_a_warning_that_every_file_is_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((_folder, output, mut daemon)) = watched(tmp.path(), AB) else {
+        return;
+    };
+    let path = output.join("manifest.bin");
+    let mut raw = std::fs::read(&path).unwrap();
+    // The path text "a.cb.c" ends the file: damage the "b" of "b.c".
+    let at = raw.len() - 3;
+    assert_eq!(raw[at], b'b');
+    raw[at] = 0xFF;
+    std::fs::write(&path, raw).unwrap();
+    daemon.stop();
+    notes();
+    let err = query(&output, &["-l"], &["printk"]).unwrap_err();
+    assert!(err.contains("holds a path that is not UTF-8"), "{err}");
+    assert_eq!(notes(), Vec::<String>::new(), "the error comes alone");
 }
 
 /// After a restart, and after the watch is removed (the search adds it
@@ -1078,9 +1099,7 @@ fn watchman_skips_the_stat_pass() {
     let ((mut docs, learned), lates) = tried(&daemon, || {
         let ask = crate::fetch::Ask::Load;
         let docs = crate::fetch::DocStore::open(&output, &manifest, None, ask).unwrap();
-        let learned = docs
-            .replay(manifest.files.checked().unwrap(), &mut Vec::new())
-            .unwrap();
+        let learned = docs.replay(&manifest.files, &mut Vec::new()).unwrap();
         (docs, learned)
     });
     assert!(

@@ -493,9 +493,8 @@ change:
   part of /src`, `/src is on nfs4, a network or shared filesystem:
   watchman does not see changes made there from other machines`,
   `cannot read /proc/self/mountinfo to tell the tree's filesystem
-  (<error>)`, `the
-  index has no dirs.stamps; re-run index`, `the manifest lists files out
-  of order; re-run index`, `cannot resolve /src (<error>)`, or
+  (<error>)`, `the index has no dirs.stamps; re-run index`, `cannot
+  resolve /src (<error>)`, or
   `watchman: <its own error>`. A late answer is never used; the record is
   kept, with a newer token when one was taken.
 - `warning: more than <n> paths may differ from the index; checked every file (re-run index)`:

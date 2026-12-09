@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::Stamp;
 use crate::diagnostic::Diagnostic;
-use crate::manifest::{Checked, EndTable, FileTable};
+use crate::manifest::{Checked, EndTable, FileTable, Paths};
 
 mod added;
 mod journal;
@@ -258,8 +258,8 @@ impl Known {
 
     /// Stat `id` against its stamp, an ignored doc only if `force`: why it
     /// is gone, if it is.
-    fn stat(&self, id: usize, files: Checked<'_>, lens: &EndTable, force: bool) -> Option<String> {
-        let (kind, why) = match std::fs::metadata(self.root.join(&files[id])) {
+    fn stat(&self, id: usize, path: &str, lens: &EndTable, force: bool) -> Option<String> {
+        let (kind, why) = match std::fs::metadata(self.root.join(path)) {
             // A damaged range stamps nothing: the doc is stale, and read whole.
             Ok(meta)
                 if lens
@@ -300,15 +300,18 @@ impl Known {
 
     /// Stat `ids` (ascending), ignored ones only if `force`, then report the
     /// gone ones in order, or once when over half the docs are.
-    fn stat_ids(
+    fn stat_ids<P: Paths>(
         &self,
         ids: &[usize],
-        files: Checked<'_>,
+        files: P,
         lens: &EndTable,
         force: bool,
         out: &mut Vec<Diagnostic>,
-    ) {
-        let gone = parallel(ids, |&id| self.stat(id, files, lens, force));
+    ) -> Result<(), String> {
+        let gone = parallel(ids, |&id| {
+            files.path(id).map(|path| self.stat(id, path, lens, force))
+        });
+        let gone = gone.into_iter().collect::<Result<Vec<_>, _>>()?;
         let n = gone.iter().flatten().count();
         if n * 2 > self.num_docs {
             out.push(Diagnostic::MostlyGone {
@@ -322,10 +325,11 @@ impl Known {
                 Some(_) if n * 2 > self.num_docs => {
                     self.warn(id);
                 }
-                Some(why) => self.exclude(id, &self.root.join(&files[id]), &why, out),
+                Some(why) => self.exclude(id, &self.root.join(files.path(id)?), &why, out),
                 None => {}
             }
         }
+        Ok(())
     }
 
     fn stat_all(
@@ -336,7 +340,7 @@ impl Known {
         out: &mut Vec<Diagnostic>,
     ) {
         let ids: Vec<usize> = (0..self.num_docs).collect();
-        self.stat_ids(&ids, files, lens, force, out);
+        said(self.stat_ids(&ids, files, lens, force, out), out);
     }
 
     /// Take root-relative `paths` (any order) as all that may differ in
@@ -353,11 +357,11 @@ impl Known {
     /// statted, a recorded subdir that moved is listed in turn, one that
     /// went has its docs statted, a new one is walked. Then the ignore
     /// inputs, as discovery does.
-    fn replay(
+    fn replay<P: Paths>(
         &self,
         recorded: &Arc<Recorded>,
         paths: &[String],
-        files: Checked<'_>,
+        files: P,
         lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
     ) -> Result<Option<usize>, String> {
@@ -376,7 +380,7 @@ impl Known {
                 }
                 continue;
             }
-            if let Ok(id) = files.binary_search(rel) {
+            if let Some(id) = files.find(rel)? {
                 ids.push(id);
             } else if recorded.is_dir(rel)? {
                 dirs.push(rel.clone());
@@ -401,18 +405,18 @@ impl Known {
             return Ok(None);
         }
         scopes.extend(new_dirs.into_iter().map(str::to_owned));
-        let seek = |key: &str| Ok(files.partition_point(0..files.len(), |f| f < key));
+        let seek = |key: &str| files.partition_point(0..files.len(), |f| f < key);
         let (mut listed, mut seen) = (Vec::new(), std::collections::HashSet::new());
         while let Some(dir) = dirs.pop() {
             if !seen.insert(dir.clone()) {
                 continue;
             }
-            ids.extend(direct(&dir, files.len(), |i| Ok(&files[i]), seek)?);
+            ids.extend(direct(&dir, files.len(), |i| files.path(i), seek)?);
             for (child, stamp) in recorded.child_dirs(&dir)? {
                 match std::fs::symlink_metadata(root.join(child)) {
                     Ok(m) if m.is_dir() && Stamp::of(&m) == stamp => {}
                     Ok(m) if m.is_dir() => dirs.push(child.to_owned()),
-                    _ => ids.extend(added::docs_under(files, child)),
+                    _ => ids.extend(added::docs_under(files, child)?),
                 }
             }
             listed.push(if dir.is_empty() {
@@ -423,16 +427,16 @@ impl Known {
         }
         ids.sort_unstable();
         ids.dedup();
-        self.stat_ids(&ids, files, lens, false, left_out);
+        self.stat_ids(&ids, files, lens, false, left_out)?;
         let prune = Arc::clone(recorded);
         let walked = crate::walk::walk_changed(root, listed.clone(), self.exclude.as_deref(), {
             move |rel| prune.is_dir(rel).unwrap_or(false)
         });
         self.left_out_unlisted(walked.unlisted, left_out);
-        self.add(&self.text_only(root, added::unlisted(walked.files, files), left_out));
+        self.add(&self.text_only(root, added::unlisted(walked.files, files)?, left_out));
         let moved = recorded.ignore_scopes(root, &listed)?;
         scopes.extend(self.apply_ignores(moved, left_out));
-        self.discover_scopes(scopes, files, lens, left_out);
+        self.discover_scopes(scopes, files, lens, left_out)?;
         self.complete.store(true, Ordering::Release);
         Ok(Some(kept))
     }
@@ -470,17 +474,25 @@ impl Known {
     }
 
     /// [`Self::discover`] of the outermost of root-relative `scopes`.
-    fn discover_scopes(
+    fn discover_scopes<P: Paths>(
         &self,
         scopes: Vec<String>,
-        files: Checked<'_>,
+        files: P,
         lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
-    ) {
+    ) -> Result<(), String> {
         let root = &self.root;
         for scope in outermost(scopes) {
-            self.discover(root, &root.join(scope), files, lens, left_out);
+            self.discover(root, &root.join(scope), files, lens, left_out)?;
         }
+        Ok(())
+    }
+}
+
+/// Add the refusal of a read of `files` to `out`: a [`Checked`] table has none.
+fn said(read: Result<(), String>, out: &mut Vec<Diagnostic>) {
+    if let Err(why) = read {
+        out.push(Diagnostic::Check(why));
     }
 }
 
@@ -578,8 +590,6 @@ pub struct Files {
     last: Mutex<Option<journal::Token>>,
     /// Whether the record was saved: once per process.
     saved: AtomicBool,
-    /// Whether `files` ascend, checked once.
-    sorted: OnceLock<bool>,
     /// The warning a server printed last, until watchman answers again.
     said: Mutex<Option<String>>,
     /// Why a server cannot use watchman at all, found at its start.
@@ -622,7 +632,6 @@ impl Files {
             index: None,
             last: Mutex::default(),
             saved: AtomicBool::new(false),
-            sorted: OnceLock::new(),
             said: Mutex::default(),
             refusal: Mutex::default(),
         })
@@ -648,10 +657,7 @@ impl Files {
     }
 
     /// The canonical root and the walk's record to ask with, or why not.
-    fn askable(&self, files: Checked<'_>) -> Result<(PathBuf, &Arc<Recorded>), String> {
-        if !*self.sorted.get_or_init(|| files.is_sorted()) {
-            return Err("the manifest lists files out of order; re-run index".to_owned());
-        }
+    fn askable(&self) -> Result<(PathBuf, &Arc<Recorded>), String> {
         let root = &self.known.root;
         let canonical = root
             .canonicalize()
@@ -669,7 +675,7 @@ impl Files {
     /// the search stops, it does not check every file instead.
     pub fn replay(
         &self,
-        files: Checked<'_>,
+        files: &FileTable,
         lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
     ) -> Result<Learned, String> {
@@ -680,7 +686,7 @@ impl Files {
             return Ok(Learned::NotDue);
         }
         let _span = tracing::info_span!("watchman").entered();
-        let (root, recorded) = match self.askable(files) {
+        let (root, recorded) = match self.askable() {
             Ok(askable) => askable,
             Err(why) if self.known.each_query => {
                 *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
@@ -749,7 +755,7 @@ impl Files {
             return Ok(false);
         }
         self.known.reload_rules();
-        let why = match self.askable(files) {
+        let why = match self.askable() {
             Ok((root, recorded)) => self.ask_again(&root, recorded, files, lens, left_out)?,
             Err(why) => Some(journal::cannot(&why)),
         };
@@ -1272,6 +1278,38 @@ mod tests {
             files: docs.iter().map(|d| d.to_string()).collect(),
             lens: EndTable::from_lengths(vec![2; docs.len()]).unwrap(),
         }
+    }
+
+    /// A replay reads the paths it touches, not the table: with the last path
+    /// not UTF-8, naming the first is answered, naming the last is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_replay_reads_only_the_paths_it_touches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage_reported(tmp.path(), &["a.c", "b.c", "z.c"]);
+        let table = crate::manifest::damaged(&[3, 6, 9], b"a.cb.c\xFF.c");
+        let replay = |table: &FileTable, reported: &[&str]| {
+            let mut files = open_files(&fix);
+            files.record(Recorded::open(&fix.index).unwrap().unwrap());
+            let recorded = files.known.recorded.clone().unwrap();
+            let reported: Vec<String> = reported.iter().map(|n| n.to_string()).collect();
+            let got = files
+                .known
+                .replay(&recorded, &reported, table, &fix.lens, &mut Vec::new());
+            (files, got)
+        };
+        std::fs::remove_file(fix.path.join("a.c")).unwrap();
+        let (files, got) = replay(&table, &["a.c"]);
+        assert_eq!(got, Ok(Some(1)));
+        assert_eq!(files.kinds(), [GONE, FRESH, FRESH]);
+        let all_damaged = crate::manifest::damaged(&[1, 2, 3], b"\xFF\xFF\xFF");
+        let (files, got) = replay(&all_damaged, &[]);
+        assert_eq!(got, Ok(Some(0)), "nothing reported reads no path");
+        assert!(files.known.state.get().is_none());
+        let (_, got) = replay(&table, &["z.c"]);
+        let err = got.unwrap_err();
+        assert!(err.contains("not UTF-8") && err.contains("re-run"), "{err}");
+        assert!(table.checked().is_err());
     }
 
     /// `fix`'s files with its record, after a replay of `reported`.

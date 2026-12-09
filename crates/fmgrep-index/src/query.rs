@@ -173,7 +173,6 @@ pub fn load(
     let (docs, blobs) =
         tracing::info_span!("open").in_scope(|| open(index_dir, manifest, corpus_root, ask))?;
     let (files, docs_ref) = (&manifest.files, &docs);
-    let paths_checked = checked.is_some() || !docs.stored();
     // Stored docs have nothing to check: no thread.
     if docs.stored() {
         tracing::info_span!("check").in_scope(|| ());
@@ -186,7 +185,7 @@ pub fn load(
             load_wall: load_start.elapsed(),
             band: boolean::ReadBand::DEFAULT,
             locate_us: read::locate_us(None),
-            paths_checked,
+            paths_checked: checked.is_some(),
         };
         return Ok((index, loaded));
     }
@@ -213,7 +212,8 @@ pub fn load(
     });
     drop(wait);
     left_out.extend(found);
-    fresh?;
+    // A replay that answered read only the paths it touched.
+    let paths_checked = checked.is_some() || !matches!(fresh?, Learned::Answered { .. });
     let index = index.map_err(|e| format!("error: {e}"))?;
     let loaded = Loaded {
         docs,
@@ -243,16 +243,22 @@ pub fn check_changes<'scope, 'env>(
     if docs.stored() {
         return Ok(Learned::Stored);
     }
-    // The files layout reads every path: one check of them all.
+    // A replay reads the paths it touches. Only the stat pass reads every
+    // path: one check of them all, before it.
+    // What the replay says waits for the check it may announce to run: a
+    // refusal of the paths comes alone.
+    let mut said = Vec::new();
+    let learned = docs.replay(files, &mut said)?;
+    // A server that refuses to serve needs no stat pass.
+    if matches!(learned, Learned::Answered { .. }) || docs.refusal().is_some() {
+        left_out.extend(said);
+        return Ok(learned);
+    }
     let files = match checked {
         Some(files) => files,
         None => files.checked()?,
     };
-    // A server that refuses to serve needs no stat pass.
-    let learned = docs.replay(files, left_out)?;
-    if matches!(learned, Learned::Answered { .. }) || docs.refusal().is_some() {
-        return Ok(learned);
-    }
+    left_out.extend(said);
     let span = span.clone();
     let discovery = scope.spawn(move || {
         let mut found = Vec::new();

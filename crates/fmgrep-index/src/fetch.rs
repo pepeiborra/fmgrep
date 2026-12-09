@@ -307,7 +307,7 @@ impl DocStore {
     /// need no check. A damaged row of the walk record is an error.
     pub fn replay(
         &self,
-        files: Checked<'_>,
+        files: &FileTable,
         left_out: &mut Vec<Diagnostic>,
     ) -> Result<Learned, String> {
         match &self.source {

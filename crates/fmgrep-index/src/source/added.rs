@@ -10,7 +10,7 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use super::{IGNORED, Known, Recorded, parallel};
 use crate::binary::sniff_text;
 use crate::diagnostic::Diagnostic;
-use crate::manifest::{Checked, EndTable, partition_ids};
+use crate::manifest::{Checked, EndTable, Paths};
 
 /// Append-only: slot `i` is doc `num_docs + i` for the life of the process.
 #[derive(Default)]
@@ -84,11 +84,12 @@ impl super::Files {
     ) -> Result<(), String> {
         let known = &*self.known;
         let span = tracing::info_span!("discovery").entered();
-        match &known.recorded {
-            Some(recorded) => known.discover_recorded(recorded, files, lens, left_out)?,
+        let found = match &known.recorded {
+            Some(recorded) => known.discover_recorded(recorded, files, lens, left_out),
             None => known.discover(&known.root, &known.root, files, lens, left_out),
-        }
+        };
         drop(span);
+        found?;
         known.complete.store(true, Ordering::Release);
         Ok(())
     }
@@ -108,38 +109,57 @@ impl super::Files {
 
 /// The first index, from `from` on, of an ascending list of `len` paths
 /// (`path(i)` reads item `i`) not below `rel`.
-fn seek<'a>(len: usize, path: impl Fn(usize) -> &'a str, from: usize, rel: &str) -> usize {
+fn seek<'a>(
+    len: usize,
+    path: impl Fn(usize) -> Result<&'a str, String>,
+    from: usize,
+    rel: &str,
+) -> Result<usize, String> {
     let (mut lo, mut step) = (from, 1);
-    while lo + step <= len && path(lo + step - 1) < rel {
+    while lo + step <= len && path(lo + step - 1)? < rel {
         lo += step;
         step *= 2;
     }
-    partition_ids(lo..(lo + step).min(len), |i| path(i) < rel)
+    let (mut at, mut hi) = (lo, (lo + step).min(len));
+    while at < hi {
+        let mid = at + (hi - at) / 2;
+        if path(mid)? < rel {
+            at = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(at)
 }
 
-/// Ids of ascending `files` at or under `rel`, `""` the root.
-pub(super) fn docs_under<'a>(files: Checked<'a>, rel: &'a str) -> impl Iterator<Item = usize> + 'a {
-    let exact = files.binary_search(rel).ok();
+/// Ids of ascending `files` at or under `rel`, `""` the root: the paths
+/// read are those under it.
+pub(super) fn docs_under<P: Paths>(files: P, rel: &str) -> Result<Vec<usize>, String> {
+    let mut ids: Vec<usize> = files.find(rel)?.into_iter().collect();
     let dir = format!("{rel}/");
     let lo = match rel {
         "" => 0,
-        _ => files.partition_point(0..files.len(), |f| f < dir.as_str()),
+        _ => files.partition_point(0..files.len(), |f| f < dir.as_str())?,
     };
-    let tree =
-        (lo..files.len()).take_while(move |&id| rel.is_empty() || files[id].starts_with(&dir));
-    exact.into_iter().chain(tree)
+    for id in lo..files.len() {
+        if !rel.is_empty() && !files.path(id)?.starts_with(&dir) {
+            break;
+        }
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 /// Ascending `walked` minus ascending `files`.
-pub(super) fn unlisted(walked: Vec<String>, files: Checked<'_>) -> Vec<String> {
-    let mut at = 0;
-    walked
-        .into_iter()
-        .filter(|rel| {
-            at = seek(files.len(), |i| &files[i], at, rel);
-            files.get(at) != Some(rel.as_str())
-        })
-        .collect()
+pub(super) fn unlisted<P: Paths>(walked: Vec<String>, files: P) -> Result<Vec<String>, String> {
+    let (mut at, mut out) = (0, Vec::new());
+    for rel in walked {
+        at = seek(files.len(), |i| files.path(i), at, &rel)?;
+        if at >= files.len() || files.path(at)? != rel {
+            out.push(rel);
+        }
+    }
+    Ok(out)
 }
 
 impl Known {
@@ -205,24 +225,25 @@ impl Known {
     /// Walk `under` (at or below `root`) and reconcile what it holds: an
     /// indexed doc the rule skips, or no longer a regular file, is ignored;
     /// one the walk missed or lists again is statted.
-    pub fn discover(
+    pub fn discover<P: Paths>(
         &self,
         root: &Path,
         under: &Path,
-        files: Checked<'_>,
+        files: P,
         lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
-    ) {
+    ) -> Result<(), String> {
         let walked = crate::walk::walk_paths(root, under, self.exclude.as_deref());
         self.left_out_unlisted(walked.unlisted, left_out);
         let walked = walked.files;
         let Some(rel) = under.strip_prefix(root).ok().and_then(Path::to_str) else {
-            return;
+            return Ok(());
         };
         let (mut skipped, mut back, mut at) = (Vec::new(), Vec::new(), 0);
-        for id in docs_under(files, rel) {
-            at = seek(walked.len(), |i| walked[i].as_str(), at, &files[id]);
-            let listed = walked.get(at).map(String::as_str) == Some(&files[id]);
+        for id in docs_under(files, rel)? {
+            let path = files.path(id)?;
+            at = seek(walked.len(), |i| Ok(walked[i].as_str()), at, path)?;
+            let listed = walked.get(at).map(String::as_str) == Some(path);
             match (listed, self.kind(id) == IGNORED) {
                 (false, false) => skipped.push(id),
                 (true, true) => back.push(id),
@@ -230,33 +251,38 @@ impl Known {
             }
         }
         let whys = parallel(&skipped, |&id| {
-            match std::fs::symlink_metadata(root.join(&files[id])) {
-                Ok(m) if !m.is_file() || self.ignored(&files[id], false) => {
+            let path = files.path(id)?;
+            Ok::<_, String>(match std::fs::symlink_metadata(root.join(path)) {
+                Ok(m) if !m.is_file() || self.ignored(path, false) => {
                     self.set(id, IGNORED);
                     None
                 }
-                Ok(_) => self.stat(id, files, lens, true),
+                Ok(_) => self.stat(id, path, lens, true),
                 Err(_) => None,
-            }
+            })
         });
         // In doc order, whichever thread ended first.
         for (&id, why) in skipped.iter().zip(whys) {
-            if let Some(why) = why {
-                self.exclude(id, &root.join(&files[id]), &why, left_out);
+            if let Some(why) = why? {
+                self.exclude(id, &root.join(files.path(id)?), &why, left_out);
             }
         }
-        parallel(&back, |&id| self.stat(id, files, lens, true));
-        let found = self.text_only(root, unlisted(walked, files), left_out);
+        let stats = parallel(&back, |&id| {
+            files.path(id).map(|path| self.stat(id, path, lens, true))
+        });
+        stats.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let found = self.text_only(root, unlisted(walked, files)?, left_out);
         self.reconcile(rel, &found);
+        Ok(())
     }
 
     /// [`Self::discover`] of the root, listing only the recorded dirs whose
     /// stamp moved and the new ones below them, then walking the dirs a
     /// changed ignore input affects.
-    fn discover_recorded(
+    fn discover_recorded<P: Paths>(
         &self,
         recorded: &Arc<Recorded>,
-        files: Checked<'_>,
+        files: P,
         lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
     ) -> Result<(), String> {
@@ -270,10 +296,9 @@ impl Known {
                 prune.is_dir(rel).unwrap_or(false)
             });
         self.left_out_unlisted(walked.unlisted, left_out);
-        let found = self.text_only(root, unlisted(walked.files, files), left_out);
+        let found = self.text_only(root, unlisted(walked.files, files)?, left_out);
         self.reconcile("", &found);
-        self.discover_scopes(scopes, files, lens, left_out);
-        Ok(())
+        self.discover_scopes(scopes, files, lens, left_out)
     }
 
     /// Whether `rel` is at or under the index dir.
