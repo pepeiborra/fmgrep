@@ -249,10 +249,7 @@ impl Watchman {
         root: &Path,
         exclude: Option<&Value>,
     ) -> Result<(Token, Vec<String>), String> {
-        let watched = Path::new(&token.watch).join(&token.relative);
-        if watched.components().ne(root.components()) {
-            return Err("the token watches another root".to_owned());
-        }
+        watches(token, root)?;
         // A watch that is gone is as good as a restart: the caller takes a
         // token, which adds it again.
         let first = self.clock(&token.watch, root, false);
@@ -292,6 +289,28 @@ impl Watchman {
             ..token.clone()
         };
         Ok((next, files))
+    }
+
+    /// Relative paths below `root` of every ignore file held in watchman's
+    /// memory, excluding `.git` trees: git omits ignore files it ignores, while
+    /// the walk reads them.
+    pub fn ignore_files(&self, token: &Token, root: &Path) -> Option<Vec<String>> {
+        watches(token, root).ok()?;
+        let mut query = json!({
+            "glob": crate::prune::IGNORE_FILES.map(|f| format!("**/{f}")),
+            "glob_includedotfiles": true,
+            "fields": ["name"],
+            "expression": exclude_vcs_expr(),
+            "sync_timeout": 0,
+        });
+        if !token.relative.is_empty() {
+            query["relative_root"] = json!(token.relative);
+        }
+        let reply = self
+            .call(&json!(["query", token.watch, query]), root)
+            .ok()?;
+        let arr = reply.get("files").and_then(Value::as_array)?;
+        arr.iter().map(|f| f.as_str().map(str::to_owned)).collect()
     }
 
     /// Why a token cannot be used again.
@@ -403,6 +422,24 @@ fn asked(root: &Path, served: bool) -> String {
         false => "later searches ask it once its crawl ends",
     };
     format!("fmgrep asked watchman to watch {}; {next}", root.display())
+}
+
+fn watches(token: &Token, root: &Path) -> Result<(), String> {
+    let watched = Path::new(&token.watch).join(&token.relative);
+    if watched.components().ne(root.components()) {
+        return Err("the token watches another root".to_owned());
+    }
+    Ok(())
+}
+
+/// Expression excluding `.git` metadata trees while keeping `.gitattributes`,
+/// `.gitignore`, and `.gitmodules`.
+fn exclude_vcs_expr() -> Value {
+    let mut any = vec![json!("anyof")];
+    for p in [".git", ".git/**", "**/.git", "**/.git/**"] {
+        any.push(json!(["match", p, "wholename", {"includedotfiles": true}]));
+    }
+    json!(["not", any])
 }
 
 /// Whether clock `b` is of `a`'s instance with a later tick; a clock is

@@ -15,6 +15,7 @@ mod client;
 pub mod fs;
 #[cfg(unix)]
 mod poison;
+pub mod prune;
 #[cfg(unix)]
 mod watchman;
 

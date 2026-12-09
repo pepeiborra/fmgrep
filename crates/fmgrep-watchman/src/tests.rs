@@ -577,3 +577,35 @@ fn a_new_watch_is_not_asked_for_near_the_inotify_limit() {
     assert_eq!(fake.sent(), ["watch-list", "watch-project"]);
     assert!(at(None).watch(root).is_ok(), "no limit known: asked");
 }
+
+#[test]
+fn ignore_files_queries_outside_git_and_checks_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mode = Arc::new(AtomicU8::new(FILES));
+    let fake = daemon(tmp.path(), Arc::clone(&mode));
+    let w = Watchman::at(fake.sock().to_owned(), Duration::from_secs(5));
+    let tok = faked(fake.sock());
+    assert_eq!(w.ignore_files(&tok, Path::new("/w/other")), None);
+    assert!(fake.sent().is_empty());
+    assert_eq!(
+        w.ignore_files(&tok, Path::new("/w/sub")).unwrap(),
+        ["a.c", "d/x.c"]
+    );
+    let q = &fake.commands()[0][2];
+    assert_eq!(q["relative_root"], "sub");
+    assert_eq!(q["glob_includedotfiles"], true);
+    assert_eq!(q["sync_timeout"], 0);
+    assert_eq!(q["expression"][0], "not");
+    assert_eq!(
+        q["glob"],
+        json!(["**/.gitignore", "**/.ignore", "**/.rgignore"])
+    );
+    let root_tok = Token {
+        relative: String::new(),
+        ..tok
+    };
+    assert!(w.ignore_files(&root_tok, Path::new("/w")).is_some());
+    assert!(fake.commands()[1][2].get("relative_root").is_none());
+    mode.store(ERROR, Ordering::Relaxed);
+    assert_eq!(w.ignore_files(&root_tok, Path::new("/w")), None);
+}

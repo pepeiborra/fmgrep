@@ -718,6 +718,18 @@ pub fn remembered(root: &Path, of: &Of) -> Remembered {
     found
 }
 
+/// The paths below canonical `root` of every ignore file held in watchman's
+/// memory, or `None` when watchman cannot answer.
+pub fn ignore_files(root: &Path, token: &Token) -> Option<Vec<String>> {
+    #[cfg(unix)]
+    return Watchman::at(token.sock.clone().into(), CHECKOUT_WAIT).ignore_files(token, root);
+    #[cfg(not(unix))]
+    {
+        let _ = (root, token);
+        None
+    }
+}
+
 /// [`remembered`], before the note goes.
 fn look(root: &Path, of: &Of) -> Remembered {
     let root_str = match unaskable(root) {
