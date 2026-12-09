@@ -23,7 +23,7 @@ empty is the default, and any other value that does not parse is an error.
 | variable | default | trades |
 |---|---|---|
 | `FMGREP_BUILD_BYTES` | half of physical memory, else `8GB` | The build's memory budget. Shards built at once are this over `8 x FMGREP_SHARD_BYTES` (a shard needs about 8 bytes per text byte while it builds), at most the build pool size: build wall against peak memory. |
-| `RAYON_NUM_THREADS` | machine parallelism | Threads for the build, and for a search's shard probes and directory walk. |
+| `RAYON_NUM_THREADS` | machine parallelism | Sets the size of the Rayon pool used for builds, shard probes and `docs.shard` fetches. A positive value also caps three separate pools. Files-layout fetches use up to 4 threads and index-time reads use up to 8, both limited by available CPUs. Stat passes use up to 16. With 1, document reads and stat passes run on their calling thread. |
 
 ## Search
 
@@ -114,20 +114,20 @@ scope when nothing matched, then writes the end of the output. A span on
 another thread runs beside them.
 At the top, `search` and `flush` follow each other the same way, and
 `flush` ends just before `total`. A row is there only when its code ran:
-with `--store-docs`, `check` holds no `watchman`, `stat` or `discovery`.
+with `--store-docs`, `check` holds no `watchman`, `stat` or `discovery`, it is empty and on no thread of its own, and there is no `wait`.
 
 | span | what it times |
 |---|---|
 | `search` | the search of the local index: from the moment the index is found, which is after the argv parse and, when a local index answers in place of `--server` or `FMGREP_SERVER`, after the warning |
 | `manifest` | map and decode `manifest.bin`: its header and tables, not its path text |
-| `load` | `open`, `index` and `wait`, then note the files that changed |
+| `load` | `open`, `index` and `wait` (not with `--store-docs`), then note the files that changed |
 | `open` | open the documents and the shard files |
 | `index` | load each shard's FM-index |
-| `check` | check which files changed, on its own thread; in the files layout, first check the UTF-8 of every path |
+| `check` | check which files changed, on its own thread (with `--store-docs`, an empty span: nothing changes); in the files layout, first check the UTF-8 of every path |
 | `watchman` | ask watchman what changed, and re-check what it names; at 50,000 files or more |
 | `stat` | stat every indexed file, when watchman cannot say |
 | `discovery` | find the files added since indexing, on its own thread, when watchman cannot say |
-| `wait` | after the index load, wait for `check` and `discovery` to end |
+| `wait` | after the index load, wait for `check` and `discovery` to end; not there with `--store-docs` |
 | `query` | answer the terms and write their matches to the output buffer, which goes to stdout each time it fills |
 | `save` | save the watchman token and what differs |
 | `flush` | write what the output buffer still holds: all the output with `--approx-counts`, or with `--json` when it prints no matches; other modes write it after `save`, in no span |

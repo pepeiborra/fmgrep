@@ -4,26 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rayon::prelude::*;
-
 use crate::binary::{MAX_DOC_BYTES, Skip, Text, text, whole_text};
+use crate::pool;
 use crate::verbose::verbose;
 
 /// Documents one read batch holds: bounded by count AND by bytes, so a batch
 /// of huge files cannot raise the walk's peak.
 const READ_BATCH_DOCS: usize = 64;
 const READ_BATCH_BYTES: u64 = 32 << 20;
-/// Reads are latency-bound, not CPU-bound, so the count is capped low.
-const MAX_READ_THREADS: usize = 8;
-
-/// A pool of up to [`MAX_READ_THREADS`] threads for document reads.
-pub fn read_pool() -> Result<rayon::ThreadPool, String> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_READ_THREADS));
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|e| format!("error: cannot start read threads: {e}"))
-}
 
 /// An indexable document and its bytes.
 #[derive(Debug, Clone)]
@@ -269,7 +257,6 @@ pub fn for_each_listed_doc(
         ));
     }
     listed(rels.len());
-    let pool = read_pool()?;
     let mut kept = 0usize;
     let mut skipped = 0usize;
     let mut vanished = 0usize;
@@ -277,7 +264,7 @@ pub fn for_each_listed_doc(
     while at < rels.len() {
         let end = batch_end(&rels, at);
         let batch = &rels[at..end];
-        let read = read_batch(&pool, root, batch, &|(rel, _): &(String, u64)| rel.as_str())?;
+        let read = read_batch(root, batch, &|(rel, _): &(String, u64)| rel.as_str())?;
         for ((rel, _), read) in batch.iter().zip(read) {
             // Deleted since it was listed: as if it had been deleted before the run.
             let Some((raw, stamp)) = read else {
@@ -615,16 +602,19 @@ fn read_doc(root: &Path, rel: &str) -> Result<Option<Read>, String> {
     Ok(Some((bytes, stamp)))
 }
 
-/// `batch`'s documents in `batch` order, read on `pool`, `None` for a file
-/// that is gone; the lowest-index failure wins.
+/// `batch`'s documents in `batch` order, read on the reads pool, `None` for
+/// a file that is gone; the lowest-index failure wins. The initial walk
+/// stops a batch at [`READ_BATCH_DOCS`] or after reaching [`READ_BATCH_BYTES`].
+/// A shard reread submits its whole cut. Both use the reads pool for every
+/// nonempty batch when available, so even a few large reads can overlap.
 pub fn read_batch<T: Sync>(
-    pool: &rayon::ThreadPool,
     root: &Path,
     batch: &[T],
     rel: &(dyn Fn(&T) -> &str + Sync),
 ) -> Result<Vec<Option<Read>>, String> {
-    let read: Vec<_> = pool.install(|| batch.par_iter().map(|t| read_doc(root, rel(t))).collect());
-    read.into_iter().collect()
+    pool::map(pool::Kind::Reads, batch, 0, |t| read_doc(root, rel(t)))
+        .into_iter()
+        .collect()
 }
 
 /// The indexable documents under `root`, bytes included.
@@ -684,13 +674,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    fn pool(threads: usize) -> rayon::ThreadPool {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap()
     }
 
     #[test]
@@ -1018,8 +1001,11 @@ mod tests {
         fn rel((r, _): &(String, u64)) -> &str {
             r
         }
-        let one = read_batch(&pool(1), &dir, &rels, &rel).unwrap();
-        let many = read_batch(&pool(4), &dir, &rels, &rel).unwrap();
+        let one: Vec<_> = (rels.iter())
+            .map(|r| read_doc(&dir, rel(r)))
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let many = read_batch(&dir, &rels, &rel).unwrap();
         assert_eq!(one, many);
         let docs = discover_index_docs(&dir).unwrap();
         assert_eq!(docs.len(), n);
@@ -1045,14 +1031,14 @@ mod tests {
             std::fs::create_dir(&path).unwrap();
             rels.push(rel);
         }
-        for threads in [1usize, 4] {
-            let err = read_batch(&pool(threads), &dir, &rels, &String::as_str)
-                .expect_err("unreadable files must fail");
-            assert!(err.contains("shut-01.c"), "threads={threads} got: {err}");
+        for slice in [&rels[..], &rels[..3]] {
+            let err =
+                read_batch(&dir, slice, &String::as_str).expect_err("unreadable files must fail");
+            assert!(err.contains("shut-01.c"), "len={} got: {err}", slice.len());
         }
         // A missing file is not a failure: it comes back as `None`.
         let mixed = ["big.c".to_string(), "gone.c".to_string()];
-        let read = read_batch(&pool(4), &dir, &mixed, &String::as_str).unwrap();
+        let read = read_batch(&dir, &mixed, &String::as_str).unwrap();
         assert_eq!(
             read.iter().map(Option::is_some).collect::<Vec<_>>(),
             [true, false]
@@ -1105,13 +1091,13 @@ mod tests {
         })
         .unwrap();
         let rels: Vec<String> = walked.iter().map(|(p, _, _)| p.clone()).collect();
-        let reread = read_batch(&read_pool().unwrap(), &dir, &rels, &String::as_str).unwrap();
+        let reread = read_batch(&dir, &rels, &String::as_str).unwrap();
         for ((_, bytes, stamp), got) in walked.iter().zip(&reread) {
             let got = got.as_ref().unwrap();
             assert_eq!((bytes, stamp), (&got.0, &got.1));
         }
         let gone = ["gone.c".to_string()];
-        let none = read_batch(&read_pool().unwrap(), &dir, &gone, &String::as_str).unwrap();
+        let none = read_batch(&dir, &gone, &String::as_str).unwrap();
         assert_eq!(none, [None]);
         let _ = std::fs::remove_dir_all(&dir);
     }

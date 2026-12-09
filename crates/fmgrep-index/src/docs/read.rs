@@ -36,8 +36,7 @@ pub fn read_cut(shard: &Path, cut: &Cut) -> Result<Vec<Document>, String> {
 /// The documents of `cut` re-read from the files under `root`; a file whose
 /// mtime or text moved since the walk read it is refused by path.
 pub fn read_files(root: &Path, cut: &Cut) -> Result<Vec<Document>, String> {
-    let pool = crate::walk::read_pool()?;
-    let read = crate::walk::read_batch(&pool, root, &cut.paths, &String::as_str)?;
+    let read = crate::walk::read_batch(root, &cut.paths, &String::as_str)?;
     let mut out = Vec::with_capacity(read.len());
     for (at, (id, read)) in cut.docs.clone().zip(read).enumerate() {
         // Its id and length are already announced: a vanished file is a change.

@@ -19,6 +19,7 @@ use crate::docs::{Cut, Cuts};
 use crate::fold::{fold_intervals, locate_intervals, walked_count};
 use crate::pattern::PreparedPattern;
 use crate::plan::{plan_from_labels, shard_label, shard_text_bytes};
+use crate::pool::SERIAL_SHARDS;
 use crate::probe::{Answer, Query};
 use crate::sharded::build::{build_shards, refuse};
 use crate::sharded::shard::{Shard, ShardMeta, Structure, encode_shard, sample_probes, self_check};
@@ -274,18 +275,20 @@ impl DocfmIndex {
             .filter(|(_, meta)| within.is_none_or(|w| meta.overlaps(w)))
             .collect();
         let slots: Vec<usize> = open.iter().map(|&(slot, _)| slot).collect();
-        let checked: Vec<Result<(ShardMeta, Structure), String>> = open
-            .into_par_iter()
-            .zip(map_slots(blobs, &slots)?)
-            .map(|((slot, meta), blob)| {
-                let structure =
-                    docfm::FmIndex::view(blob).map_err(|e| format!("shard slot {slot}: {e}"))?;
-                let structure = meta
-                    .admit(structure)
-                    .map_err(|e| format!("shard slot {slot}: {e}"))?;
-                Ok((meta, structure))
-            })
-            .collect();
+        let blob_of = map_slots(blobs, &slots)?;
+        let admit = |((slot, meta), blob): ((usize, ShardMeta), Blob)| -> Result<(ShardMeta, Structure), String> {
+            let structure =
+                docfm::FmIndex::view(blob).map_err(|e| format!("shard slot {slot}: {e}"))?;
+            let structure = meta
+                .admit(structure)
+                .map_err(|e| format!("shard slot {slot}: {e}"))?;
+            Ok((meta, structure))
+        };
+        let checked: Vec<Result<(ShardMeta, Structure), String>> = if open.len() <= SERIAL_SHARDS {
+            open.into_iter().zip(blob_of).map(admit).collect()
+        } else {
+            open.into_par_iter().zip(blob_of).map(admit).collect()
+        };
         let (metas, shards) = checked
             .into_iter()
             .collect::<Result<(Vec<_>, Vec<_>), _>>()?;

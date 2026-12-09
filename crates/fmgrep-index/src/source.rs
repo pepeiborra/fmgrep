@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use rayon::prelude::*;
-
 use crate::Stamp;
 use crate::diagnostic::Diagnostic;
 use crate::manifest::{Checked, FileTable};
@@ -135,9 +133,8 @@ const IGNORED: u8 = 3;
 const KIND: u8 = 3;
 const WARNED: u8 = 4;
 
-/// Docs above this are statted on several threads.
+/// Docs above this are statted on the stats pool.
 const PARALLEL_STAT_MIN: usize = 64;
-const STAT_THREADS: usize = 16;
 
 /// What stats and reads learned about each doc.
 struct Known {
@@ -497,16 +494,9 @@ fn timed(
     }
 }
 
-/// `f` of each item, in order; on a pool of [`STAT_THREADS`] above [`PARALLEL_STAT_MIN`] items.
+/// `f` of each item, in order; on the stats pool above [`PARALLEL_STAT_MIN`] items.
 fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    if items.len() > PARALLEL_STAT_MIN
-        && let Ok(pool) = rayon::ThreadPoolBuilder::new()
-            .num_threads(STAT_THREADS)
-            .build()
-    {
-        return pool.install(|| items.par_iter().map(&f).collect());
-    }
-    items.iter().map(f).collect()
+    crate::pool::map(crate::pool::Kind::Stats, items, PARALLEL_STAT_MIN, f)
 }
 
 /// How a load's check learned what changed since the index.
