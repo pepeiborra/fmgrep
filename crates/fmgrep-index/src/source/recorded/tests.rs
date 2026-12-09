@@ -354,6 +354,25 @@ fn ignore_scopes_name_the_dir_of_a_moved_row_and_the_root_above_it() {
     assert_eq!(scopes(), (vec![String::new()], all));
 }
 
+/// A row `../.gitignore` of a root reached through a symlink is the file
+/// beside the root as its path says, not the one beside what it points to.
+#[cfg(unix)]
+#[test]
+fn a_row_above_a_symlinked_root_is_stat_ed_through_the_lexical_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (lex, phys) = (tmp.path().join("lex"), tmp.path().join("phys"));
+    std::fs::create_dir_all(&lex).unwrap();
+    std::fs::create_dir_all(phys.join("sub")).unwrap();
+    std::os::unix::fs::symlink(phys.join("sub"), lex.join("root")).unwrap();
+    std::fs::write(lex.join(".gitignore"), b"x\n").unwrap();
+    std::fs::write(phys.join(".gitignore"), b"a longer file\n").unwrap();
+    let tree = Root::open(&lex.join("root"));
+    let want = crate::walk::stamp(&lex.join(".gitignore"));
+    assert!(want.is_some());
+    assert_ne!(want, crate::walk::stamp(&phys.join(".gitignore")));
+    assert_eq!(stat_ignore(&tree, "../.gitignore"), want);
+}
+
 #[test]
 fn direct_skips_each_subdirectory_run() {
     let paths = ["a", "a-b", "a.c", "a/b", "a/b/c", "a/d", "a0", "b"];
