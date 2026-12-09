@@ -339,7 +339,7 @@ pub fn answer_expr(
             leaves: &is_walked,
             located_us: &located_us,
             row_us: loaded.locate_us,
-            doc_lens: &manifest.doc_lens,
+            doc_ends: &manifest.doc_ends,
         };
         demote::decide(&mut plan, band, &stage1, &walked, &mut read_us);
     }
@@ -731,7 +731,7 @@ pub fn warm_band(
     docs.begin();
     let fresh: Vec<usize> = (0..manifest.files.len())
         .filter(|&d| {
-            manifest.doc_lens.length(d) != Ok(0) && docs.changed().binary_search(&d).is_err()
+            manifest.doc_ends.length(d) != Ok(0) && docs.changed().binary_search(&d).is_err()
         })
         .collect();
     let ids = demote::spread(&fresh, demote::SAMPLE_DOCS);

@@ -82,12 +82,13 @@ fn stored_docs_index_writes_both_shards_and_tables() {
     let (manifest, docs, blobs) = read_back(&output);
     assert_eq!(manifest.format, MANIFEST_FORMAT);
     assert!(manifest.store_docs && manifest.corpus_root.is_none());
-    assert_eq!(*manifest.doc_lens, [12, 2, 0]);
-    assert_eq!(manifest.doc_lens.iter().sum::<u64>(), manifest.num_bytes);
+    let lens = lengths(&manifest.doc_ends);
+    assert_eq!(lens, [12, 2, 0]);
+    assert_eq!(lens.iter().sum::<u64>(), manifest.num_bytes);
 
     let doc_shard = std::fs::read(output.join(DOCS_SHARD)).unwrap();
     assert_eq!(doc_shard, b"printk hellozz");
-    let offsets = shard_offsets(&manifest.doc_lens).unwrap();
+    let offsets = shard_offsets(&lens).unwrap();
     assert_eq!(*offsets.last().unwrap(), doc_shard.len() as u64);
     for (i, doc) in docs.iter().enumerate() {
         let (lo, hi) = (offsets[i] as usize, offsets[i + 1] as usize);

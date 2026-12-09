@@ -1,6 +1,6 @@
 # Index format
 
-The on-disk layout `fmgrep index` writes (manifest format 9): what each
+The on-disk layout `fmgrep index` writes (manifest format 10): what each
 file holds and the rules a reader relies on.
 
 ## Directory
@@ -33,17 +33,17 @@ JSON object on one line, in this order.
 
 | field | type | meaning |
 |---|---|---|
-| `format` | u32 | `9` |
+| `format` | u32 | `10` |
 | `store_docs` | bool | documents are in `docs.shard`, not read from the tree |
 | `num_docs` | u64 | documents indexed |
-| `num_bytes` | u64 | sum of `doc_lens` |
+| `num_bytes` | u64 | sum of the document lengths |
 | `bom_bytes` | u64 | leading UTF-8 BOM bytes over all documents |
 | `index_size_bytes` | u64 | the structures' size, plus the document text with `store_docs`; an accounting figure, not a file size |
 | `build_time_us` | u64 | the index wall: walk, construction, blob flush and the check of the served commit |
 | `index_started_ns` | i64 | when the index began, before it listed or read anything, in ns since the epoch |
 | `files` | [string] | corpus-relative path per document, by id |
 | `blobs` | [string] | one `shard-<start>-<end>.bin` label per shard |
-| `doc_lens` | [u64] | byte length per document, parallel to `files` |
+| `doc_lens` | [u64] | byte length per document, parallel to `files`; the manifest holds them as `doc_ends`, where each document ends ([Layout](#layout)) |
 | `blob_lens` | [u64] | byte length per blob, parallel to `blobs` |
 | `corpus_root` | string | absolute path of the tree; present iff not `store_docs` |
 | `commit` | `{vcs, id}` | the served commit: the commit whose files the documents are, byte for byte; only with `store_docs`, and optional |
@@ -119,7 +119,7 @@ The sections follow, in this order, each right after the one before:
 
 | section | bytes | holds |
 |---|---|---|
-| `doc_lens` | 8 per document | one u64 per document |
+| `doc_ends` | 8 per document | where each document ends in the documents, concatenated: the sum of the lengths up to and with it; the last is `num_bytes` |
 | path ends | 8 per document | where each path ends in the path text |
 | `blob_lens` | 8 per shard | one u64 per shard |
 | label ends | 8 per shard | where each label ends in the label text |
@@ -131,7 +131,7 @@ The sections follow, in this order, each right after the one before:
 
 A path starts where the one before it ends; the first starts at 0. Labels
 follow the same rule. The file ends where the path text ends. One count
-gives the length of two tables: `num_docs` for `files` and `doc_lens`,
+gives the length of two tables: `num_docs` for `files` and `doc_ends`,
 shards for `blobs` and `blob_lens`.
 
 The served commit section holds `git 1a2b...`: the VCS, one space, then
@@ -149,9 +149,11 @@ compare its checkout for want of a served commit says it
 git's and fmgrep's, and can name paths of the machine that built the
 index.
 
-Format 9 added the `why_no_commit` length and section to format 8, which
-no release wrote: an index of format 8 is refused by its number, and
-re-indexing writes format 9.
+Format 10 writes where each document ends where format 9 wrote its length,
+so a search sizes a document, or any run of them, from two ends. An index
+of 0.2.0 has format 9: it is refused by its number, and `fmgrep index`
+again writes format 10. Format 9 added the `why_no_commit` length and
+section to format 8, which no release wrote.
 
 ### Checks
 
@@ -159,17 +161,16 @@ A load maps `manifest.bin` and reads its header, then its tables. It
 refuses, with exit 2:
 
 - a file that does not start with the magic;
-- a `format` other than 9, read before anything else, naming the remedy:
+- a `format` other than 10, read before anything else, naming the remedy:
   re-run `fmgrep index`. Old indexes are refused, never upgraded. An
   index of format 7 or older has a `manifest.json` instead, and is refused
   by the format that file records;
 - flag bits other than bit 0;
 - a file size other than the one the counts, the lengths and the last ends
   give (`is truncated`, or bytes past the last section). The counts are
-  checked against the file size before any table is read; the tables are
-  read ahead only once the magic and the format are known and the file
-  holds every table the header counts;
-- path or label ends that go back, or label ends inside a character;
+  checked against the file size before any table is read;
+- a last document end other than `num_bytes`;
+- label ends that go back, or inside a character;
 - a `corpus_root`, served commit, `why_no_commit` or label that is not UTF-8;
 - a served commit that is not a VCS name (lowercase ASCII letters and
   digits), one space and an id of lowercase hex digits;
@@ -181,17 +182,24 @@ refuses, with exit 2:
 - labels that do not partition `0..num_docs`, or a `blobs.shard` whose
   length is not the sum of `blob_lens`.
 
-The path text is not read at load: a search uses a few of its paths. A
-path is checked when it is read, and refused, with exit 2, if it is not
-UTF-8 or if an end cuts it inside a character; either way the refusal
-says the manifest "holds a path that is not UTF-8". A search checks every
-path a term may print before it prints the first line of that term, and
-every path a PATH or glob filter reads, even one it would not print. A
-request of several terms, which the CLI does not send, prints the terms
-before the one that reads the damaged path, then stops. What reads every
-path checks all of the text once, first: a search or `fmgrep status` of
-the files layout, at load; `fmgrep serve`, at start; `fmgrep status --json`. That check says "holds
-a path that is not UTF-8", or names the first path an end "cuts inside a
+The path text and the ends of the paths and the documents are not read
+at load: a search uses a few of them, and only the last end of each
+table is checked there. A path is checked when it is read, and refused,
+with exit 2, if its range is not between the end before it and the last
+end (the refusal says the manifest "records an invalid range for path
+N"), if it is not UTF-8 or if an end cuts it inside a character (it says
+the manifest "holds a path that is not UTF-8"). A document is checked as
+the search reads it: its range must lie between the end before it and
+the last end, or the refusal says the manifest "records an invalid range
+for document N"; a search that reads no such document does not see the
+damage. A search checks every path a term may print before it prints the
+first line of that term, and every path a PATH or glob filter reads,
+even one it would not print. A request of several terms, which the CLI
+does not send, prints the terms before the one that reads the damaged
+path, then stops. What reads every path checks all of the text once,
+first: a search or `fmgrep status` of the files layout, at load; `fmgrep
+serve`, at start; `fmgrep status --json`. That check says "holds a path
+that is not UTF-8", or names the first path an end "cuts inside a
 character". So a damaged path is refused by the first command that reads
 it; `fmgrep status` of `--store-docs` without `--json`, and a search of
 `--store-docs` that reads only other paths, answer.
@@ -561,7 +569,7 @@ but is damaged in its data can miscount, and can fail a search with
 `8 x num_docs` bytes: the mtime of each document at index time, as a
 little-endian i64 in nanoseconds since the epoch, by id. Then 16 bytes per
 document read from UTF-16, ascending by id: its id and its file length, as
-little-endian u64s. With `doc_lens`, or that file length, it forms the
+little-endian u64s. With the length of the document, or that file length, it forms the
 `(size, mtime)` stamp that a load checks every file against. Any other
 size, order or id is refused with exit 2.
 
@@ -611,7 +619,7 @@ not list it.
 
 ## docs.shard
 
-The documents concatenated, by id, with no separators; `doc_lens` slices
+The documents concatenated, by id, with no separators; `doc_ends` slices
 them. They are stored as indexed: UTF-8 BOMs included, UTF-16 decoded.
 
 ## Served commit

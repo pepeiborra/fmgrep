@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rayon::prelude::*;
 
 use crate::diagnostic::Diagnostic;
-use crate::manifest::{Checked, DOCS_SHARD, FileTable, Lens, Manifest, shard_offsets};
+use crate::manifest::{Checked, DOCS_SHARD, EndTable, FileTable, Manifest};
 use crate::pool;
 use crate::source::{Files, Index, Learned, Recorded, Stamps};
 
@@ -81,7 +81,7 @@ struct FetchWorker {
 }
 
 enum Source {
-    Shard { path: PathBuf, offsets: Vec<u64> },
+    Shard { path: PathBuf },
     Files(Box<Files>),
 }
 
@@ -90,8 +90,8 @@ enum Source {
 /// opened until a batch has a non-empty read.
 pub struct DocStore {
     source: Source,
-    /// The manifest's `doc_lens`, shared, not copied.
-    lens: Lens,
+    /// The manifest's document ends, shared, not copied.
+    lens: EndTable,
     cache: HashMap<usize, Vec<u8>>,
     cached_bytes: u64,
     max_cached_bytes: u64,
@@ -224,7 +224,6 @@ impl DocStore {
         let source = match (manifest.store_docs, corpus_root) {
             (true, _) => Source::Shard {
                 path: index_dir.join(DOCS_SHARD),
-                offsets: shard_offsets(&manifest.doc_lens)?,
             },
             (false, root) => {
                 let root = manifest.tree(root);
@@ -246,17 +245,20 @@ impl DocStore {
                 Source::Files(Box::new(files))
             }
         };
-        Ok(Self::of(source, manifest.doc_lens.clone()))
+        Ok(Self::of(source, manifest.doc_ends.clone()))
     }
 
     /// The text files `rels` under `root`, which no index describes: each
     /// is read whole by every term that scans it.
     pub fn listed(root: PathBuf, rels: &[String]) -> Result<Self, String> {
         let files = Files::listed(root, rels)?;
-        Ok(Self::of(Source::Files(Box::new(files)), Vec::new().into()))
+        Ok(Self::of(
+            Source::Files(Box::new(files)),
+            EndTable::default(),
+        ))
     }
 
-    fn of(source: Source, lens: Lens) -> Self {
+    fn of(source: Source, lens: EndTable) -> Self {
         Self {
             source,
             lens,
@@ -279,16 +281,18 @@ impl DocStore {
 
     #[cfg(test)]
     fn shard(path: PathBuf, doc_lens: &[u64]) -> Result<Self, String> {
-        let offsets = shard_offsets(doc_lens)?;
         Ok(Self::of(
-            Source::Shard { path, offsets },
-            doc_lens.to_vec().into(),
+            Source::Shard { path },
+            EndTable::from_lengths(doc_lens.iter().copied())?,
         ))
     }
 
     #[cfg(test)]
     fn files(files: Files, doc_lens: &[u64]) -> Self {
-        Self::of(Source::Files(Box::new(files)), doc_lens.to_vec().into())
+        Self::of(
+            Source::Files(Box::new(files)),
+            EndTable::from_lengths(doc_lens.iter().copied()).unwrap(),
+        )
     }
 
     /// Joined before it returns: the stale set is known on return.
@@ -505,10 +509,11 @@ impl DocStore {
     /// Whether indexed doc `id` starts with a UTF-8 BOM, as stored.
     fn has_bom(&self, id: usize) -> Result<bool, String> {
         let mut head = [0u8; 3];
+        let range = self.lens.range(id)?;
         match &self.source {
-            _ if self.lens.length(id)? < 3 => return Ok(false),
-            Source::Shard { path, offsets } => std::fs::File::open(path)
-                .and_then(|f| pread_exact(&f, &mut head, offsets[id]))
+            _ if range.end - range.start < 3 => return Ok(false),
+            Source::Shard { path } => std::fs::File::open(path)
+                .and_then(|f| pread_exact(&f, &mut head, range.start))
                 .map_err(|e| format!("error: cannot read {}: {e}", path.display()))?,
             // A query that leaves files out needs a served commit, which
             // only stored docs have.
@@ -568,15 +573,25 @@ impl DocStore {
         if doc_idx >= self.lens.len() && self.is_stale(doc_idx) {
             return Ok((0, 0));
         }
-        let Some(&len) = self.lens.get(doc_idx) else {
+        if doc_idx >= self.lens.len() {
             return Err(format!(
                 "error: doc id {doc_idx} out of range for index with {} doc(s)",
                 self.lens.len()
             ));
-        };
-        let lo = match &self.source {
-            Source::Shard { offsets, .. } => offsets[doc_idx],
-            Source::Files(_) => 0,
+        }
+        let (lo, len) = match &self.source {
+            Source::Shard { .. } => {
+                let range = self.lens.range(doc_idx)?;
+                (range.start, range.end - range.start)
+            }
+            // The files layout uses the length only as a stamp. A damaged one
+            // stamps nothing: the stat pass has marked the document stale,
+            // and it is read whole whatever length is asked for.
+            Source::Files(_) => match self.lens.length(doc_idx) {
+                Ok(len) => (0, len),
+                Err(_) if self.is_stale(doc_idx) => (0, 0),
+                Err(why) => return Err(why),
+            },
         };
         let len: usize = len.try_into().map_err(|_| {
             format!("error: doc id {doc_idx} holds {len} bytes, past addressable memory")

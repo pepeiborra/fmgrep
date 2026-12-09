@@ -4,7 +4,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::blobs::{create_sink, finish_sink};
 use crate::docs;
-use crate::manifest::{MANIFEST_FORMAT, Manifest, create_output_dir, write_manifest};
+use crate::manifest::{EndTable, MANIFEST_FORMAT, Manifest, create_output_dir, write_manifest};
 use crate::plan::shard_bytes;
 use crate::served;
 use crate::sharded::DocfmIndex;
@@ -126,7 +126,7 @@ pub fn run_index(req: &IndexRequest<'_>) -> Result<IndexSummary, String> {
             index_started_ns: i64::try_from(since_epoch.as_nanos()).unwrap_or(i64::MAX),
             files: docs.paths.into_iter().collect(),
             blobs,
-            doc_lens: docs.lens.into(),
+            doc_ends: EndTable::from_lengths(docs.lens)?,
             blob_lens,
             corpus_root: docs.root,
             commit: commit.as_ref().and_then(|c| c.as_ref().ok().cloned()),

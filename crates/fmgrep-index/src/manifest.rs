@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 mod bin;
 mod files;
 
+pub use files::{Checked, EndTable, FileTable, partition_ids};
 #[cfg(any(test, feature = "test-support"))]
-pub use files::damaged;
-pub use files::{Checked, FileTable, Lens, partition_ids};
+pub use files::{damaged, damaged_ends};
 
 /// On-disk manifest format written by `index`; every other format is
 /// refused (re-run `index`).
-pub const MANIFEST_FORMAT: u32 = 9;
+pub const MANIFEST_FORMAT: u32 = 10;
 
 /// The manifest, in the layout of [`bin`].
 pub const MANIFEST_BIN: &str = "manifest.bin";
@@ -62,10 +62,12 @@ pub struct Manifest {
     pub files: FileTable,
     /// Blob inventory: one `shard-<start>-<end>.bin` label per shard.
     pub blobs: Vec<String>,
-    /// Raw byte length per doc, parallel to `files`: sizes docs without
-    /// reading them, slices [`DOCS_SHARD`], and is the files layout's size
-    /// stamp.
-    pub doc_lens: Lens,
+    /// Where each doc ends in the concatenation of the docs, parallel to
+    /// `files`: sizes docs without reading them, slices [`DOCS_SHARD`], and
+    /// is the files layout's size stamp. `status --json` prints the docs'
+    /// byte lengths as `doc_lens`.
+    #[serde(rename = "doc_lens")]
+    pub doc_ends: EndTable,
     /// Raw byte length per blob, parallel to `blobs`: slices [`BLOBS_SHARD`],
     /// and its sum is the shard's expected byte count.
     pub blob_lens: Vec<u64>,
@@ -108,7 +110,7 @@ impl Manifest {
             index_started_ns: 0,
             files: FileTable::default(),
             blobs: Vec::new(),
-            doc_lens: Vec::new().into(),
+            doc_ends: EndTable::default(),
             blob_lens: Vec::new(),
             corpus_root: Some(root.display().to_string()),
             commit: None,
@@ -284,11 +286,11 @@ fn validate(manifest: &Manifest, manifest_path: &Path) -> Result<(), String> {
             manifest.bom_bytes, manifest.num_bytes,
         ));
     }
-    if manifest.doc_lens.len() != manifest.files.len() {
+    if manifest.doc_ends.len() != manifest.files.len() {
         return Err(format!(
             "error: manifest per-doc tables skew (files={} doc_lens={}); refusing a tampered index",
             manifest.files.len(),
-            manifest.doc_lens.len(),
+            manifest.doc_ends.len(),
         ));
     }
     if manifest.blob_lens.len() != manifest.blobs.len() {
@@ -344,10 +346,10 @@ fn read_docs(dir: &Path, manifest: &Manifest) -> Result<Vec<crate::Document>, St
             manifest.num_bytes,
         ));
     }
-    let offsets = shard_offsets(&manifest.doc_lens)?;
     let mut docs = Vec::with_capacity(manifest.files.len());
     for (pos, name) in manifest.files.checked()?.iter().enumerate() {
-        let (lo, hi) = (offsets[pos] as usize, offsets[pos + 1] as usize);
+        let range = manifest.doc_ends.range(pos)?;
+        let (lo, hi) = (range.start as usize, range.end as usize);
         let bytes = bytes.get(lo..hi).ok_or_else(|| {
             format!(
                 "error: doc {pos} range [{lo}..{hi}] exceeds {} ({} byte(s)); refusing a skewed index",
@@ -397,7 +399,7 @@ mod tests {
             index_started_ns: 0,
             files: (0..docs.len()).map(|i| format!("doc{i}.txt")).collect(),
             blobs: (0..blobs.len()).map(|i| format!("{i:08}.bin")).collect(),
-            doc_lens: docs.iter().map(|d| d.len() as u64).collect(),
+            doc_ends: EndTable::from_lengths(docs.iter().map(|d| d.len() as u64)).unwrap(),
             blob_lens: blobs.iter().map(|b| b.len() as u64).collect(),
             corpus_root: None,
             commit: None,
@@ -436,7 +438,7 @@ mod tests {
             index_started_ns: 9,
             files: ["a/one.hs", "b/two.hs"].into_iter().collect(),
             blobs: vec!["shard-00000000-00000002.bin".into()],
-            doc_lens: vec![6, 4].into(),
+            doc_ends: EndTable::from_lengths([6, 4]).unwrap(),
             blob_lens: vec![11],
             corpus_root: Some("/corpus".into()),
             commit: None,
@@ -466,7 +468,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} missing or out of order in {json}"));
             at += pos + key.len();
         }
-        assert!(json.starts_with("{\"format\":9,"), "{json}");
+        assert!(json.starts_with("{\"format\":10,"), "{json}");
+        // The manifest holds where the documents end; the JSON, their lengths.
+        assert!(json.contains("\"doc_lens\":[6,4],"), "{json}");
         for gone in ["engine", "index_name", "num_files_indexed"] {
             assert!(!json.contains(&format!("\"{gone}\"")), "{gone}: {json}");
         }
@@ -606,7 +610,7 @@ mod tests {
         // A write that fails keeps the manifest there was, and leaves no
         // temporary file.
         let mut skewed = manifest.clone();
-        skewed.doc_lens = skewed.doc_lens[1..].to_vec().into();
+        skewed.doc_ends = EndTable::from_lengths([5]).unwrap();
         let err = write_manifest(&dir, &skewed).unwrap_err();
         assert!(
             err.contains("cannot write") && err.contains("skew"),
@@ -622,7 +626,7 @@ mod tests {
         // Every other layout fails at the explicit format check — never a
         // flag or size error, never a silent rebuild.
         let tmp = tempfile::tempdir().unwrap();
-        for format in [1u32, 2, 3, 4, 5, 7, 8, 12] {
+        for format in [1u32, 2, 3, 4, 5, 7, 8, 9, 12] {
             let dir = tmp.path().join(format!("idx{format}"));
             stage(&dir, &[b"hello"], &[b"blob"]);
             patch(&dir, 8, &format.to_le_bytes());
@@ -631,7 +635,7 @@ mod tests {
             assert_eq!(
                 err,
                 format!(
-                    "error: unsupported manifest format {format} in {} (want 9); re-run `index` with this binary",
+                    "error: unsupported manifest format {format} in {} (want 10); re-run `index` with this binary",
                     dir.join(MANIFEST_BIN).display()
                 )
             );
@@ -645,14 +649,15 @@ mod tests {
         let json = tmp.path().join(MANIFEST_JSON);
         let want = |format: &str| {
             format!(
-                "error: unsupported manifest format{format} in {} (want 9); re-run `index` with this binary",
+                "error: unsupported manifest format{format} in {} (want 10); re-run `index` with this binary",
                 json.display()
             )
         };
         for (raw, format) in [
             (r#"{"format":7,"store_docs":true,"files":[]}"#, " 7"),
             (r#"{"format":1,"engine":"fmgrep"}"#, " 1"),
-            (r#"{"format":9}"#, ""),
+            (r#"{"format":9}"#, " 9"),
+            (r#"{"format":10}"#, ""),
             (r#"{"files":[]}"#, ""),
             ("not json", ""),
         ] {
@@ -796,8 +801,7 @@ mod tests {
     fn wrapped_length_table_sum_refused_loudly() {
         // `blob_lens = [u64::MAX, S+1]` wraps to the real shard size S: a
         // wrapping check would pass, then the offset subtraction would
-        // underflow into a gigantic allocation. Refuse loudly instead — and
-        // the same holds for `doc_lens` through the shared prefix sums.
+        // underflow into a gigantic allocation. Refuse loudly instead.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("idx");
         stage(&dir, &[b"hello world", b"bye"], &[b"aa", b"bb"]);
@@ -808,11 +812,9 @@ mod tests {
         let err = load_index(&dir).unwrap_err();
         assert!(err.contains("skewed"), "wrapped blob sum got: {err}");
 
-        let dir = tmp.path().join("idx2");
-        stage(&dir, &[b"hello world", b"bye"], &[b"aa", b"bb"]);
-        rewrite(&dir, |m| m.doc_lens = vec![u64::MAX, 1].into());
-        let err = load_index(&dir).unwrap_err();
-        assert!(err.contains("skewed"), "overflowing doc_lens got: {err}");
+        // The same holds for the lengths of the documents.
+        let err = EndTable::from_lengths([u64::MAX, 1]).unwrap_err();
+        assert!(err.contains("skewed"), "overflowing doc lengths got: {err}");
     }
 
     #[test]

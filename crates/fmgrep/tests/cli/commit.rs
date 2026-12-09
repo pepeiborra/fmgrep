@@ -1062,12 +1062,12 @@ fn status_reports_the_served_commit() {
     let (index, _) = s.index(&repo, "idx");
     let (_server, addr) = s.serve(&index, &[]);
     let status = s.status(&addr);
-    assert_eq!(status["format"], 9);
+    assert_eq!(status["format"], 10);
     assert_eq!(status["commit"]["vcs"], "git");
     assert_eq!(status["commit"]["id"], s.head(&repo));
     let lines = s.status_lines(&addr);
     let commit = format!("commit: git {}", s.head(&repo));
-    assert_eq!(lines[1], "format: 9", "{lines:?}");
+    assert_eq!(lines[1], "format: 10", "{lines:?}");
     // Then the reason, which an index of a commit does not have.
     let n = lines.len();
     assert_eq!(

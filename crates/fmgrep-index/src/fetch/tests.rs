@@ -1065,3 +1065,41 @@ fn concurrent_fetches_saturating_both_pools_do_not_deadlock() {
         }
     });
 }
+
+#[test]
+fn a_forged_document_end_reads_the_files_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let docs: [&[u8]; 3] = [b"aaa", b"bbbb", b"cc"];
+    let fix = stage_files(tmp.path(), &docs);
+    // The files layout uses a length only as a stamp: 1 and 2 are read whole.
+    let mut store = reader(&fix);
+    store.lens = crate::manifest::damaged_ends(&[3, 1 << 40, 9]);
+    store.stat_all(fix.paths(), &mut Vec::new());
+    store.begin();
+    assert_eq!(store.stale(), [1, 2]);
+    let got = fetch_map_parallel(&mut store, &fix, &[0, 1, 2], 1, |_, raw| raw.len());
+    assert_eq!(got, Ok(vec![(0, 3), (1, 4), (2, 2)]));
+}
+
+#[test]
+fn a_forged_document_end_fails_only_the_fetch_that_reads_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let docs: [&[u8]; 3] = [b"aaa", b"bbbb", b"cc"];
+    let fix = stage(tmp.path(), &docs, true);
+    // Document 1 ends far past the last end: 1 and 2 have no range.
+    let forged = crate::manifest::damaged_ends(&[3, 1 << 40, 9]);
+    let fetch = |ids: &[usize]| {
+        let mut store = reader(&fix);
+        store.lens = forged.clone();
+        fetch_map_parallel(&mut store, &fix, ids, 1, |_, raw| raw.len())
+    };
+    assert_eq!(fetch(&[0]), Ok(vec![(0, 3)]));
+    for ids in [&[1][..], &[0, 1], &[2]] {
+        let err = fetch(ids).unwrap_err();
+        assert!(
+            err.contains("idx/manifest.bin records an invalid range for document")
+                && err.ends_with("re-run `index`"),
+            "{ids:?}: {err}"
+        );
+    }
+}

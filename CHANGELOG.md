@@ -5,7 +5,7 @@
 ### Breaking changes
 
 - `fmgrep trust` is a command: search for the word with `fmgrep -- trust`.
-- An index of 0.2.0 that holds an empty file is refused, and the error says to re-run `fmgrep index`: a shard now indexes each empty file as a document. Run `fmgrep index` again; an index with no empty file reads as before.
+- An index written by 0.2.0 is refused, and the error says to re-run `fmgrep index`: the index format is now 10, where 0.2.0 wrote 9, and a shard now indexes each empty file as a document. Run `fmgrep index` again; a client and a server must be the same version.
 
 ### New
 
@@ -44,7 +44,9 @@
 
 - A search opens an index by checking each shard's header and that its sections fit, and reads none of the data, so the open does not grow with the index. A shard whose data is damaged can give a wrong count, or fail the search with `error: ...: corrupt docfm blob` and exit 2; it never panics. 0.2.0 made these data checks, and read the marked rows, when it opened each shard, and refused a shard that failed them; `fmgrep status --verify` now makes them. `fmgrep index` still checks each new shard.
 
-- A search builds its thread pools once for the process; 0.2.0 built one for each fetch of documents and each stat pass. A search that reads at most 4 documents of 1 MiB together reads them on the calling thread, and an index of at most 2 shards opens them there; a few large files are still read in parallel. A search of a stored-docs index starts no thread to check for changes, since it has none to find. With `RAYON_NUM_THREADS=1` the fetches and the stat passes run on the calling thread.
+- A search opens the manifest without a pass over its per-file tables. It checks the last end of the paths and of the documents, and each path and document when it reads it: a damaged end fails the search that reads it, with exit 2 and an error that names `manifest.bin` and says to re-run `fmgrep index`, and no other search. 0.2.0 checked every path end at each open, and a search of an index with `--store-docs` built the offset of every document before it read the first. The manifest records where each document ends, and `fmgrep status --json` still prints `doc_lens`. The manifest read-ahead of its tables is gone.
+
+- A search builds its thread pools once for the process; 0.2.0 built one for each fetch of documents and each stat pass of more than 64 files. A search that reads at most 4 unchanged documents of 1 MiB together reads them on the calling thread, and an index of at most 2 shards opens them there; a few large files are still read in parallel. A search of a stored-docs index starts no thread to check for changes, since it has none to find. With `RAYON_NUM_THREADS=1` the fetches and the stat passes run on the calling thread.
 
 ### Fixed
 

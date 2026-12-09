@@ -193,12 +193,12 @@ fn a_demoted_folded_leaf_is_decided_by_reading() {
     // z.c, the last document, cut off the shard: reading it fails.
     let manifest = read_manifest(&index).unwrap();
     assert_eq!(manifest.files.checked().unwrap().iter().last(), Some("z.c"));
-    let offsets = crate::manifest::shard_offsets(&manifest.doc_lens).unwrap();
+    let last = manifest.doc_ends.range(manifest.files.len() - 1).unwrap();
     let shard = std::fs::OpenOptions::new()
         .write(true)
         .open(index.join(DOCS_SHARD))
         .unwrap();
-    shard.set_len(offsets[manifest.files.len() - 1]).unwrap();
+    shard.set_len(last.start).unwrap();
     assert_eq!(
         at(OFF, || printed_expr(&index, &["-i", "-l"], &expr)).unwrap(),
         "a.c\n"

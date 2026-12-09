@@ -135,7 +135,7 @@ fn tcp_server_flag_equals_local_search() {
         assert_eq!(status["files"], DOCS.len(), "{store_docs}");
         assert_eq!(status["num_bytes"], bytes, "{store_docs}");
         assert_eq!(status["store_docs"], store_docs, "{store_docs}");
-        assert_eq!(status["format"], 9, "{store_docs}");
+        assert_eq!(status["format"], 10, "{store_docs}");
         shutdown(&mut server, addr);
         let mut rest = String::new();
         stdout.read_to_string(&mut rest).unwrap();
@@ -672,7 +672,7 @@ fn status_names_what_a_search_uses() {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let lines: Vec<&str> = text.lines().collect();
     let uses = format!("a search here uses the server at {addr} (FMGREP_SERVER)");
-    let head = [uses.as_str(), "format: 9", "store_docs: false", "files: 3"];
+    let head = [uses.as_str(), "format: 10", "store_docs: false", "files: 3"];
     let got = (&lines[..4], lines.last().copied());
     assert_eq!(got, (&head[..], Some("why_no_commit: none")));
     assert_eq!(lines[lines.len() - 2], "commit: none");

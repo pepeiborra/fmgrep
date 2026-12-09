@@ -108,12 +108,12 @@ fn a_regex_without_candidates_reads_only_kept_files() {
     // z.c, the last document, cut off the shard: reading it fails.
     let index = all.join(INDEX_DIR);
     let manifest = read_manifest(&index).unwrap();
-    let offsets = crate::manifest::shard_offsets(&manifest.doc_lens).unwrap();
+    let last = manifest.doc_ends.range(manifest.files.len() - 1).unwrap();
     let shard = std::fs::OpenOptions::new()
         .write(true)
         .open(index.join(DOCS_SHARD))
         .unwrap();
-    shard.set_len(offsets[manifest.files.len() - 1]).unwrap();
+    shard.set_len(last.start).unwrap();
     assert_eq!(
         printed(&all, &[&FILTER[..], &["-c"]].concat(), &["^"]),
         "a.c:2\nsub/c.c:2\n"
@@ -610,12 +610,12 @@ fn a_filtered_literal_reads_or_locates_by_cost() {
     // sub/z.h, the last document, cut off the shard: reading it fails.
     let index = all.join(INDEX_DIR);
     let manifest = read_manifest(&index).unwrap();
-    let offsets = crate::manifest::shard_offsets(&manifest.doc_lens).unwrap();
+    let last = manifest.doc_ends.range(manifest.files.len() - 1).unwrap();
     let shard = std::fs::OpenOptions::new()
         .write(true)
         .open(index.join(DOCS_SHARD))
         .unwrap();
-    shard.set_len(offsets[manifest.files.len() - 1]).unwrap();
+    shard.set_len(last.start).unwrap();
     let sub = ["-g", "sub/**", "-l"];
     assert!(query(&all, &sub, &["printk"]).is_err());
     assert_eq!(printed(&all, &sub, &["alpha"]), "sub/c.c\n");
@@ -647,12 +647,12 @@ fn a_filtered_folded_literal_reads_or_locates_by_cost() {
 fn cut_the_last_document(tree: &Path) {
     let index = tree.join(INDEX_DIR);
     let manifest = read_manifest(&index).unwrap();
-    let offsets = crate::manifest::shard_offsets(&manifest.doc_lens).unwrap();
+    let last = manifest.doc_ends.range(manifest.files.len() - 1).unwrap();
     let shard = std::fs::OpenOptions::new()
         .write(true)
         .open(index.join(DOCS_SHARD))
         .unwrap();
-    shard.set_len(offsets[manifest.files.len() - 1]).unwrap();
+    shard.set_len(last.start).unwrap();
 }
 
 #[test]

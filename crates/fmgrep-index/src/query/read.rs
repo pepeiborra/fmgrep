@@ -5,7 +5,7 @@ use std::fmt::Write;
 use std::ops::{Range, RangeInclusive};
 
 use crate::diagnostic::Diagnostic;
-use crate::manifest::Lens;
+use crate::manifest::EndTable;
 use crate::probe::{Answer, Query};
 use crate::sharded::{DocfmIndex, Walk};
 use crate::verbose::{Us, plural};
@@ -68,7 +68,7 @@ pub fn read_instead(
     terms: &[Option<Readable<'_>>],
     cover: &[Range<usize>],
     kept: impl Iterator<Item = usize>,
-    doc_lens: &Lens,
+    doc_ends: &EndTable,
     costs: Costs,
     plans: bool,
     left_out: &mut Vec<Diagnostic>,
@@ -103,8 +103,10 @@ pub fn read_instead(
     let spreads: Vec<Spread> = (counted.iter().zip(terms.iter().flatten()))
         .map(|(a, t)| {
             let mut bytes = 0u64;
-            for id in a.counts.iter().flat_map(|c| c.0.clone()) {
-                bytes = bytes.saturating_add(doc_lens.length(id)?);
+            for c in &a.counts {
+                // An estimate: a damaged end fails the read that needs it.
+                let span = doc_ends.span(c.0.clone()).unwrap_or(0..0);
+                bytes = bytes.saturating_add(span.end - span.start);
             }
             let total: u64 = a.counts.iter().map(|c| c.1).sum();
             Ok(Spread {
@@ -128,7 +130,7 @@ pub fn read_instead(
     let (mut ids, mut bytes) = (Vec::new(), 0u64);
     for id in kept {
         ids.push(id);
-        bytes = bytes.saturating_add(doc_lens.length(id)?);
+        bytes = bytes.saturating_add(doc_ends.length(id).unwrap_or(0));
         if !reads(bound, ids.len(), bytes, costs) {
             if plans {
                 let (read, locate) = estimates(bound, ids.len(), bytes, costs);

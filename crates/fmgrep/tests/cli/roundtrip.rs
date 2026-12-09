@@ -451,7 +451,7 @@ fn status_prints_the_manifest_of_the_index() {
             at.is_sorted(),
             "{store_docs}: the keys keep their order: {text}"
         );
-        assert_eq!(m["format"], 9);
+        assert_eq!(m["format"], 10);
         for (key, of) in [
             ("store_docs", "store_docs"),
             ("num_docs", "num_files"),
@@ -745,7 +745,7 @@ fn an_index_of_format_7_is_refused_by_its_number() {
     std::fs::write(index.join("blobs.shard"), b"").unwrap();
     let at = index.display().to_string();
     let want = format!(
-        "error: unsupported manifest format 7 in {at}/manifest.json (want 9); re-run `index` with this binary\n"
+        "error: unsupported manifest format 7 in {at}/manifest.json (want 10); re-run `index` with this binary\n"
     );
     for args in [
         &["--index", &at, "printk"][..],

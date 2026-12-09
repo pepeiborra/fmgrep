@@ -24,7 +24,9 @@
 //!
 //! Then the sections, in this order, each right after the one before:
 //!
-//! 1. `doc_lens`: one u64 per document;
+//! 1. document ends: one u64 per document; document `i` is the bytes of
+//!    the document text from the end of document `i - 1` (0 for the first)
+//!    to its own end, so the last end is `num_bytes`;
 //! 2. path ends: one u64 per document; path `i` is the path text from the
 //!    end of path `i - 1` (0 for the first) to its own end;
 //! 3. `blob_lens`: one u64 per shard;
@@ -48,7 +50,7 @@ use std::path::Path;
 use zerocopy::little_endian::{I64, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use super::files::{Bytes, Lens, Store};
+use super::files::{Bytes, EndTable, Store};
 use super::{Commit, FileTable, Manifest, refuse_foreign};
 
 const MAGIC: [u8; 8] = *b"fmmanif\0";
@@ -99,13 +101,13 @@ pub fn commit_ok(vcs: &str, id: &str) -> bool {
 /// commit that [`commit_ok`] refuses.
 pub fn encode(m: &Manifest, out: &mut impl Write) -> io::Result<()> {
     let n = m.files.len();
-    if m.num_docs != n || m.doc_lens.len() != n || m.blob_lens.len() != m.blobs.len() {
+    if m.num_docs != n || m.doc_ends.len() != n || m.blob_lens.len() != m.blobs.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
                 "manifest tables skew (num_docs={} files={n} doc_lens={} blobs={} blob_lens={})",
                 m.num_docs,
-                m.doc_lens.len(),
+                m.doc_ends.len(),
                 m.blobs.len(),
                 m.blob_lens.len(),
             ),
@@ -147,7 +149,7 @@ pub fn encode(m: &Manifest, out: &mut impl Write) -> io::Result<()> {
         why_len: U64::new(why.len() as u64),
     };
     out.write_all(head.as_bytes())?;
-    write_words(out, m.doc_lens.iter().copied())?;
+    write_words(out, m.doc_ends.ends())?;
     write_words(out, ends_of(paths(&m.files)))?;
     write_words(out, m.blob_lens.iter().copied())?;
     write_words(out, ends_of(m.blobs.iter()))?;
@@ -207,8 +209,8 @@ fn truncated(path: &Path, len: usize, what: &str) -> String {
 }
 
 /// Read `bytes`, the whole of the `manifest.bin` at `path`: its map, or
-/// its bytes. The path table and `doc_lens` view their tables where they
-/// lie in `bytes`. Every check but those of the paths is made here: the
+/// its bytes. The path table and the document ends view their tables where
+/// they lie in `bytes`. Every check but those of the paths is made here: the
 /// header, the sizes, the shard labels and the root. A path's end and
 /// text are checked when it is read. A
 /// failure that the bytes show reads "error: `path` ...; re-run `index`".
@@ -231,7 +233,7 @@ pub fn decode(bytes: impl Bytes + 'static, path: &Path) -> Result<Manifest, Stri
             flags & !STORE_DOCS
         )));
     }
-    let (doc_lens, rest) = words(rest, head.num_docs).ok_or_else(|| short("doc_lens"))?;
+    let (doc_ends, rest) = words(rest, head.num_docs).ok_or_else(|| short("document ends"))?;
     let (path_ends, rest) = words(rest, head.num_docs).ok_or_else(|| short("path ends"))?;
     let (blob_lens, rest) = words(rest, head.num_shards).ok_or_else(|| short("blob_lens"))?;
     let (label_ends, rest) = words(rest, head.num_shards).ok_or_else(|| short("label ends"))?;
@@ -253,6 +255,14 @@ pub fn decode(bytes: impl Bytes + 'static, path: &Path) -> Result<Manifest, Stri
         }
     }
 
+    // The last document end only: each document's range is checked when it is read.
+    let docs_len = doc_ends.last().map_or(0, |end| end.get());
+    if docs_len != head.num_bytes.get() {
+        return Err(bad(format!(
+            "records documents of {docs_len} byte(s) but {} byte(s) in all",
+            head.num_bytes.get()
+        )));
+    }
     let utf8 = |b, what: &str| {
         std::str::from_utf8(b).map_err(|_| bad(format!("holds {what} that is not UTF-8")))
     };
@@ -282,7 +292,13 @@ pub fn decode(bytes: impl Bytes + 'static, path: &Path) -> Result<Manifest, Stri
         path_ends.len(),
         path,
     );
-    let doc_lens = Lens::of(&store, offset(bytes, doc_lens.as_bytes()), doc_lens);
+    let doc_ends = EndTable::new(
+        store.clone(),
+        offset(bytes, doc_ends.as_bytes()),
+        doc_ends.len(),
+        "document",
+        path,
+    );
     Ok(Manifest {
         format: head.prefix.format.get(),
         store_docs: flags & STORE_DOCS != 0,
@@ -293,7 +309,7 @@ pub fn decode(bytes: impl Bytes + 'static, path: &Path) -> Result<Manifest, Stri
         build_time_us: head.build_time_us.get(),
         index_started_ns: head.index_started_ns.get(),
         blobs: pieces(labels, &label_ends),
-        doc_lens,
+        doc_ends,
         blob_lens: blob_lens.iter().map(|w| w.get()).collect(),
         corpus_root: (!root.is_empty()).then(|| root.to_owned()),
         files,
