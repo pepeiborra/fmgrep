@@ -101,7 +101,11 @@ impl Loaded {
 
     /// Before a served query, re-check what changed since the last one.
     /// Whether it re-checked.
-    pub fn recheck(&self, files: Checked<'_>, left_out: &mut Vec<Diagnostic>) -> bool {
+    pub fn recheck(
+        &self,
+        files: Checked<'_>,
+        left_out: &mut Vec<Diagnostic>,
+    ) -> Result<bool, String> {
         self.docs.recheck(files, left_out)
     }
 
@@ -245,21 +249,21 @@ pub fn check_changes<'scope, 'env>(
         None => files.checked()?,
     };
     // A server that refuses to serve needs no stat pass.
-    let learned = docs.replay(files, left_out);
+    let learned = docs.replay(files, left_out)?;
     if matches!(learned, Learned::Answered { .. }) || docs.refusal().is_some() {
         return Ok(learned);
     }
     let span = span.clone();
     let discovery = scope.spawn(move || {
         let mut found = Vec::new();
-        span.in_scope(|| docs.discover(files, &mut found));
-        found
+        span.in_scope(|| docs.discover(files, &mut found))?;
+        Ok::<_, String>(found)
     });
     docs.stat_all(files, left_out);
     left_out.extend(
         discovery
             .join()
-            .unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))?,
     );
     Ok(learned)
 }

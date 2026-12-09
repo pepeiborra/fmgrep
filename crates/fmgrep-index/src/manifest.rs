@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 mod bin;
 mod files;
 
+pub(crate) use files::Store;
 pub use files::{Checked, EndTable, FileTable, partition_ids};
 #[cfg(any(test, feature = "test-support"))]
 pub use files::{damaged, damaged_ends};

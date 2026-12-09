@@ -784,7 +784,7 @@ fn discovered(fix: &Fix, added: &[(&str, &[u8])]) -> DocStore {
     }
     let mut store = reader(fix);
     store.stat_all(fix.paths(), &mut Vec::new());
-    store.discover(fix.paths(), &mut Vec::new());
+    store.discover(fix.paths(), &mut Vec::new()).unwrap();
     store.begin();
     store
 }

@@ -76,15 +76,21 @@ impl super::Files {
     /// not list, and mark the indexed ones an ignore rule now skips; with a
     /// record, only changed and new directories are listed, and the dirs a
     /// changed ignore input affects.
-    pub fn discover(&self, files: Checked<'_>, lens: &EndTable, left_out: &mut Vec<Diagnostic>) {
+    pub fn discover(
+        &self,
+        files: Checked<'_>,
+        lens: &EndTable,
+        left_out: &mut Vec<Diagnostic>,
+    ) -> Result<(), String> {
         let known = &*self.known;
         let span = tracing::info_span!("discovery").entered();
         match &known.recorded {
-            Some(recorded) => known.discover_recorded(recorded, files, lens, left_out),
+            Some(recorded) => known.discover_recorded(recorded, files, lens, left_out)?,
             None => known.discover(&known.root, &known.root, files, lens, left_out),
         }
         drop(span);
         known.complete.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// Under verbose, note how many added files every query scans in full.
@@ -253,19 +259,21 @@ impl Known {
         files: Checked<'_>,
         lens: &EndTable,
         left_out: &mut Vec<Diagnostic>,
-    ) {
+    ) -> Result<(), String> {
         let root = &self.root;
-        let changed = recorded.changes(root, &|rel| self.excluded(root, rel));
-        let scopes = self.apply_ignores(recorded.ignore_scopes(root, &changed), left_out);
+        let changed = recorded.changes(root, &|rel| self.excluded(root, rel))?;
+        let moved = recorded.ignore_scopes(root, &changed)?;
+        let scopes = self.apply_ignores(moved, left_out);
         let prune = Arc::clone(recorded);
         let walked =
             crate::walk::walk_changed(root, changed, self.exclude.as_deref(), move |rel| {
-                prune.is_dir(rel)
+                prune.is_dir(rel).unwrap_or(false)
             });
         self.left_out_unlisted(walked.unlisted, left_out);
         let found = self.text_only(root, unlisted(walked.files, files), left_out);
         self.reconcile("", &found);
         self.discover_scopes(scopes, files, lens, left_out);
+        Ok(())
     }
 
     /// Whether `rel` is at or under the index dir.

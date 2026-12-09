@@ -206,6 +206,13 @@ it; `fmgrep status` of `--store-docs` without `--json`, and a search of
 
 A refusal of the bytes names the file and ends with "re-run `index`".
 
+A server maps the index at start and keeps it mapped. It checks every path
+of `manifest.bin` at start, so a damaged one stops it from starting; a
+damaged row of `dirs.stamps` or `ignores.stamps` shows when a query reads
+it, and that query and every later one fail with the same one-line error.
+Either way the remedy has two steps: re-run `fmgrep index`, then restart
+`fmgrep serve`, which does not read the new files while it runs.
+
 ## Documents
 
 The walk under PATH defines the document set:
@@ -576,17 +583,19 @@ size, order or id is refused with exit 2.
 ## dirs.stamps
 
 Optional: an index without it walks the whole tree for added files at
-every load. An 8-byte magic, `fmdirs\0\x01`, then records to the end of
-the file, strictly ascending by path:
+every load. A table that a load maps and reads one row at a time, all
+integers little-endian:
 
 | bytes | holds |
 |---|---|
-| 8 | `len`, u64 LE: the size |
-| 8 | `mtime_ns`, i64 LE: nanoseconds since the epoch |
-| 4 | `n`, u32 LE |
-| `n` | the corpus-relative path, UTF-8, `/`-separated |
+| 8 | magic `fmdirs\0\x02` |
+| 8 | `rows`, u64 |
+| 20 each | per directory: `len` u64, the size; `mtime_ns` i64, nanoseconds since the epoch; `parent` u32, the row of its parent (`u32::MAX` for the root) |
+| 8 each | per directory, the end of its path in the text, u64 |
+| | the paths, concatenated, UTF-8, `/`-separated |
 
-`dirs.stamps` starts with the root, the empty path. Each directory is
+Rows ascend by path and the parent of a row comes before it. The first
+row is the root, the empty path. Each directory is
 stamped before it is listed, so any later change to its entries moves its
 stamp. The stamp `len = u64::MAX, mtime_ns = i64::MIN` matches no stat, so
 its directory is listed at every load. It is written for a directory
@@ -595,16 +604,27 @@ would not move it; writing `.fmgrep` makes the root of a default index
 one), one that could not be statted, and a path that collides once decoded
 lossily, which is written once.
 
-A file with another magic or version is ignored, as if absent. One with
-the right magic that is truncated, not ascending, not UTF-8 or not rooted
-is refused with exit 2, like a damaged `docs.stamps`. A `docs.skipped`
-left by an older `fmgrep` is ignored.
+Opening checks the header, the exact size and the root row, in constant
+time; a path or a parent is checked when it is read, so a damaged row
+fails the reads that touch it and no others. A search whose read fails
+stops with exit 2 and an error that names the file and says to re-run
+`index`, as for a damaged `manifest.bin`; it does not walk the tree
+instead.
+
+A file with another magic or version, as one written by an earlier build,
+is ignored, as if absent: the tree is walked, and a search that asks
+watchman says `the index has no dirs.stamps; re-run index`. One with the
+right magic whose size, header or root contradicts it is refused with exit
+2, like a damaged `docs.stamps`; so is a damaged row. A
+`docs.skipped` left by an older `fmgrep` is ignored.
 
 ## ignores.stamps
 
 Optional, with `dirs.stamps`: without it, every load walks the whole tree.
-Magic `fmigns\0\x01`, then records as in `dirs.stamps`, strictly
-ascending by path: every `.gitignore`, `.ignore`, `.rgignore` and
+Magic `fmigns\0\x02`, then `rows` and `always`, u64s (the first `always`
+rows are the always-checked run), then the rows (`len` and `mtime_ns`, 16
+bytes each), the u64 ends and the paths, as in `dirs.stamps`. The rows are
+every `.gitignore`, `.ignore`, `.rgignore` and
 `.git/info/exclude` in a walked directory, stamped before it is read; the
 same four of the root and of each directory above it, prefixed `../` once
 per level, but a `.gitignore` and a `.git/info/exclude` above the top of

@@ -118,9 +118,12 @@ fn files_index_writes_blobs_stamps_walk_and_manifest_only() {
         ]
     );
     let dirs = std::fs::read(output.join("dirs.stamps")).unwrap();
+    // The root is the first row, with no parent, and the first path end is 0.
+    let rows = u64::from_le_bytes(dirs[8..16].try_into().unwrap()) as usize;
+    let ends = 16 + 20 * rows;
     assert_eq!(
-        (&dirs[..8], &dirs[24..28]),
-        (&b"fmdirs\0\x01"[..], &[0u8; 4][..]),
+        (&dirs[..8], &dirs[32..36], &dirs[ends..ends + 8]),
+        (&b"fmdirs\0\x02"[..], &[0xFF; 4][..], &[0u8; 8][..]),
         "opens with the root"
     );
     let manifest = read_manifest(&output).unwrap();

@@ -12,16 +12,16 @@ use zerocopy::little_endian::U64;
 use zerocopy::{FromBytes, IntoBytes};
 
 /// What holds the bytes of a manifest file.
-pub(super) trait Bytes: AsRef<[u8]> + Send + Sync + RefUnwindSafe {}
+pub(crate) trait Bytes: AsRef<[u8]> + Send + Sync + RefUnwindSafe {}
 
 impl<T: AsRef<[u8]> + Send + Sync + RefUnwindSafe> Bytes for T {}
 
 /// The bytes of a manifest, shared by the tables that view them.
 #[derive(Clone)]
-pub(super) struct Store(Arc<dyn Bytes>);
+pub(crate) struct Store(Arc<dyn Bytes>);
 
 impl Store {
-    pub(super) fn new(bytes: impl Bytes + 'static) -> Self {
+    pub(crate) fn new(bytes: impl Bytes + 'static) -> Self {
         Self(Arc::new(bytes))
     }
 }
@@ -359,7 +359,7 @@ impl FileTable {
     /// text that runs from `text_at` to the end of `store`, read from the
     /// manifest at `origin`. The caller has checked that the last end is
     /// the length of the text.
-    pub(super) fn from_parts(
+    pub(crate) fn from_parts(
         store: Store,
         ends_at: usize,
         text_at: usize,

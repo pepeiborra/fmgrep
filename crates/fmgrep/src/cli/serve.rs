@@ -213,6 +213,10 @@ impl Served<'_> {
         let mut left_out = Vec::new();
         let checked = self.docs.recheck(self.files, &mut left_out);
         super::print_diagnostics(left_out);
+        let checked = checked.map_err(|message| RpcError {
+            code: QUERY_FAILED,
+            message,
+        })?;
         if checked {
             self.docs.note_added();
         }
