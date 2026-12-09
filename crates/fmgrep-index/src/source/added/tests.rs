@@ -196,7 +196,7 @@ fn stage_recorded(
     let t0 = crate::Stamp::of(&first).mtime_ns;
     super::super::write_stamps(dir, &vec![t0; docs.len()], &[]).unwrap();
     let walk = crate::for_each_index_doc(&fix.path, None, |_, _, _, _| Ok(())).unwrap();
-    super::super::write_walk(dir, &walk, started).unwrap();
+    super::super::write_walk(dir, &fix.path, &walk, started).unwrap();
     fix
 }
 

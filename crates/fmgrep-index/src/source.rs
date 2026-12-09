@@ -345,8 +345,9 @@ impl Known {
 
     /// Take root-relative `paths` (any order) as all that may differ in
     /// ascending `files`, instead of the stat pass and discovery: the number
-    /// kept, or Err when they cost more than the stat pass (nothing is
-    /// touched then: past [`journal::reported_cap`]).
+    /// kept, or None when they cost more than the stat pass (nothing is
+    /// touched then: past [`journal::reported_cap`]). The paths are read
+    /// from `files` as they are touched.
     ///
     /// A dir the index did not record, or a path under one, counts once, as
     /// the topmost such dir, which discovery walks: its added files become
@@ -356,7 +357,9 @@ impl Known {
     /// level: the docs in each are
     /// statted, a recorded subdir that moved is listed in turn, one that
     /// went has its docs statted, a new one is walked. Then the ignore
-    /// inputs, as discovery does.
+    /// inputs: those outside the tree and the other always-checked ones, and
+    /// the ignore files that watchman reported. With nothing reported that
+    /// is all a replay does.
     fn replay<P: Paths>(
         &self,
         recorded: &Arc<Recorded>,
@@ -366,8 +369,11 @@ impl Known {
         left_out: &mut Vec<Diagnostic>,
     ) -> Result<Option<usize>, String> {
         let root = &self.root;
+        let tree = OnceLock::new();
+        let tree = || tree.get_or_init(|| crate::walk::Root::open(root));
         let (mut ids, mut dirs, mut scopes, mut kept) = (Vec::new(), Vec::new(), Vec::new(), 0);
         let (mut reported_ignores, mut new_dirs) = (Vec::new(), std::collections::HashSet::new());
+        let mut recorded_ignores = Vec::new();
         for rel in paths {
             let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
             if rel.is_empty() || self.excluded(root, rel) {
@@ -385,7 +391,7 @@ impl Known {
             } else if recorded.is_dir(rel)? {
                 dirs.push(rel.clone());
             } else if !name.starts_with('.') {
-                if std::fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.is_dir()) {
+                if tree().dir(rel).is_some() {
                     new_dirs.insert(rel.as_str());
                     continue;
                 }
@@ -394,16 +400,18 @@ impl Known {
             kept += 1;
             if let Some(dir) = crate::walk::ignore_file_dir(rel) {
                 scopes.push(dir.to_owned());
-                if !recorded.is_ignore(rel)? && root.join(rel).exists() {
+                if recorded.is_ignore(rel)? {
+                    recorded_ignores.push(rel.clone());
+                } else if tree().file(rel).is_some() {
                     reported_ignores.push(rel.clone());
                 }
             }
         }
-        self.keep_ignores(reported_ignores);
         let kept = kept + new_dirs.len();
         if kept > journal::reported_cap(files.len()) {
             return Ok(None);
         }
+        self.keep_ignores(reported_ignores);
         scopes.extend(new_dirs.into_iter().map(str::to_owned));
         let seek = |key: &str| files.partition_point(0..files.len(), |f| f < key);
         let (mut listed, mut seen) = (Vec::new(), std::collections::HashSet::new());
@@ -413,9 +421,9 @@ impl Known {
             }
             ids.extend(direct(&dir, files.len(), |i| files.path(i), seek)?);
             for (child, stamp) in recorded.child_dirs(&dir)? {
-                match std::fs::symlink_metadata(root.join(child)) {
-                    Ok(m) if m.is_dir() && Stamp::of(&m) == stamp => {}
-                    Ok(m) if m.is_dir() => dirs.push(child.to_owned()),
+                match tree().dir(child) {
+                    Some(now) if now == stamp => {}
+                    Some(_) => dirs.push(child.to_owned()),
                     _ => ids.extend(added::docs_under(files, child)?),
                 }
             }
@@ -434,7 +442,7 @@ impl Known {
         });
         self.left_out_unlisted(walked.unlisted, left_out);
         self.add(&self.text_only(root, added::unlisted(walked.files, files)?, left_out));
-        let moved = recorded.ignore_scopes(root, &listed)?;
+        let moved = recorded.ignore_scopes(root, &listed, Some(&recorded_ignores))?;
         scopes.extend(self.apply_ignores(moved, left_out));
         self.discover_scopes(scopes, files, lens, left_out)?;
         self.complete.store(true, Ordering::Release);
@@ -459,17 +467,17 @@ impl Known {
         out: &mut Vec<Diagnostic>,
     ) -> Vec<String> {
         self.keep_ignores(changes.found);
+        self.keep_ignores(changes.kept);
         let new = self
             .new_ignores
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len();
-        let n = changes.moved.len() + new;
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut moved = (self.moved_ignores.lock()).unwrap_or_else(PoisonError::into_inner);
+        moved.extend(changes.moved);
+        let n = moved.union(&new).count();
         if n > 0 && !self.ignores_said.swap(true, Ordering::Relaxed) {
             out.push(Diagnostic::Check(ignores_changed(n, self.each_query)));
         }
-        let mut moved = (self.moved_ignores.lock()).unwrap_or_else(PoisonError::into_inner);
-        moved.extend(changes.moved);
         changes.scopes
     }
 
@@ -1258,8 +1266,15 @@ mod tests {
     /// recorded as `index` records them.
     #[cfg(unix)]
     fn stage_reported(dir: &Path, docs: &[&str]) -> Fix {
+        stage_with_ignores(dir, docs, &[], &[])
+    }
+
+    /// [`stage_reported`] with the `ignores` files besides, each `"x\n"`, and
+    /// the `racy` ones of them written just before the index began.
+    #[cfg(unix)]
+    fn stage_with_ignores(dir: &Path, docs: &[&str], ignores: &[&str], racy: &[&str]) -> Fix {
         let path = dir.join("corpus");
-        for rel in docs.iter().chain(&["kb/k.bin"]) {
+        for rel in docs.iter().chain(&["kb/k.bin"]).chain(ignores) {
             std::fs::create_dir_all(path.join(rel).parent().unwrap()).unwrap();
             let bytes = if rel.ends_with(".bin") {
                 &b"\0\n"[..]
@@ -1269,15 +1284,152 @@ mod tests {
             std::fs::write(path.join(rel), bytes).unwrap();
         }
         crate::tests::support::backdate(&path);
+        for rel in racy {
+            crate::testing::set_mtime(&path.join(rel), std::time::SystemTime::now());
+        }
         write_stamps(dir, &vec![0; docs.len()], &[]).unwrap();
         let walk = crate::for_each_index_doc(&path, None, |_, _, _, _| Ok(())).unwrap();
-        write_walk(dir, &walk, std::time::SystemTime::now()).unwrap();
+        write_walk(dir, &path, &walk, std::time::SystemTime::now()).unwrap();
         Fix {
             path,
             index: dir.to_path_buf(),
             files: docs.iter().map(|d| d.to_string()).collect(),
             lens: EndTable::from_lengths(vec![2; docs.len()]).unwrap(),
         }
+    }
+
+    /// What a replay of `reported` finds of the ignore files: the kinds of
+    /// the docs, the ignore files it names and what it said.
+    #[cfg(unix)]
+    fn after_replay(fix: &Fix, reported: &[&str]) -> (Files, Vec<Diagnostic>) {
+        let mut files = open_files(fix);
+        files.record(Recorded::open(&fix.index).unwrap().unwrap());
+        let recorded = files.known.recorded.clone().unwrap();
+        let reported: Vec<String> = reported.iter().map(|n| n.to_string()).collect();
+        let mut said = Vec::new();
+        let kept = files
+            .known
+            .replay(&recorded, &reported, fix.paths(), &fix.lens, &mut said);
+        assert!(kept.unwrap().is_some());
+        (files, said)
+    }
+
+    /// A replay of nothing stats the ignore files outside the tree and
+    /// the other always-checked ones, and no other: an edit to one in the
+    /// tree is seen once watchman reports it, and kept until it is undone.
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_replay_stats_only_the_ignore_files_outside_the_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = ["a.c", "sub/x.c", "z.c"];
+        let fix = stage_with_ignores(tmp.path(), &docs, &["sub/.ignore"], &[]);
+        let at = |rel: &str| fix.path.join(rel);
+        let say = |said: &[Diagnostic]| {
+            said.iter()
+                .filter(|d| matches!(d, Diagnostic::Check(_)))
+                .count()
+        };
+        let (files, said) = after_replay(&fix, &[]);
+        assert_eq!(files.kinds(), [FRESH; 3]);
+        assert_eq!((files.ignores(), say(&said)), (Some(vec![]), 0));
+        // In the tree: not seen, until it is reported.
+        std::fs::write(at("sub/.ignore"), b"x.c\n").unwrap();
+        let (files, said) = after_replay(&fix, &[]);
+        assert_eq!(
+            (files.kinds(), files.ignores()),
+            (vec![FRESH; 3], Some(vec![]))
+        );
+        assert_eq!(say(&said), 0);
+        let (files, said) = after_replay(&fix, &["sub/.ignore"]);
+        assert_eq!(files.kinds(), [FRESH, IGNORED, FRESH]);
+        let kept = vec!["sub/.ignore".to_owned()];
+        assert_eq!(files.ignores(), Some(kept.clone()));
+        let baseline = files.known.new_ignores.lock().unwrap().clone();
+        assert_eq!(
+            baseline.into_iter().collect::<Vec<_>>(),
+            kept,
+            "kept for the baseline"
+        );
+        assert_eq!(say(&said), 1, "one warning");
+        // Undone: the stamp is the recorded one, and nothing is kept.
+        std::fs::write(at("sub/.ignore"), b"x\n").unwrap();
+        crate::testing::set_mtime(&at("sub/.ignore"), crate::testing::T0);
+        let (files, said) = after_replay(&fix, &["sub/.ignore"]);
+        assert_eq!(
+            (files.kinds(), files.ignores()),
+            (vec![FRESH; 3], Some(vec![]))
+        );
+        assert_eq!(say(&said), 0);
+        // Outside the tree: seen at once, reported or not.
+        std::fs::write(tmp.path().join(".ignore"), b"z.c\n").unwrap();
+        let (files, _) = after_replay(&fix, &[]);
+        assert_eq!(files.kinds(), [FRESH, FRESH, IGNORED]);
+        assert_eq!(files.ignores(), Some(vec!["../.ignore".to_owned()]));
+        std::fs::remove_file(tmp.path().join(".ignore")).unwrap();
+        // The root's own `.git/info/exclude`, hidden from watchman.
+        std::fs::create_dir_all(at(".git/info")).unwrap();
+        std::fs::write(at(".git/info/exclude"), b"a.c\n").unwrap();
+        let (files, _) = after_replay(&fix, &[]);
+        assert_eq!(files.kinds(), [IGNORED, FRESH, FRESH]);
+        assert_eq!(files.ignores(), Some(vec![".git/info/exclude".to_owned()]));
+    }
+
+    /// A recorded ignore file that moved and that a report names is both
+    /// moved and kept: the warning counts it once.
+    #[cfg(unix)]
+    #[test]
+    fn an_ignore_file_both_moved_and_kept_is_counted_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage_with_ignores(tmp.path(), &["a.c", "sub/x.c"], &["sub/.ignore"], &[]);
+        std::fs::write(fix.path.join("sub/.ignore"), b"x.c\n").unwrap();
+        let (_, said) = after_replay(&fix, &["sub/.ignore"]);
+        let checks: Vec<&str> = said
+            .iter()
+            .filter_map(|d| match d {
+                Diagnostic::Check(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(checks, [ignores_changed(1, false)]);
+    }
+
+    /// A replay past the cap touches nothing, and keeps no new ignore file
+    /// either: the stat pass that follows finds it.
+    #[cfg(unix)]
+    #[test]
+    fn a_replay_past_the_cap_keeps_no_ignore_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage_reported(tmp.path(), &["a.c", "sub/x.c"]);
+        std::fs::write(fix.path.join("sub/.ignore"), b"x.c\n").unwrap();
+        let mut reported: Vec<String> = (0..65).map(|i| format!("n{i}.c")).collect();
+        reported.push("sub/.ignore".to_owned());
+        let reported: Vec<&str> = reported.iter().map(String::as_str).collect();
+        let (files, kept) = replayed(&fix, &reported);
+        assert_eq!(kept, Ok(None), "past 64, the cap of a small tree");
+        assert!(files.known.new_ignores.lock().unwrap().is_empty());
+    }
+
+    /// An ignore file written within 2 s of the index is walked again at
+    /// every load, and is not reported as changed.
+    #[cfg(unix)]
+    #[test]
+    fn a_racy_ignore_file_is_walked_again_without_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docs = ["a.c", "sub/x.c"];
+        let fix = stage_with_ignores(tmp.path(), &docs, &["sub/.ignore"], &["sub/.ignore"]);
+        std::fs::write(fix.path.join("sub/new.c"), b"x\n").unwrap();
+        let (files, said) = after_replay(&fix, &[]);
+        let names = files.snapshot().names;
+        assert_eq!(
+            &names[..],
+            ["sub/new.c"],
+            "the racy file's directory is walked"
+        );
+        assert_eq!(files.ignores(), Some(vec![]));
+        assert!(
+            !said.iter().any(|d| matches!(d, Diagnostic::Check(_))),
+            "{said:?}"
+        );
     }
 
     /// A replay reads the paths it touches, not the table: with the last path
@@ -1459,7 +1611,7 @@ mod tests {
         let fix = stage_files(tmp.path(), &[b"a"]);
         std::fs::create_dir_all(fix.path.join("old")).unwrap();
         let walk = crate::for_each_index_doc(&fix.path, None, |_, _, _, _| Ok(())).unwrap();
-        write_walk(&fix.index, &walk, std::time::SystemTime::now()).unwrap();
+        write_walk(&fix.index, &fix.path, &walk, std::time::SystemTime::now()).unwrap();
         let recorded = Recorded::open(&fix.index).unwrap().unwrap();
         let r = Some(&recorded);
         assert_eq!(unrecorded(r, "n.c"), Ok("n.c"));
@@ -1467,6 +1619,24 @@ mod tests {
         assert_eq!(unrecorded(r, "new/sub/n.c"), Ok("new"));
         assert_eq!(unrecorded(r, "old/new/n.c"), Ok("old/new"));
         assert_eq!(unrecorded(None, "new/sub/n.c"), Ok("new/sub/n.c"));
+    }
+
+    /// An ignore file that is a symlink is checked at every load: watchman
+    /// does not report an edit of its target.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_ignore_file_is_checked_unreported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage_reported(tmp.path(), &["a.c", "sub/x.c"]);
+        let rules = tmp.path().join("rules");
+        std::fs::write(&rules, b"other\n").unwrap();
+        crate::testing::set_mtime(&rules, crate::testing::T0);
+        std::os::unix::fs::symlink(&rules, fix.path.join("sub/.ignore")).unwrap();
+        let walk = crate::for_each_index_doc(&fix.path, None, |_, _, _, _| Ok(())).unwrap();
+        write_walk(&fix.index, &fix.path, &walk, std::time::SystemTime::now()).unwrap();
+        std::fs::write(&rules, b"x.c\n").unwrap();
+        let (files, _) = after_replay(&fix, &[]);
+        assert_eq!(files.kinds(), [FRESH, IGNORED]);
     }
 
     /// A damaged row of `dirs.stamps` stops a search, as one of

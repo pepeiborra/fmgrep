@@ -13,7 +13,8 @@
 //!
 //! `ignores.stamps` holds two ascending runs: first the rows a load checks
 //! whatever watchman says (an ignore file outside the tree, in its root, a
-//! `.git/info/exclude`, or one whose stamp is [`UNKNOWN`]), then the rest,
+//! `.git/info/exclude`, a symlink, a global excludes file given as a relative
+//! path (`conf/ignore`), or one whose stamp is [`UNKNOWN`]), then the rest,
 //! which a load checks when watchman reports them.
 
 use std::path::{Path, PathBuf};
@@ -49,8 +50,13 @@ const ABSENT: Stamp = Stamp {
 /// timestamp tick.
 const RACY: Duration = Duration::from_secs(2);
 
-/// Write `dirs.stamps` and `ignores.stamps` of `walk`, which began at `started`.
-pub fn write_walk(output: &Path, walk: &WalkNotes, started: SystemTime) -> Result<(), String> {
+/// Write `dirs.stamps` and `ignores.stamps` of `walk` from `root`, which began at `started`.
+pub fn write_walk(
+    output: &Path,
+    root: &Path,
+    walk: &WalkNotes,
+    started: SystemTime,
+) -> Result<(), String> {
     let since = started
         .checked_sub(RACY)
         .unwrap_or(UNIX_EPOCH)
@@ -81,8 +87,9 @@ pub fn write_walk(output: &Path, walk: &WalkNotes, started: SystemTime) -> Resul
             .iter()
             .map(|(rel, s)| (rel.as_str(), s.map_or(ABSENT, |s| vouched(Some(s))))),
     );
-    let (always, rest): (Vec<_>, Vec<_>) =
-        ignores.into_iter().partition(|&(rel, s)| always(rel, s));
+    let (always, rest): (Vec<_>, Vec<_>) = ignores
+        .into_iter()
+        .partition(|&(rel, s)| always(root, rel, s));
     let n = always.len();
     let rows: Vec<Row> = (always.into_iter().chain(rest))
         .map(|(rel, stamp)| Row {
@@ -103,13 +110,19 @@ struct Row<'a> {
 
 /// Whether an ignore row is checked at every load: outside the tree, in
 /// its root, a `.git/info/exclude` (hidden, so watchman does not report
-/// it), or racy.
-fn always(rel: &str, stamp: Stamp) -> bool {
+/// it), racy, a symlink (watchman does not report an edit of its target), or
+/// one that is no ignore file of a directory of the tree.
+fn always(root: &Path, rel: &str, stamp: Stamp) -> bool {
     rel.starts_with("../")
         || Path::new(rel).is_absolute()
         || !rel.contains('/')
         || rel.ends_with(".git/info/exclude")
         || stamp == UNKNOWN
+        // A row that governs no directory of the tree (a relative
+        // `core.excludesFile` such as `conf/ignore`) is not one that a
+        // report of watchman can bring back.
+        || crate::walk::ignore_file_dir(rel).is_none()
+        || std::fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.is_symlink())
 }
 
 /// `rows` ascending; paths that collide (lossy names) are kept once,
@@ -477,10 +490,29 @@ impl Recorded {
     }
 
     /// What changed since `index` in the ignore inputs, and in the ignore
-    /// files of the `changed` dirs. Every row is checked.
-    pub fn ignore_scopes(&self, root: &Path, changed: &[PathBuf]) -> Result<IgnoreScopes, String> {
+    /// files of the `changed` dirs. The rows checked are all of them, or
+    /// with `reported` (the recorded ignore files watchman named) those
+    /// that every load checks and `reported`.
+    pub fn ignore_scopes(
+        &self,
+        root: &Path,
+        changed: &[PathBuf],
+        reported: Option<&[String]>,
+    ) -> Result<IgnoreScopes, String> {
         let table = &self.ignores;
-        let rows: Vec<usize> = (0..table.len()).collect();
+        let mut rows: Vec<usize> = match reported {
+            None => (0..table.len()).collect(),
+            Some(reported) => {
+                let named = reported.iter().map(|rel| table.find(rel));
+                let mut rows: Vec<usize> = (0..table.always).collect();
+                for found in named {
+                    rows.extend(found?);
+                }
+                rows
+            }
+        };
+        rows.sort_unstable();
+        rows.dedup();
         let tree = Root::open(root);
         let moved = parallel(&rows, |&i| {
             let now = stat_ignore(&tree, table.path(i)?).unwrap_or(ABSENT);
@@ -489,7 +521,7 @@ impl Recorded {
         let moved = moved.into_iter().collect::<Result<Vec<bool>, String>>()?;
         // A racy row never matches, so its dir is walked again; it is not
         // known to have changed, so it is not named.
-        let (mut scopes, mut names) = (Vec::new(), Vec::new());
+        let (mut scopes, mut names, mut kept) = (Vec::new(), Vec::new(), Vec::new());
         for (&i, _) in rows.iter().zip(&moved).filter(|&(_, &m)| m) {
             let rel = table.path(i)?;
             scopes.push(match crate::walk::ignore_file_dir(rel) {
@@ -500,6 +532,9 @@ impl Recorded {
             });
             if table.stamp(i)? != UNKNOWN {
                 names.push(rel.to_owned());
+                if i >= table.always {
+                    kept.push(rel.to_owned());
+                }
             }
         }
         let mut found = Vec::new();
@@ -508,9 +543,9 @@ impl Recorded {
                 continue;
             };
             let before = found.len();
-            for (name, stamp) in crate::walk::ignore_files(dir) {
+            for name in crate::walk::ignore_names() {
                 let file = crate::walk::join_rel(rel, name);
-                if stamp.is_some() && table.find(&file)?.is_none() {
+                if tree.file(&file).is_some() && table.find(&file)?.is_none() {
                     found.push(file);
                 }
             }
@@ -522,6 +557,7 @@ impl Recorded {
             scopes: outermost(scopes),
             found,
             moved: names,
+            kept,
         })
     }
 }
@@ -536,6 +572,9 @@ pub struct IgnoreScopes {
     /// The recorded ignore inputs that moved, as recorded; not a racy one,
     /// which is walked again without being named.
     pub moved: Vec<String>,
+    /// Those of `moved` that only a report brings to a load: the baseline
+    /// keeps them until they match their stamp again.
+    pub kept: Vec<String>,
 }
 
 /// The stamp of the ignore file of an ignores row, `None` when absent: one
