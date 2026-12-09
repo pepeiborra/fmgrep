@@ -730,7 +730,9 @@ pub fn warm_band(
 ) -> ReadBand {
     docs.begin();
     let fresh: Vec<usize> = (0..manifest.files.len())
-        .filter(|&d| manifest.doc_lens[d] > 0 && docs.changed().binary_search(&d).is_err())
+        .filter(|&d| {
+            manifest.doc_lens.length(d) != Ok(0) && docs.changed().binary_search(&d).is_err()
+        })
         .collect();
     let ids = demote::spread(&fresh, demote::SAMPLE_DOCS);
     if ids.is_empty() {

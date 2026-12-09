@@ -355,7 +355,7 @@ pub struct Walked<'a> {
     pub located_us: &'a [Option<f64>],
     /// µs per located row: the index's measured cost, or its default.
     pub row_us: f64,
-    pub doc_lens: &'a [u64],
+    pub doc_lens: &'a crate::manifest::Lens,
 }
 
 /// A read sample: µs per document, and the share of the documents that
@@ -399,7 +399,9 @@ pub fn decide(
     read_us: &mut dyn FnMut(&[usize]) -> Result<Sample, String>,
 ) {
     let mut sampled = None;
-    let large = |d: usize| walked.doc_lens[d] as f64 * BYTE_NS / 1000.0 > band.max_us;
+    // A damaged range sizes as nothing here: reading the document says so.
+    let size = |d: usize| walked.doc_lens.length(d).unwrap_or_default() as f64;
+    let large = |d: usize| size(d) * BYTE_NS / 1000.0 > band.max_us;
     for g in std::mem::take(&mut plan.groups) {
         let a = stage1[g.reference].expect("a reference is probed before its candidates");
         let located = a.exact.iter().filter(|e| e.1 > 0).map(|e| e.0);
@@ -420,7 +422,7 @@ pub fn decide(
                 false => (docs.clone(), Vec::new()),
             };
         let big_us: f64 = (big.iter())
-            .map(|&d| walked.doc_lens[d] as f64 * LARGE_BYTE_NS / 1000.0)
+            .map(|&d| size(d) * LARGE_BYTE_NS / 1000.0)
             .sum();
         let ids = spread(&usual, SAMPLE_DOCS);
         for &i in &g.candidates {

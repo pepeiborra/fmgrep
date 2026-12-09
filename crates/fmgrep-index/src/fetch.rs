@@ -484,7 +484,8 @@ impl DocStore {
         for id in self.skip.ids() {
             docs -= 1;
             let bom = if boms && self.has_bom(id)? { 3 } else { 0 };
-            bytes -= self.lens[id] - bom;
+            let len = self.lens.length(id)?;
+            bytes = bytes.saturating_sub(len.saturating_sub(bom));
         }
         Ok((docs, bytes))
     }
@@ -505,7 +506,7 @@ impl DocStore {
     fn has_bom(&self, id: usize) -> Result<bool, String> {
         let mut head = [0u8; 3];
         match &self.source {
-            _ if self.lens[id] < 3 => return Ok(false),
+            _ if self.lens.length(id)? < 3 => return Ok(false),
             Source::Shard { path, offsets } => std::fs::File::open(path)
                 .and_then(|f| pread_exact(&f, &mut head, offsets[id]))
                 .map_err(|e| format!("error: cannot read {}: {e}", path.display()))?,
