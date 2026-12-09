@@ -7,6 +7,7 @@ use rayon::prelude::*;
 
 use crate::diagnostic::Diagnostic;
 use crate::manifest::{Checked, DOCS_SHARD, FileTable, Lens, Manifest, shard_offsets};
+use crate::pool;
 use crate::source::{Files, Index, Learned, Recorded, Stamps};
 
 /// One positional `read` at `off`, leaving the handle's cursor untouched:
@@ -621,9 +622,6 @@ pub fn fetch_threads() -> usize {
         .unwrap_or(1)
 }
 
-/// Reads in flight from the files source: open(2) contends past this.
-const FILES_READ_THREADS: usize = 4;
-
 /// Docs whose bytes may be resident at once per streaming batch; each batch
 /// waits for its slowest read, so small batches idle the readers.
 const FETCH_STREAM_BATCH: usize = 256;
@@ -738,7 +736,9 @@ type Emit<'a, T> = dyn FnMut(usize, &[u8], T) -> Result<(), String> + 'a;
 /// each batch completes.
 ///
 /// Cache state, counters and mapped values do not
-/// depend on the thread count; one batch is resident at a time. Empty docs
+/// depend on the thread count; one batch is resident at a time.
+/// `max_threads` of 1 or less reads every batch on the caller; above 1, a batch
+/// past [`pool::inline`] runs on the shared pool, whatever its size. Empty docs
 /// (not stale) map over `&[]` with no I/O. An excluded file is skipped; a
 /// missing or short shard, or an `emit` error, aborts loudly. An added file
 /// that cannot be read adds an entry to `left_out`, in path order.
@@ -755,11 +755,6 @@ pub fn fetch_stream_parallel<T: Send>(
         let paths = docs.paths(files);
         doc_ids.windows(2).all(|w| paths.cmp(w[0], w[1]).is_lt())
     });
-    let threads = match docs.source {
-        Source::Shard { .. } => max_threads,
-        Source::Files(_) => max_threads.min(FILES_READ_THREADS),
-    }
-    .max(1);
     // One plan: every range resolves before any read, so a range error never races a read.
     let mut plan: Vec<(usize, Slot)> = Vec::with_capacity(doc_ids.len());
     for &doc_idx in doc_ids {
@@ -773,12 +768,9 @@ pub fn fetch_stream_parallel<T: Send>(
         };
         plan.push((doc_idx, slot));
     }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|e| format!("error: cannot start fetch threads: {e}"))?;
-    // One per pool thread, reused across batches.
-    let mut workers: Vec<Mutex<FetchWorker>> = (0..threads).map(|_| Mutex::default()).collect();
+    // Allocate the caller's slot first. Looking up the pool size can start
+    // its threads, so defer it until a batch needs them.
+    let mut workers = vec![Mutex::<FetchWorker>::default()];
     for batch in plan.chunks(FETCH_STREAM_BATCH) {
         let ranges: Vec<(usize, u64, usize)> = batch
             .iter()
@@ -787,17 +779,28 @@ pub fn fetch_stream_parallel<T: Send>(
                 _ => None,
             })
             .collect();
-        let fetched: Vec<Result<_, String>> = pool.install(|| {
+        let bytes = ranges.iter().map(|r| r.2).fold(0, usize::saturating_add);
+        // A stale document is read whole, whatever length the manifest recorded:
+        // it counts for nothing here, so it never stays on the caller.
+        let small = pool::inline(ranges.len(), bytes) && ranges.iter().all(|r| !docs.is_stale(r.0));
+        if !small && max_threads > 1 && workers.len() == 1 {
+            let threads = match &docs.source {
+                Source::Shard { .. } => rayon::current_num_threads(),
+                Source::Files(_) => {
+                    pool::pool(pool::Kind::Files).map_or(1, rayon::ThreadPool::current_num_threads)
+                }
+            };
+            workers.resize_with(threads, Mutex::default);
+        }
+        let slots = workers.len();
+        let fetched: Vec<Result<_, String>> = if slots == 1 || small {
+            // A few small documents: the threads cost more than the reads.
+            let w = workers[0].get_mut().unwrap_or_else(PoisonError::into_inner);
             ranges
-                .par_iter()
+                .iter()
                 .map(|&(doc_idx, lo, len)| {
-                    let w = &workers[rayon::current_thread_index().unwrap_or(0)];
-                    let mut w = w.lock().unwrap_or_else(PoisonError::into_inner);
                     let mut left = Vec::new();
-                    let got = docs
-                        .source
-                        .read(&mut w, files, doc_idx, lo, len, &mut left)?;
-                    drop(w);
+                    let got = docs.source.read(w, files, doc_idx, lo, len, &mut left)?;
                     let got = got.map(|bytes| {
                         let v = map(doc_idx, &bytes);
                         (bytes, v)
@@ -805,7 +808,31 @@ pub fn fetch_stream_parallel<T: Send>(
                     Ok((got, left))
                 })
                 .collect()
-        });
+        } else {
+            let run = || {
+                ranges
+                    .par_iter()
+                    .map(|&(doc_idx, lo, len)| {
+                        let w = &workers[rayon::current_thread_index().unwrap_or(0) % slots];
+                        let mut w = w.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut left = Vec::new();
+                        let got = docs
+                            .source
+                            .read(&mut w, files, doc_idx, lo, len, &mut left)?;
+                        drop(w);
+                        let got = got.map(|bytes| {
+                            let v = map(doc_idx, &bytes);
+                            (bytes, v)
+                        });
+                        Ok((got, left))
+                    })
+                    .collect()
+            };
+            match docs.source {
+                Source::Files(_) => pool::run(pool::Kind::Files, run),
+                Source::Shard { .. } => run(),
+            }
+        };
         let fetched = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
         #[cfg(test)]
         for (_, slot) in batch {

@@ -44,6 +44,8 @@
 
 - A search opens an index by checking each shard's header and that its sections fit, and reads none of the data, so the open does not grow with the index. A shard whose data is damaged can give a wrong count, or fail the search with `error: ...: corrupt docfm blob` and exit 2; it never panics. 0.2.0 made these data checks, and read the marked rows, when it opened each shard, and refused a shard that failed them; `fmgrep status --verify` now makes them. `fmgrep index` still checks each new shard.
 
+- A search builds its thread pools once for the process; 0.2.0 built one for each fetch of documents and each stat pass. A search that reads at most 4 documents of 1 MiB together reads them on the calling thread, and an index of at most 2 shards opens them there; a few large files are still read in parallel. A search of a stored-docs index starts no thread to check for changes, since it has none to find. With `RAYON_NUM_THREADS=1` the fetches and the stat passes run on the calling thread.
+
 ### Fixed
 
 - `fmgrep index` of a tree of only empty files indexes it; it panicked (exit 101). A search of it finds nothing, exit 1.
