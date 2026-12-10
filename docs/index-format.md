@@ -311,8 +311,8 @@ canonical tree, the fields below, and an FNV-1a checksum of all of it.
 | field | holds |
 |---|---|
 | `inputs` | of each record of `commits`, what its baseline rests on (a record has its own, written first): a search through a server only: `git`, the paths in the checkout's git directory that decide what git status says and the config files that git reads (system, global, the repository's and the worktree's, those that `include.path` and `includeIf` name and the system file that `git var GIT_CONFIG_SYSTEM` names, also when missing or empty, the system attributes file that `git var GIT_ATTR_SYSTEM` names, and the `core.excludesFile` and `core.attributesFile` they set); `stamps`, the `[path, [size, mtime_ns]]` (or `null`) of those and of the global git config, ignore and attributes files and the `.ignore` and `.rgignore` files above the checkout; and `env`, the `[name, value]` (or `[name, null]` when unset) of the variables that choose those files: `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`, `HOME`, `XDG_CONFIG_HOME`, `GIT_ATTR_NOSYSTEM` and `GIT_ATTR_SOURCE`; and, of a checkout, `index` (the path of git's index), `moves` (the paths of HEAD, the packed refs and the ref HEAD is on, and `reftable/tables.list` in a reftable repository, of the worktree and of the common git directory, which may move with no new ask), `entries`, a digest (FNV-1a, 16 hex digits) of the tag, mode and path of each entry of `git ls-files -s -v`, and of the blob of each `.gitattributes`, `settings`, a digest (FNV-1a, 16 hex digits) of what `git config --list --show-origin -z` printed, and `prune`, up to 64 watchman glob terms translated from the checkout's ignore files (`.gitignore`, `.ignore`, `.rgignore`, `.git/info/exclude`, and the global git excludes file), absent when a `!` negation appears in an ignore file that is read, an ignore file cannot be read, or more than 64 terms apply |
-| `commits` | at most eight records of a checkout, newest first: the served commit (the full git id), the `inputs` above, the `token` and the `baseline` (below) |
-| `indexes` | at most two records of a local index: its canonical directory, the manifest's `index_started_ns`, so that a rebuilt index does not use the record, the `token` and the `baseline` |
+| `commits` | at most eight records of a checkout, newest first: the served commit (the full git id), the `inputs` above, the `token`, `at` (when the token was taken, in seconds since the epoch) and the `baseline` (below) |
+| `indexes` | at most two records of a local index: its canonical directory, the manifest's `index_started_ns`, so that a rebuilt index does not use the record, the `token`, `at` and the `baseline` |
 | `pins` | for each server address, the served commit of its last status (below) |
 | `said` | the commit and the reason of the warning that the last search said (below) |
 
@@ -361,7 +361,7 @@ A search that is about to ask git takes a lock first: an advisory `flock`
 on the cache file's name with `.lock` added (`<tree name>-<16 hex digits>.bin.lock`,
 never removed; the kernel lets go of the lock when the search ends, crashed
 or not). Searches started together in one checkout thus ask git once: the
-others wait up to 2 s, then read the record again and go on with watchman;
+others wait up to 2 s (blocked in `flock`, not polling), then read the record again and go on with watchman;
 only the one that asked prints the warning.
 A search that cannot open or lock the file, or that waited 2 s, asks git
 as it would without a lock; `FMGREP_VERBOSE=1` says so in a note.
@@ -436,7 +436,7 @@ directory the index did not record, and each ignore file the index did not
 record, and each recorded ignore file that was edited or deleted since the
 index, until it is put back (its size and mtime equal the recorded ones), so
 that later searches walk its directory again and print the warning above.
-The write is a rename, so two searches at once leave one whole record.
+The write is a rename, so two searches at once leave one whole record. A search that learned nothing new (the same baseline, inputs, daemon and watch) writes nothing, as does `fmgrep status`, unless the file keeps as many records as it can (eight served commits, two indexes) and the search's record is not the newest: it is then written to come first, so that the next new record does not end it. When nothing is written, the saved token stays, and the next search asks watchman since it. A token is replaced once it is an hour old, well inside the 12 hours after which watchman forgets what changed, and when the daemon restarted or the tree was watched again.
 
 Without `--no-watch`, `serve` reads the record once, at its start, as a
 search does, whatever the size of the tree. Before each query it takes
