@@ -35,7 +35,8 @@ or, from a checkout, `cargo install --path crates/fmgrep`. It needs Rust
 
 * [Watchman](https://facebook.github.io/watchman/) is used to keep track of
   tree changes since the index was minted. Without `watchman`, `fmgrep` needs
-  to stat every file in the tree unless given `--no-watch` or `--store-docs`.
+  to stat every file in the tree unless the index was built with `--store-docs`,
+  or the server is started with `fmgrep serve --no-watch`.
   See [docs/watchman.md](docs/watchman.md).
 * `git` is used to enable local change tracking in a remote server scenario.
   Without a git repo, local changes are ignored. See [docs/shared-server.md](docs/shared-server.md).
@@ -95,7 +96,9 @@ $ fmgrep --server 127.0.0.1:7777 --shutdown
 ```
 
 With `FMGREP_SERVER=127.0.0.1:7777` set, every search that finds no
-`.fmgrep` index goes to that server. To share one server of a git
+`.fmgrep` index goes to that server. A `.fmgrep` file that holds `HOST:PORT`
+does the same for the searches below it, once you have run
+`fmgrep trust HOST` (loopback needs no trust). To share one server of a git
 checkout with a team, index it with `fmgrep index --store-docs`. See
 [docs/shared-server.md](docs/shared-server.md).
 
