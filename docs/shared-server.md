@@ -143,6 +143,18 @@ runs no git or watchman and prints no warning.
 ## Limits
 
 - git only; Sapling is not supported.
+- Under `eol=lf`, `text`, `text=auto` or `core.autocrlf=input`, a tracked
+  file whose copy holds CRLF where its blob holds LF is clean for git status:
+  one saved with CRLF and then staged or committed, or one that a checkout
+  under an earlier `core.autocrlf=true` or `core.eol=crlf` wrote. The client
+  prints the server's copy of it: a pattern with `\r`, `$`, `.` or `\s` can
+  differ from rg's answer, with no warning. Watchman reports such a file
+  only if it changes after the search that asked git.
+- fmgrep runs git without `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT`
+  (what `git -c` passes to child processes), so a line-ending setting given
+  that way is not seen: a local `core.autocrlf=input` under an exported
+  `core.autocrlf=true` can print the server's copy of a file that git
+  counts as changed.
 - Only a `--store-docs` index records a served commit, so the server
   holds a copy of the files.
 - An ignore file that differs from the commit makes the client search

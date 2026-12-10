@@ -1307,6 +1307,58 @@ fn what_converts_no_tracked_file_merges_local_changes() {
     }
 }
 
+/// A KNOWN LIMIT. Where git normalizes line endings when it compares
+/// (`eol=lf`, `text`, `text=auto`, `core.autocrlf=input`), a file saved
+/// with CRLF and then staged is clean for git status, so the client does
+/// not search it: a pattern that matches the carriage return misses it,
+/// without a warning, where a local index finds it. The other changes are
+/// merged. The test pins today's answer; when the limit is closed it fails.
+#[test]
+fn a_crlf_file_staged_where_git_normalizes_is_missed_known_limit() {
+    let settings = [
+        ("*.txt eol=lf\n", None),
+        ("*.txt text\n", None),
+        ("* text=auto\n", None),
+        ("# no attribute\n", Some("input")),
+    ];
+    for (attributes, autocrlf) in settings {
+        let r = Remote::new(&[
+            (".gitattributes", attributes),
+            ("a.txt", "needle\n"),
+            ("b.txt", "other\n"),
+        ]);
+        let c = &r.client;
+        if let Some(value) = autocrlf {
+            r.s.git(c, &["config", "core.autocrlf", value]);
+        }
+        // Everything before the first search: a later change is watchman's.
+        r.s.write(c, &[("a.txt", "needle\r\n"), ("b.txt", "needle too\n")]);
+        r.s.git(c, &["add", "a.txt", "b.txt"]);
+        let why = format!("{attributes:?} {autocrlf:?}");
+        assert_eq!(
+            r.s.git(c, &["status", "--porcelain"]),
+            "M  b.txt\n",
+            "{why}"
+        );
+        let args = ["-c", r"needle\r"];
+        let local = r.oracle("", &args);
+        assert_eq!(stdout(&local), "a.txt:1\n", "{why}");
+        let out = r.search(c, &args);
+        assert_eq!(
+            (stdout(&out), out.status.code()),
+            (String::new(), Some(1)),
+            "{why}"
+        );
+        assert_eq!(r.warnings(&out), "", "{why}");
+        // `$` matches the served LF copy, not the local CRLF file.
+        let anchored = ["-c", "needle$"];
+        assert_eq!(r.oracle("", &anchored).status.code(), Some(1), "{why}");
+        assert_eq!(stdout(&r.search(c, &anchored)), "a.txt:1\n", "{why}");
+        // The change that git lists is merged.
+        r.same("", &["-c", "needle"]);
+    }
+}
+
 /// `FMGREP_VERBOSE=1` adds one note: where the skip list came from, its
 /// size, the files searched here, the served commit and the record. A
 /// search that a server answers prints no spans, also when it merges. A

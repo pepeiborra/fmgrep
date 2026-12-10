@@ -388,6 +388,17 @@ served commit and the record.
 A file under `eol=crlf` re-saved with LF endings is clean for git status.
 Only with watchman is it searched locally; without it the server's lines print.
 
+Known limit: where git normalizes line endings when it compares
+(`eol=lf`, `text`, `text=auto`, `core.autocrlf=input`), a tracked file whose
+copy holds CRLF where its blob holds LF is clean for git status: one saved
+with CRLF and then staged or committed, or one that an earlier
+`core.autocrlf=true` or `core.eol=crlf` checkout wrote. The client merges the
+other changes and prints the server's copy of that file, so a pattern with
+`\r`, `$`, `.` or `\s` can differ from rg's answer, with no warning. Watchman
+reports such a file only if it changes after the search that asked git.
+Telling it from its blob takes a lookup of every tracked file, on each
+search that asks git.
+
 Where the client cannot compute its local changes soundly, it sends no
 skip list, searches nothing itself, and prints one warning, `warning:
 local changes are ignored (<why>); these results are the server's
