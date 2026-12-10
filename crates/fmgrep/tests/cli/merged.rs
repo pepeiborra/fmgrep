@@ -774,7 +774,7 @@ type Unsound = (Change, &'static str);
 fn each_unsound_checkout_gets_the_servers_answer_and_the_reason() {
     let r = Remote::new(&FILES);
     let served = "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n";
-    let cases: [Unsound; 11] = [
+    let cases: [Unsound; 10] = [
         (
             |r, c| {
                 r.s.git(c, &["update-index", "--assume-unchanged", "z.c"]);
@@ -798,12 +798,6 @@ fn each_unsound_checkout_gets_the_servers_answer_and_the_reason() {
                 r.s.git(c, &["config", "core.autocrlf", "true"]);
             },
             "git converts files (core.autocrlf=true)",
-        ),
-        (
-            |r, c| {
-                r.s.git(c, &["config", "core.autocrlf", "input"]);
-            },
-            "git converts files (core.autocrlf=input)",
         ),
         (
             |r, c| r.s.write(c, &[(".git/info/attributes", "*.c eol=crlf\n")]),
@@ -1133,6 +1127,33 @@ fn an_attribute_of_the_tree_that_converts_ignores_local_changes() {
     assert_eq!(stdout(&out), "");
 }
 
+#[test]
+fn eol_config_values_are_case_insensitive() {
+    let r = Remote::new(&[
+        (".gitattributes", "*.txt text\n"),
+        ("a.txt", "printk a\n"),
+        ("b.txt", "other\n"),
+    ]);
+    let c = &r.client;
+    r.s.git(c, &["config", "core.eol", "CRLF"]);
+    std::fs::remove_file(c.join("a.txt")).unwrap();
+    r.s.git(c, &["checkout", "--", "a.txt"]);
+    assert_eq!(std::fs::read(c.join("a.txt")).unwrap(), b"printk a\r\n");
+    assert_eq!(r.s.git(c, &["status", "--porcelain"]), "");
+    r.s.write(c, &[("b.txt", "printk b\n")]);
+    let args = ["-l", "printk"];
+    let out = r.search(c, &args);
+    let why = "git converts files (the attribute text applies to a.txt)";
+    assert_eq!(stderr(&out), crate::remote::ignored(why));
+    assert_eq!(stdout(&out), "a.txt\n");
+
+    r.s.git(c, &["config", "core.autocrlf", "InPuT"]);
+    std::fs::remove_file(c.join("a.txt")).unwrap();
+    r.s.git(c, &["checkout", "--", "a.txt"]);
+    assert_eq!(std::fs::read(c.join("a.txt")).unwrap(), b"printk a\n");
+    r.same("", &args);
+}
+
 /// A setting or an attribute that converts no tracked file: a value that a
 /// later one overrides, `core.eol` with no `text` attribute, attributes
 /// that convert nothing or that apply to no tracked file. The client
@@ -1140,7 +1161,16 @@ fn an_attribute_of_the_tree_that_converts_ignores_local_changes() {
 #[test]
 fn what_converts_no_tracked_file_merges_local_changes() {
     let r = Remote::new(&FILES);
-    let cases: [Change; 6] = [
+    let cases: [Change; 8] = [
+        |r, c| {
+            r.s.git(c, &["config", "core.autocrlf", "input"]);
+        },
+        |r, c| {
+            // Git ignores `core.eol` under `input`: the clone holds LF.
+            r.s.git(c, &["config", "core.autocrlf", "input"]);
+            r.s.git(c, &["config", "core.eol", "crlf"]);
+            r.s.write(c, &[(".gitattributes", "*.c text\n")]);
+        },
         |r, c| {
             r.s.git(c, &["config", "--global", "core.autocrlf", "true"]);
             r.s.git(c, &["config", "core.autocrlf", "false"]);

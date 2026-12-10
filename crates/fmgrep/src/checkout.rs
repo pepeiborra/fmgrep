@@ -424,10 +424,11 @@ pub fn converts(
         return Err("the checkout is sparse (core.sparseCheckout)".to_owned());
     }
     let converts = |what: String| Err(format!("git converts files ({what})"));
-    // `input` converts a file only on its way to the index: a file changed
-    // to CRLF line endings can still match its blob for git status.
-    if let v @ ("true" | "input") = get("core.autocrlf")?.as_str() {
-        return converts(format!("core.autocrlf={v}"));
+    // `true` makes a clean clone hold CRLF where the commit holds LF.
+    // `input` converts a file only on its way to the index, as `eol=lf`
+    // does: the clone holds the blobs' bytes.
+    if get("core.autocrlf")? == "true" {
+        return converts("core.autocrlf=true".to_owned());
     }
     let listed = listed.ok_or("cannot read git's settings")?;
     let names = vcs::filter_names(listed);
@@ -442,12 +443,7 @@ pub fn converts(
             ));
         }
     }
-    // `core.eol` converts a file with `text` to CRLF; unset, it is the
-    // platform's. `eol=lf` converts nothing on checkout.
-    let crlf_native = match get("core.eol")?.as_str() {
-        "crlf" => true,
-        v => cfg!(windows) && v != "lf",
-    };
+    let crlf_native = crlf_native(&get)?;
     // The files with one of these attributes. `core.eol` converts only a
     // file with `text`, and `eol` sets `text`.
     let hit = |v: &Values| {
@@ -482,6 +478,20 @@ pub fn converts(
     }
 }
 
+/// Whether a file with `text` is checked out with CRLF line endings:
+/// `core.eol` says so, or unset it is the platform's. `eol=lf` converts
+/// nothing on checkout, and git ignores `core.eol` under
+/// `core.autocrlf=input` (`true` is refused before).
+fn crlf_native(get: &dyn Fn(&str) -> Result<String, String>) -> Result<bool, String> {
+    if get("core.autocrlf")?.eq_ignore_ascii_case("input") {
+        return Ok(false);
+    }
+    Ok(match get("core.eol")?.to_ascii_lowercase().as_str() {
+        "crlf" => true,
+        v => cfg!(windows) && v != "lf",
+    })
+}
+
 /// The first of the tracked files `full` (the attributes of those that have
 /// any) that `hit` (those with `ident`, `eol=crlf`, or `text` where the
 /// platform converts) whose conversion is not one that the commit alone
@@ -510,10 +520,7 @@ fn unfixed(
     if from_tree {
         // Git reads the attributes of a tree, not of the work tree: it says
         // which tracked file that tree converts.
-        let crlf_native = match get("core.eol")?.as_str() {
-            "crlf" => true,
-            v => cfg!(windows) && v != "lf",
-        };
+        let crlf_native = crlf_native(get)?;
         let names = vcs::filter_names(listed);
         let args = [
             "check-attr",
