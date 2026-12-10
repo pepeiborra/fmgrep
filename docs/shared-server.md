@@ -63,6 +63,12 @@ With `--server`, a witness file, or `FMGREP_SERVER`, a client outside a git
 checkout searches the whole index; inside one it must hold the served commit
 (`git fetch` brings it).
 
+With a witness file or `FMGREP_SERVER`, a server that does not accept a
+connection within 3 s, for each of its addresses, is an error (exit 2) that
+names the server and the file or variable; a witness file never falls back to a
+search of the working tree. `--server` falls back to a local index above the
+cwd, as before.
+
 To index a directory that holds a witness file, pass `--output PATH`: `fmgrep
 index DIR` refuses it otherwise. If `.gitignore` hides `.fmgrep`, add the file
 with `git add -f .fmgrep`.
@@ -150,7 +156,8 @@ runs no git or watchman and prints no warning.
   stops and asks to be run again.
 - The client and the server must be the same fmgrep version.
 - The server answers 16 connections at once and closes one that is idle for
-  5 minutes. A 17th client waits until a connection closes.
+  5 minutes. A 17th client waits until a connection closes, up to the listen
+  backlog (about 128 clients); past it a client fails after 3 s.
 - The server has no authentication, and its index holds the source:
   serve on a network you trust ([SECURITY.md](../SECURITY.md)).
 

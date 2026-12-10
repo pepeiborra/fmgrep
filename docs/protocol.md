@@ -293,7 +293,8 @@ output already received. When
 the server cannot be reached, a `.fmgrep` found by walking up from the cwd
 answers, and stderr says `warning: Using local index <dir>: cannot reach
 the server at ADDR (<cause>)`; with none, the search exits 2, as `error:
-cannot reach the server at ADDR: <cause>`.
+cannot reach the server at ADDR: <cause>`. The cause can be `connection timed
+out`: a client waits 3 s for each address of the server to accept.
 
 The client first asks for `status`, on the connection that then carries
 the query, and refuses a server whose index format is not its own, or

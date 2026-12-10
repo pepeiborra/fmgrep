@@ -1,7 +1,8 @@
 //! The JSON-RPC client connection.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +21,11 @@ pub struct RpcError {
     pub message: String,
 }
 
+/// How long a connect to one address of a server may take: a server that
+/// drops packets would otherwise cost the system's timeout, about 75 s on
+/// macOS.
+const CONNECT: Duration = Duration::from_secs(3);
+
 /// One connection, one request in flight; every `Err` of a call is
 /// printable.
 pub struct Conn {
@@ -32,7 +38,7 @@ pub struct Conn {
 impl Conn {
     /// A connection to `addr`, or why the server cannot be reached.
     pub fn connect(addr: &str) -> std::io::Result<Self> {
-        let stream = TcpStream::connect(addr)?;
+        let stream = connect_to(addr.to_socket_addrs()?, CONNECT)?;
         stream.set_nodelay(true)?;
         Ok(Self {
             addr: addr.to_owned(),
@@ -124,6 +130,23 @@ impl Conn {
     }
 }
 
+/// The first of `addrs` that accepts within `limit`, or the last error.
+fn connect_to(
+    addrs: impl Iterator<Item = SocketAddr>,
+    limit: Duration,
+) -> std::io::Result<TcpStream> {
+    let mut last = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, limit) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the name has no address")
+    }))
+}
+
 /// Where a server's address came from.
 pub enum Source {
     Flag,
@@ -147,5 +170,89 @@ impl std::fmt::Display for Server {
             Source::Env => write!(f, " (FMGREP_SERVER)"),
             Source::Witness(file) => write!(f, " (witness {})", file.display()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    #[cfg(unix)]
+    use std::time::Instant;
+
+    /// A listener whose queue of pending connections is full: a connect to
+    /// it gets no answer, as to a host that drops packets.
+    #[cfg(unix)]
+    fn full_listener() -> (TcpListener, SocketAddr, Vec<TcpStream>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: `listen` on a socket that this test owns.
+            assert_eq!(unsafe { libc::listen(l.as_raw_fd(), 1) }, 0);
+        }
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            let probe = Duration::from_millis(100);
+            match TcpStream::connect_timeout(&addr, probe) {
+                Ok(s) => held.push(s),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return (l, addr, held),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("the queue of the listener never filled");
+    }
+
+    #[cfg(unix)]
+    fn closed_port() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    }
+
+    const LIMIT: Duration = Duration::from_millis(200);
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_listener_times_out() {
+        let (_l, addr, _held) = full_listener();
+        let t = Instant::now();
+        let e = connect_to([addr].into_iter(), LIMIT).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_address_is_tried() {
+        let (_l, full, _held) = full_listener();
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addrs = [full, live.local_addr().unwrap()];
+        connect_to(addrs.into_iter(), LIMIT).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_last_error_is_returned() {
+        let (_l, full, _held) = full_listener();
+        let e = connect_to([closed_port(), full].into_iter(), LIMIT).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_gives_up_after_its_limit() {
+        let (_l, addr, _held) = full_listener();
+        let t = Instant::now();
+        let Err(e) = Conn::connect(&addr.to_string()) else {
+            panic!("connected to a full listener");
+        };
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+        assert!(t.elapsed() < CONNECT + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn no_address_is_an_error() {
+        let e = connect_to(std::iter::empty(), LIMIT).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
