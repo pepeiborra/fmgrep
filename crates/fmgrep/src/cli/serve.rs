@@ -1,10 +1,13 @@
 //! `serve` and `--server`: newline-delimited JSON-RPC 2.0 over one loaded index.
 
 use std::any::Any;
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -482,7 +485,12 @@ fn serve_lines(
         buf.clear();
         if input
             .read_until(b'\n', &mut buf)
-            .map_err(|e| format!("error: cannot read request: {e}"))?
+            .map_err(|e| match e.kind() {
+                ErrorKind::WouldBlock | ErrorKind::TimedOut => {
+                    "closed an idle connection: no request for 5 minutes".to_string()
+                }
+                _ => format!("error: cannot read request: {e}"),
+            })?
             == 0
         {
             return Ok(false);
@@ -499,22 +507,33 @@ fn serve_lines(
         let mut counted = Counted {
             out: &mut *out,
             bytes: 0,
-        };
-        let out: &mut dyn Write = match started {
-            Some(_) => &mut counted,
-            None => &mut *counted.out,
+            failed: None,
         };
         let (response, shutdown) = match &utf8 {
-            Ok(line) => respond(session, &mut tally, line, out),
+            Ok(line) => respond(session, &mut tally, line, &mut counted),
             Err(e) => (
                 failure(&Value::Null, PARSE_ERROR, format!("parse error: {e}")),
                 false,
             ),
         };
-        let sent = out
-            .write_all(format!("{response}\n").as_bytes())
-            .and_then(|()| out.flush())
-            .map_err(|e| format!("{WRITE_FAILED} response: {e}"));
+        // A write that failed cut the answer: the response would land
+        // inside the cut frame, so none is written, and the close is said
+        // for what it is.
+        let sent = match counted.failed.take() {
+            Some(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Err("closed a connection that read none of its answer for 5 minutes".to_string())
+            }
+            Some(e) => Err(format!("{WRITE_FAILED} matches: {e}")),
+            None => counted
+                .write_all(format!("{response}\n").as_bytes())
+                .and_then(|()| counted.flush())
+                .map_err(|e| match e.kind() {
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut => {
+                        "closed a connection that read none of its answer for 5 minutes".to_string()
+                    }
+                    _ => format!("{WRITE_FAILED} response: {e}"),
+                }),
+        };
         if let (Some(started), Some(tally)) = (&started, tally.as_mut()) {
             let bytes = counted.bytes;
             let failed = sent.as_ref().err().cloned();
@@ -529,31 +548,90 @@ fn serve_lines(
     }
 }
 
-/// Serve connections one at a time, each until EOF, until a shutdown.
+/// Connections answered at once; more wait to be accepted.
+const CONNECTIONS: usize = 16;
+/// A connection that sends no request, or takes none of its answer, this
+/// long is closed.
+const IDLE: Duration = Duration::from_secs(300);
+
+/// Serve up to [`CONNECTIONS`] connections at once, each until EOF, until a
+/// shutdown. Each answers its requests in order.
 fn serve_tcp(session: &Served<'_>, listener: TcpListener) -> Result<(), String> {
-    for stream in listener.incoming() {
-        let served = stream
-            .and_then(|s| {
-                s.set_nodelay(true)?;
-                // A frame is small and there is one per matching file: send
-                // them in 64 KiB writes. `serve_lines` flushes each response.
-                let peer = s.peer_addr().ok();
-                Ok((
-                    BufReader::new(s.try_clone()?),
-                    BufWriter::with_capacity(64 << 10, s),
-                    peer,
-                ))
-            })
-            .map_err(|e| format!("error: cannot accept: {e}"))
-            .and_then(|(mut input, mut output, peer)| {
-                serve_lines(session, &mut input, &mut output, peer)
-            });
-        match served {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(e) => eprintln!("{e}"),
-        }
+    let bound = listener
+        .local_addr()
+        .map_err(|e| format!("error: cannot accept: {e}"))?;
+    // A server bound to every address is reached through loopback.
+    let mut wake = bound;
+    if wake.ip().is_unspecified() {
+        wake.set_ip(match bound {
+            SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+        });
     }
+    let stop = AtomicBool::new(false);
+    // Each slot holds the connection its thread answers, for a shutdown.
+    let open: Vec<Mutex<Option<TcpStream>>> = (0..CONNECTIONS).map(|_| Mutex::default()).collect();
+    let slot = |i: usize| open[i].lock().unwrap_or_else(PoisonError::into_inner);
+    std::thread::scope(|s| {
+        for i in 0..CONNECTIONS {
+            #[cfg(test)]
+            let hooks = fmgrep_index::hooks::Hooks::here();
+            let (stop, listener, slot) = (&stop, &listener, &slot);
+            s.spawn(move || {
+                #[cfg(test)]
+                hooks.apply();
+                while !stop.load(Ordering::Acquire) {
+                    let served = listener
+                        .accept()
+                        .and_then(|(s, peer)| {
+                            s.set_nodelay(true)?;
+                            s.set_read_timeout(Some(IDLE))?;
+                            s.set_write_timeout(Some(IDLE))?;
+                            *slot(i) = Some(s.try_clone()?);
+                            // A shutdown that swept the slots before this
+                            // one was filled has not closed it: do it here.
+                            if stop.load(Ordering::Acquire) {
+                                s.shutdown(Shutdown::Both)?;
+                            }
+                            // A frame is small and there is one per matching
+                            // file: send them in 64 KiB writes. `serve_lines`
+                            // flushes each response.
+                            Ok((
+                                BufReader::new(s.try_clone()?),
+                                BufWriter::with_capacity(64 << 10, s),
+                                peer,
+                            ))
+                        })
+                        .map_err(|e| {
+                            // Out of descriptors, say: do not spin on it.
+                            std::thread::sleep(Duration::from_millis(100));
+                            format!("error: cannot accept: {e}")
+                        })
+                        .and_then(|(mut input, mut output, peer)| {
+                            serve_lines(session, &mut input, &mut output, Some(peer))
+                        });
+                    *slot(i) = None;
+                    match served {
+                        Ok(true) => {
+                            stop.store(true, Ordering::Release);
+                            (0..CONNECTIONS)
+                                .filter_map(|j| slot(j).take())
+                                .for_each(|c| {
+                                    let _ = c.shutdown(Shutdown::Both);
+                                });
+                            // Wake the threads waiting in accept.
+                            (0..CONNECTIONS).for_each(|_| drop(TcpStream::connect(wake)));
+                        }
+                        Ok(false) => {}
+                        Err(e) if stop.load(Ordering::Acquire) => drop(e),
+                        Err(e) => {
+                            eprintln!("{e}");
+                        }
+                    }
+                }
+            });
+        }
+    });
     Ok(())
 }
 

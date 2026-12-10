@@ -35,6 +35,90 @@ fn result_report(response: &serde_json::Value) -> serde_json::Value {
     timeless(serde_json::from_value::<OutputReport>(response["result"].clone()).unwrap())
 }
 
+/// A writer that takes `limit` bytes and then fails as a socket does when its
+/// peer reads none of the answer for the write timeout.
+struct Stalled {
+    kept: Vec<u8>,
+    limit: usize,
+    kind: std::io::ErrorKind,
+}
+
+impl Write for Stalled {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let room = self.limit - self.kept.len();
+        if room == 0 {
+            return Err(self.kind.into());
+        }
+        let n = room.min(b.len());
+        self.kept.extend_from_slice(&b[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An answer cut by a failed write is followed by no response, which
+/// would be written into the cut frame; a peer that read none of it for the
+/// write timeout is closed as idle, not as a fault.
+#[test]
+fn a_write_that_fails_mid_answer_ends_the_connection_without_a_response() {
+    let tmp = tempfile::tempdir().unwrap();
+    let index = staged(tmp.path(), false);
+    let streamed = r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"terms":["printk"],"mode":"lines","stream":true,"rendered":true}}"#;
+    let plain = r#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"terms":["printk"],"mode":"lines","rendered":true}}"#;
+    let status = r#"{"jsonrpc":"2.0","id":1,"method":"status"}"#;
+    let words = argv(&[
+        "serve",
+        "--stdio",
+        "--no-watch",
+        &index.display().to_string(),
+    ]);
+    let idle = "closed a connection that read none of its answer for 5 minutes";
+    // The response of a query that is not streamed, and of a `status`, is cut
+    // the same way, and is as much an idle close.
+    for (query, kind, want) in [
+        (streamed, std::io::ErrorKind::WouldBlock, idle),
+        (
+            streamed,
+            std::io::ErrorKind::BrokenPipe,
+            "failed to write matches",
+        ),
+        (plain, std::io::ErrorKind::WouldBlock, idle),
+        (
+            plain,
+            std::io::ErrorKind::BrokenPipe,
+            "failed to write response",
+        ),
+        (status, std::io::ErrorKind::WouldBlock, idle),
+        (
+            status,
+            std::io::ErrorKind::BrokenPipe,
+            "failed to write response",
+        ),
+    ] {
+        let mut out = Stalled {
+            kept: Vec::new(),
+            limit: 10,
+            kind,
+        };
+        let input = format!("{query}\n");
+        let err = match dispatch_to(&words, &mut input.as_bytes(), &mut out, false) {
+            Err(e) => e,
+            Ok(_) => panic!("{kind:?}: the cut answer is an error"),
+        };
+        assert!(err.contains(want), "{kind:?}: {err}");
+        assert_eq!(out.kept.len(), 10, "{kind:?}: no response after the cut");
+        if query == streamed {
+            assert!(
+                !String::from_utf8_lossy(&out.kept).contains("jsonrpc"),
+                "{kind:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_panicking_request_gets_an_error_and_the_server_goes_on() {
     for store_docs in LAYOUTS {
@@ -690,6 +774,95 @@ fn serve_tcp_round_trip() {
             "store_docs={store_docs}"
         );
     }
+}
+
+/// `f` on its own thread, or a failure when it takes over 20 s: a server
+/// that answers one connection at a time makes these tests wait, not fail.
+fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    let hooks = Hooks::here();
+    std::thread::spawn(move || {
+        hooks.apply();
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap_or_else(|_| panic!("{what} took over 20 s"))
+}
+
+/// A connection that sends nothing, or the half of a request, holds up
+/// nobody else.
+#[test]
+fn a_query_is_answered_beside_connections_that_say_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let index = staged(tmp.path(), true);
+    let (addr, server) = spawn_server(&index, FIXED);
+    let silent = std::net::TcpStream::connect(&addr).unwrap();
+    let mut half = std::net::TcpStream::connect(&addr).unwrap();
+    half.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"terms":["x""#)
+        .unwrap();
+    let mut stalled = std::net::TcpStream::connect(&addr).unwrap();
+    stalled
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\"}\n")
+        .unwrap();
+    let a = addr.clone();
+    let (_, listed) = within("a query beside idle connections", move || {
+        client(&a, &["-l", "--", "printk"]).unwrap()
+    });
+    assert_eq!(listed, "a.c\nb.c\n");
+    // A shutdown ends the server although those connections are open.
+    let a = addr.clone();
+    within("a shutdown beside idle connections", move || {
+        client(&a, &["--shutdown"]).unwrap()
+    });
+    let done = within("the server's exit", move || server.join().unwrap());
+    assert!(matches!(done, Ok(Outcome::Done)));
+    drop((silent, half, stalled));
+}
+
+/// Requests sent at once on one connection are answered in order, whatever
+/// they are, and a connection that dies mid-request ends only itself.
+#[test]
+fn one_connection_is_answered_in_request_order() {
+    use std::io::{BufRead, BufReader};
+    let tmp = tempfile::tempdir().unwrap();
+    let index = staged(tmp.path(), true);
+    let (addr, server) = spawn_server(&index, FIXED);
+    let mut dead = std::net::TcpStream::connect(&addr).unwrap();
+    dead.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"query","params":{"terms":["x""#)
+        .unwrap();
+    drop(dead);
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"status"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"query","params":{"terms":["printk"]}}"#,
+        "{bad",
+        "[1]",
+        r#"{"jsonrpc":"2.0","id":"five","method":"query","params":{"terms":["aa"]}}"#,
+    ];
+    let a = addr.clone();
+    let got = within("pipelined requests", move || {
+        let mut s = std::net::TcpStream::connect(&a).unwrap();
+        s.write_all(format!("{}\n", requests.join("\n")).as_bytes())
+            .unwrap();
+        let mut lines = BufReader::new(s).lines();
+        (0..requests.len())
+            .map(|_| serde_json::from_str::<serde_json::Value>(&lines.next().unwrap().unwrap()))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    });
+    let ids: Vec<_> = got.iter().map(|r| r["id"].clone()).collect();
+    let want = [
+        serde_json::json!(1),
+        serde_json::json!(2),
+        serde_json::json!(null),
+        serde_json::json!(null),
+        serde_json::json!("five"),
+    ];
+    assert_eq!(ids, want);
+    let codes: Vec<_> = got.iter().map(|r| r["error"]["code"].as_i64()).collect();
+    assert_eq!(codes, [None, None, Some(-32700), Some(-32600), None]);
+    assert_eq!(got[1]["result"]["queries"][0]["total_matches"], 4);
+    client(&addr, &["--shutdown"]).unwrap();
+    server.join().unwrap().unwrap();
 }
 
 /// What the client sends for a pattern, a text under -F and the empty

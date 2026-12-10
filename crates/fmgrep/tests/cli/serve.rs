@@ -935,21 +935,29 @@ fn log_queries_prints_one_json_line_per_request() {
     });
     shutdown(&mut server, &addr);
     let err = served_stderr(&mut server);
-    let mut lines: Vec<serde_json::Value> = (err.lines())
+    let lines: Vec<serde_json::Value> = (err.lines())
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
         .collect();
-    // One line per request, in order; each client asks for the status first.
-    let mut seen = false;
-    lines.retain(|l| l["method"] != "status" || !std::mem::replace(&mut seen, true));
-    let methods: Vec<&str> = lines
-        .iter()
-        .map(|l| l["method"].as_str().unwrap())
-        .collect();
-    let want = [
-        "status", "query", "query", "query", "query", "query", "query", "query", "query", "query",
-        "query", "query", "shutdown",
-    ];
-    assert_eq!(methods, want, "{err}");
+    // Each CLI client asks for the status first. Connections can finish
+    // writing their log lines in either order.
+    let count = |method: &str| lines.iter().filter(|l| l["method"] == method).count();
+    assert_eq!(lines.len(), 20, "{err}");
+    assert_eq!(count("status"), 8, "{err}");
+    assert_eq!(count("query"), 11, "{err}");
+    assert_eq!(count("shutdown"), 1, "{err}");
+    let find_query = |test: &dyn Fn(&serde_json::Value) -> bool| {
+        lines
+            .iter()
+            .find(|l| l["method"] == "query" && test(l))
+            .unwrap_or_else(|| panic!("missing query in {err}"))
+    };
+    let query = |mode: &str, stats: bool, term: &str| {
+        find_query(&|l| {
+            l["query"]["mode"] == mode
+                && l["query"]["stats"].as_bool().unwrap_or_default() == stats
+                && l["query"]["terms"][0] == term
+        })
+    };
     let ts = regex::Regex::new(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$").unwrap();
     for l in &lines {
         assert!(l["peer"].as_str().unwrap().starts_with("127.0.0.1:"), "{l}");
@@ -958,7 +966,8 @@ fn log_queries_prints_one_json_line_per_request() {
         assert!(l["total_us"].as_u64() >= l["search_us"].as_u64(), "{l}");
     }
     // `--stats`, `--stats -c`, `--stats -l`: the client's block and the line agree.
-    for (q, stats) in lines[1..=3].iter().zip(&stats_outs) {
+    for (mode, stats) in ["lines", "count", "files"].into_iter().zip(&stats_outs) {
+        let q = query(mode, true, "printk");
         assert_eq!(q["outcome"], "ok");
         assert_eq!(q["query"]["terms"][0], "printk");
         for (name, field) in [
@@ -972,7 +981,7 @@ fn log_queries_prints_one_json_line_per_request() {
         }
     }
     // `--json printk`: the report's own numbers.
-    let (q, report) = (&lines[4], &json["queries"][0]);
+    let (q, report) = (query("counts", false, "printk"), &json["queries"][0]);
     assert_eq!(
         (&q["matches"], &q["files_with_matches"]),
         (&report["total_matches"], &report["docs_matched"])
@@ -980,20 +989,22 @@ fn log_queries_prints_one_json_line_per_request() {
     assert!(q.get("matched_lines").is_none() && q.get("files_searched").is_none());
     // No match: ok, with zeros. A refused query and an invalid one carry the
     // client's error and no counts; a skip list is logged as its length.
-    assert_eq!(lines[5]["matches"], 0);
+    assert_eq!(query("lines", false, "missing")["matches"], 0);
+    let pinned = find_query(&|q| q["error"]["code"] == -32001 && q["query"].get("skip").is_none());
     assert_eq!(
-        lines[6]["error"],
+        pinned["error"],
         serde_json::json!({"code": -32001, "message": wrong["error"]["message"]})
     );
-    assert_eq!(lines[6]["query"]["commit"], "0".repeat(40));
-    assert!(lines[6].get("matches").is_none(), "{}", lines[6]);
+    assert_eq!(pinned["query"]["commit"], "0".repeat(40));
+    assert!(pinned.get("matches").is_none(), "{pinned}");
+    let invalid = find_query(&|q| q["error"]["code"] == -32602);
     assert_eq!(
-        lines[7]["error"],
+        invalid["error"],
         serde_json::json!({"code": -32602, "message": bogus["error"]["message"]})
     );
-    assert_eq!(lines[7]["query"], serde_json::json!({"bogus": 1}));
-    assert_eq!(lines[8]["query"]["skip"], 2);
-    assert_eq!(lines[9]["query"]["terms"][0], "a\"b\nc\u{1}\\");
+    assert_eq!(invalid["query"], serde_json::json!({"bogus": 1}));
+    find_query(&|q| q["query"]["skip"] == 2);
+    find_query(&|q| q["query"]["terms"][0] == "a\"b\nc\u{1}\\");
 }
 
 #[test]

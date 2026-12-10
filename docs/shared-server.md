@@ -149,8 +149,8 @@ runs no git or watchman and prints no warning.
 - When the server moves to a new commit during a search, the search
   stops and asks to be run again.
 - The client and the server must be the same fmgrep version.
-- The server answers one connection at a time: a client that reads its
-  answer slowly delays the others.
+- The server answers 16 connections at once and closes one that is idle for
+  5 minutes. A 17th client waits until a connection closes.
 - The server has no authentication, and its index holds the source:
   serve on a network you trust ([SECURITY.md](../SECURITY.md)).
 
