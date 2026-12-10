@@ -20,8 +20,8 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
-fmgrep-index = { path = "../fmgrep-index", version = "0.2.0" }
-fmgrep-vcs = { path = "../fmgrep-vcs", version = "0.2.0" }
+fmgrep-index = { path = "../fmgrep-index", version = "0.3.0" }
+fmgrep-vcs = { path = "../fmgrep-vcs", version = "0.3.0" }
 grep-printer = "0.3.1"
 ignore = "0.4.33"
 memchr = "2"
@@ -31,8 +31,8 @@ serde_json = { version = "1", features = ["raw_value"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-fmgrep-index = { path = "../fmgrep-index", version = "0.2.0", features = ["test-support"] }
-fmgrep-watchman = { path = "../fmgrep-watchman", version = "0.2.0", features = ["fake"] }
+fmgrep-index = { path = "../fmgrep-index", version = "0.3.0", features = ["test-support"] }
+fmgrep-watchman = { path = "../fmgrep-watchman", version = "0.3.0", features = ["fake"] }
 libc = "0.2"
 tempfile = "3"
 rayon = "1"

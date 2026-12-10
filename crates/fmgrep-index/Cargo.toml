@@ -16,9 +16,9 @@ authors.workspace = true
 test-support = []
 
 [dependencies]
-docfm = { path = "../docfm", version = "0.2.0" }
-fmgrep-vcs = { path = "../fmgrep-vcs", version = "0.2.0" }
-fmgrep-watchman = { path = "../fmgrep-watchman", version = "0.2.0" }
+docfm = { path = "../docfm", version = "0.3.0" }
+fmgrep-vcs = { path = "../fmgrep-vcs", version = "0.3.0" }
+fmgrep-watchman = { path = "../fmgrep-watchman", version = "0.3.0" }
 globset = { version = "0.4", default-features = false }
 grep-matcher = "0.1.9"
 grep-printer = "0.3.1"
@@ -42,4 +42,4 @@ zerocopy = { version = "0.8", features = ["derive"] }
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 
 [dev-dependencies]
-fmgrep-watchman = { path = "../fmgrep-watchman", version = "0.2.0", features = ["fake"] }
+fmgrep-watchman = { path = "../fmgrep-watchman", version = "0.3.0", features = ["fake"] }

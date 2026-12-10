@@ -31,6 +31,21 @@ fn files(dir: &Path, ext: &str, skip_dir: Option<&str>) -> Vec<PathBuf> {
     out
 }
 
+/// Versions that crates.io has yanked: a published crate must not lock them.
+#[test]
+fn cargo_lock_pins_no_yanked_version() {
+    let lock = read(&repo().join("Cargo.lock"));
+    for (name, version) in [
+        ("serde", "1.0.229"),
+        ("serde_core", "1.0.229"),
+        ("serde_derive", "1.0.229"),
+        ("pin-project-lite", "0.2.17"),
+    ] {
+        let pin = format!("name = \"{name}\"\nversion = \"{version}\"");
+        assert!(!lock.contains(&pin), "{name} {version} is yanked");
+    }
+}
+
 /// Every `FMGREP_[A-Z0-9_]+` token in `text`.
 fn knobs(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
