@@ -14,20 +14,15 @@
 //! checks every file and says why, once per process.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
+use super::cache::{self, Cache, CommitRecord, IndexRecord, Inputs};
 use crate::diagnostic::Diagnostic;
 
 pub use fmgrep_watchman::Token;
 #[cfg(unix)]
 use fmgrep_watchman::Watchman;
 
-const VERSION: u32 = 2;
-/// The version of a checkout's record: 3 keeps the digest of its index.
-const CHECKOUT_VERSION: u32 = 3;
 /// Below this many docs the stat pass beats asking.
 const MIN_DOCS: usize = 50_000;
 
@@ -153,24 +148,6 @@ fn local(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// One search's state for the next, at [`path`].
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-struct Record {
-    v: u32,
-    root: String,
-    /// What the baseline differs from: `index <dir>@<started_ns>`, or
-    /// `git <commit>`.
-    of: String,
-    token: Token,
-    /// Ascending root-relative paths that may differ from the index; `None`
-    /// when more than [`reported_cap`] do.
-    baseline: Option<Vec<String>>,
-    /// What else a search through a server checks before it builds on the
-    /// baseline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    extra: Option<serde_json::Value>,
-}
-
 /// What a load learned before it re-checks anything.
 #[derive(Debug, Default)]
 pub struct Asked {
@@ -234,121 +211,90 @@ fn fnv(bytes: &[u8]) -> u64 {
     fnv_with(FNV_BASIS, bytes)
 }
 
-/// The record of canonical tree `root` and `key`:
-/// `<cache>/<basename of root>-<16 hex>.json`.
-fn path(root: &str, key: &str) -> Option<PathBuf> {
+/// The cache file of canonical tree `root`:
+/// `<cache>/<basename of root>-<16 hex>.bin`.
+fn path(root: &str) -> Option<PathBuf> {
     let base = Path::new(root).file_name().and_then(|n| n.to_str());
-    let hash = fnv(format!("{root}\0{key}").as_bytes());
-    Some(cache_dir()?.join(format!("{}-{hash:016x}.json", base.unwrap_or("root"))))
+    let hash = fnv(root.as_bytes());
+    Some(cache_dir()?.join(format!("{}-{hash:016x}.bin", base.unwrap_or("root"))))
 }
 
-/// What a record's baseline differs from: `key` names its file, and `of`,
-/// which the record keeps, must match for the record to be used.
-pub struct Of {
-    /// The record format that this kind of record is written in.
-    v: u32,
-    key: String,
-    of: String,
-    /// Says what a record of another `of` was written for.
-    other: &'static str,
+/// The cache of the tree at `root`, or why there is none to use.
+fn load(root: &str) -> Result<Cache, String> {
+    Cache::read(&path(root).ok_or("no cache directory")?, root)
 }
+
+/// Change the cache file of the tree at `root` by `change`, which says
+/// whether it changed anything: the file is written only then. Where it
+/// is, or the warning of why it could not be written; `what` is what
+/// the warning says was not saved.
+fn store(
+    root: &str,
+    what: &str,
+    change: impl FnOnce(&mut Cache) -> bool,
+) -> Result<PathBuf, String> {
+    let Some(path) = path(root) else {
+        return Err(cannot_save(format_args!(
+            "{what} (no cache directory: set XDG_CACHE_HOME or HOME)"
+        )));
+    };
+    match cache::update(&path, root, change) {
+        Ok(_) => Ok(path),
+        Err(e) => Err(cannot_save(format_args!("{} ({e})", path.display()))),
+    }
+}
+
+/// What a record's baseline differs from: a served commit.
+pub struct Of(String);
 
 impl Of {
-    /// A checkout's record against served commit `id`: one per checkout and
-    /// commit, so that searches through servers of two commits keep two.
+    /// A checkout's record against served commit `id`: the file keeps one
+    /// per commit, so that searches through servers of two commits keep
+    /// two.
     pub fn commit(id: &str) -> Self {
-        Self {
-            v: CHECKOUT_VERSION,
-            key: format!("git {id}"),
-            of: format!("git {id}"),
-            other: "another commit",
-        }
+        Self(id.to_owned())
     }
 }
 
-impl Index {
-    /// The index directory names the file, its build the baseline.
-    fn of(&self) -> Result<Of, String> {
-        let dir = self.dir.to_str().ok_or("the index path is not UTF-8")?;
-        Ok(Of {
-            v: VERSION,
-            key: dir.to_owned(),
-            of: format!("index {dir}@{}", self.started_ns),
-            other: "another index build",
-        })
+/// The record of the local index build `index` in the cache of the tree at
+/// `root`, or why there is none to use.
+fn index_record(root: &str, index: &Index) -> Result<IndexRecord, String> {
+    let dir = index.dir.to_str().ok_or("the index path is not UTF-8")?;
+    match load(root)?.indexes.into_iter().find(|i| i.dir == dir) {
+        Some(r) if r.started_ns == index.started_ns => Ok(r),
+        Some(_) => {
+            let file = path(root).unwrap_or_default();
+            let said = format!("{} was written for another index build", file.display());
+            Err(said)
+        }
+        None => Err("no record of an earlier search".to_owned()),
     }
 }
 
-impl Record {
-    /// The record of `root` and `of`, or why there is none to use.
-    fn read(root: &str, of: &Of) -> Result<Self, String> {
-        let path = path(root, &of.key).ok_or("no cache directory")?;
-        let bytes = std::fs::read(&path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "no record of an earlier search".to_owned(),
-            _ => format!("cannot read {} ({e})", path.display()),
-        })?;
-        let malformed = |e: serde_json::Error| format!("{} is malformed ({e})", path.display());
-        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(malformed)?;
-        if value.get("v").and_then(serde_json::Value::as_u64) != Some(u64::from(of.v)) {
-            return Err(format!(
-                "{} was written by another fmgrep version",
-                path.display()
-            ));
-        }
-        let record: Self = serde_json::from_value(value).map_err(malformed)?;
-        match record.root == root && record.of == of.of {
-            true => Ok(record),
-            false => Err(format!("{} was written for {}", path.display(), of.other)),
-        }
-    }
+/// What a cache file that does not exist says: not damage.
+const NO_RECORD: &str = "no record of an earlier search";
 
-    /// Atomic: a crash leaves the old file or the new one, and two writers
-    /// leave one of theirs. Where it wrote, or the warning of why not.
-    fn write(&self, key: &str) -> Result<PathBuf, String> {
-        let Some(path) = path(&self.root, key) else {
-            return Err(cannot_save(format_args!(
-                "the watchman token (no cache directory: set XDG_CACHE_HOME or HOME)"
-            )));
-        };
-        let bytes = serde_json::to_vec(self).expect("a record serializes");
-        match write_atomic(&path, &bytes) {
-            Ok(()) => Ok(path),
-            Err(e) => Err(cannot_save(format_args!("{} ({e})", path.display()))),
-        }
+/// The files that a search has said it cannot use, by what [`load`] said of
+/// them: the search says it once.
+static SAID_DAMAGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// `why` a cache file cannot be used, or that there is no record when it
+/// is a file that a search already said it cannot use.
+fn unsaid_damage(why: String) -> String {
+    let said = SAID_DAMAGED.lock().unwrap_or_else(|e| e.into_inner());
+    match said.contains(&why) {
+        true => NO_RECORD.to_owned(),
+        false => why,
     }
 }
 
-/// `bytes` into `path` by a rename: a crash leaves the old file or the
-/// new one, and two writers leave one of theirs.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static WRITES: AtomicUsize = AtomicUsize::new(0);
-    let n = WRITES.fetch_add(1, Ordering::Relaxed);
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{name}.{}.{n}", std::process::id()));
-    let wrote = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&tmp, bytes))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if wrote.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    wrote
-}
-
-const PIN_VERSION: u32 = 1;
-
-/// A pin: the served commit of the last status that a search through the
-/// server at `server` from the checkout at `root` asked for, a full git
-/// commit id. The next search pins its query to it and asks for no
-/// status.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pin {
-    v: u32,
-    root: String,
-    server: String,
-    commit: String,
+/// The record against `of` in the cache of the tree at `root`, and the
+/// inputs it rests on, or why there is none to use.
+fn commit_record(root: &str, of: &Of) -> Result<(CommitRecord, Inputs), String> {
+    let cache = load(root).map_err(unsaid_damage)?;
+    let record = (cache.commits.into_iter().find(|c| c.id == of.0)).ok_or(NO_RECORD)?;
+    let inputs = record.inputs.clone();
+    Ok((record, inputs))
 }
 
 /// What the pin of a checkout and a server says.
@@ -362,85 +308,39 @@ pub enum Pinned {
     Damaged(String),
 }
 
-/// The pin of the checkout at canonical `root` and the server at `addr`:
-/// `<cache>/<basename of root>-<16 hex>.pin`.
-pub fn pin_path(root: &Path, addr: &str) -> Option<PathBuf> {
-    let root = root.to_str()?;
-    let base = Path::new(root).file_name().and_then(|n| n.to_str());
-    let hash = fnv(format!("{root}\0server {addr}").as_bytes());
-    Some(cache_dir()?.join(format!("{}-{hash:016x}.pin", base.unwrap_or("root"))))
-}
-
-/// The pin of the checkout at canonical `root` and the server at `addr`.
-/// A pin that cannot be read, is malformed, was written by another
-/// fmgrep version or for another checkout or server, or keeps a commit
-/// that `full_id` refuses, is not used, as a record is not.
+/// The pin of the checkout at canonical `root` and the server at `addr`: the
+/// served commit of the last status that a search through the server asked
+/// for, a full git commit id. The next search pins its query to it and
+/// asks for no status. A cache that cannot be used has no pin, and the file
+/// that exists and cannot be used is damaged, and why; a pin that
+/// `full_id` refuses is not used.
 pub fn pinned(root: &Path, addr: &str, full_id: fn(&str) -> bool) -> Pinned {
-    let Some(path) = pin_path(root, addr) else {
-        return Pinned::Missing;
+    let cache = match root.to_str().map(load) {
+        None => return Pinned::Missing,
+        Some(Err(why)) if why == NO_RECORD => return Pinned::Missing,
+        Some(Err(why)) => {
+            let mut said = SAID_DAMAGED.lock().unwrap_or_else(|e| e.into_inner());
+            said.push(why.clone());
+            return Pinned::Damaged(why);
+        }
+        Some(Ok(cache)) => cache,
     };
-    let shown = path.display();
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Pinned::Missing,
-        Err(e) => return Pinned::Damaged(format!("cannot read the pin {shown}: {e}")),
-    };
-    let malformed = |e: &dyn std::fmt::Display| format!("the pin {shown} is malformed: {e}");
-    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(e) => return Pinned::Damaged(malformed(&e)),
-    };
-    if value.get("v").and_then(serde_json::Value::as_u64) != Some(u64::from(PIN_VERSION)) {
-        return Pinned::Damaged(format!(
-            "the pin {shown} was written by another fmgrep version"
-        ));
-    }
-    let pin: Pin = match serde_json::from_value(value) {
-        Ok(pin) => pin,
-        Err(e) => return Pinned::Damaged(malformed(&e)),
-    };
-    if Some(pin.root.as_str()) != root.to_str() || pin.server != addr {
-        return Pinned::Damaged(format!(
-            "the pin {shown} was written for another checkout or server"
-        ));
-    }
-    match full_id(&pin.commit) {
-        true => Pinned::Commit(pin.commit),
-        false => Pinned::Damaged(malformed(&"not a git commit id")),
+    match cache.pins.iter().find(|(server, _)| server == addr) {
+        None => Pinned::Missing,
+        Some((_, commit)) if full_id(commit) => Pinned::Commit(commit.clone()),
+        Some(_) => Pinned::Damaged("the pin is malformed: not a git commit id".to_owned()),
     }
 }
 
 /// Pin `commit` for the checkout at canonical `root` and the server at
 /// `addr`; with none, remove the pin. The warning of why it could not.
 pub fn pin(root: &Path, addr: &str, commit: Option<&str>) -> Result<(), String> {
-    let Some(root_str) = root.to_str() else {
+    let Some(root) = root.to_str() else {
         return Err(cannot_save(format_args!(
             "the pin (the checkout's path is not UTF-8)"
         )));
     };
-    let Some(path) = pin_path(root, addr) else {
-        return Err(cannot_save(format_args!(
-            "the pin (no cache directory: set XDG_CACHE_HOME or HOME)"
-        )));
-    };
-    let wrote = match commit {
-        Some(commit) => {
-            let pin = Pin {
-                v: PIN_VERSION,
-                root: root_str.to_owned(),
-                server: addr.to_owned(),
-                commit: commit.to_owned(),
-            };
-            write_atomic(&path, &serde_json::to_vec(&pin).expect("a pin serializes"))
-        }
-        None => std::fs::remove_file(&path),
-    };
-    match wrote {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(cannot_save(format_args!("the pin {}: {e}", path.display())))
-        }
-        _ => Ok(()),
-    }
+    store(root, "the pin", |cache| cache.pin(addr, commit)).map(drop)
 }
 
 /// What may differ under canonical `root` from `index`, of `docs` docs, and
@@ -472,8 +372,8 @@ pub fn ask(
     };
     #[cfg(unix)]
     {
-        let record = index.of().and_then(|of| Record::read(root_str, &of));
-        let (why, taken) = match record.and_then(same_socket) {
+        let record = index_record(root_str, index);
+        let (why, taken) = match record.and_then(|r| same_socket(&r.token).map(|()| r)) {
             Ok(record) => {
                 let sock = record.token.sock.clone().into();
                 let w = Watchman::at(sock, ASK_WAIT).served(served);
@@ -582,17 +482,17 @@ fn renew(root: &Path, why: &str) -> Again {
     }
 }
 
-/// `record`, unless `WATCHMAN_SOCK` gives another socket than the one it
-/// keeps: the variable chooses the daemon.
+/// An error unless `WATCHMAN_SOCK` gives the socket of `token`, when it
+/// gives one: the variable chooses the daemon.
 #[cfg(unix)]
-fn same_socket(record: Record) -> Result<Record, String> {
+fn same_socket(token: &Token) -> Result<(), String> {
     match given() {
-        Some(sock) if sock != Path::new(&record.token.sock) => Err(format!(
+        Some(sock) if sock != Path::new(&token.sock) => Err(format!(
             "WATCHMAN_SOCK is {}, and the record keeps {}",
             sock.display(),
-            record.token.sock
+            token.sock
         )),
-        _ => Ok(record),
+        _ => Ok(()),
     }
 }
 
@@ -601,7 +501,7 @@ fn same_socket(record: Record) -> Result<Record, String> {
 #[cfg(unix)]
 fn later(
     w: &Watchman,
-    record: &Record,
+    record: &IndexRecord,
     root: &Path,
     docs: usize,
     left_out: &mut Vec<Diagnostic>,
@@ -667,7 +567,7 @@ fn first(root: &Path, taken: Option<Token>, served: bool) -> Result<Token, (Stri
 
 /// Save `token` and `baseline` (ascending, deduped) as what differs from
 /// `index` under canonical `root` at it, after the search answered: the
-/// record's path, once written, or the warning of why not.
+/// cache file's path, once written, or the warning of why not.
 pub fn save(
     root: &Path,
     index: &Index,
@@ -675,31 +575,29 @@ pub fn save(
     baseline: Vec<String>,
     cap: usize,
 ) -> Result<PathBuf, String> {
-    let (Some(root), Ok(of)) = (root.to_str(), index.of()) else {
+    let (Some(root), Some(dir)) = (root.to_str(), index.dir.to_str()) else {
         return Err(cannot_save(format_args!(
             "the record (the index path is not UTF-8)"
         )));
     };
-    let record = Record {
-        v: VERSION,
-        root: root.to_owned(),
-        of: of.of,
+    let record = IndexRecord {
+        dir: dir.to_owned(),
+        started_ns: index.started_ns,
         token,
         baseline: (baseline.len() <= cap).then_some(baseline),
-        extra: None,
     };
-    record.write(&of.key)
+    store(root, "the watchman token", |cache| cache.put_index(record))
 }
 
 /// What a search through a server learned of its checkout from its record
 /// and watchman, before it asks git anything.
 pub enum Remembered {
-    /// A token taken now; the record's baseline and extra; and the paths
+    /// A token taken now; the record's baseline and inputs; and the paths
     /// under the root that changed since the record's token, unsorted.
     Since {
         token: Token,
         baseline: Vec<String>,
-        extra: serde_json::Value,
+        inputs: Box<Inputs>,
         changed: Vec<String>,
     },
     /// A token taken now, and why there is no baseline to build on.
@@ -739,28 +637,20 @@ fn look(root: &Path, of: &Of) -> Remembered {
     };
     #[cfg(unix)]
     {
-        let why = match Record::read(root_str, of).and_then(same_socket) {
-            Ok(record) => {
+        let found =
+            commit_record(root_str, of).and_then(|(r, i)| same_socket(&r.token).map(|()| (r, i)));
+        let why = match found {
+            Ok((record, inputs)) => {
                 let w = Watchman::at(record.token.sock.clone().into(), CHECKOUT_WAIT);
-                let exclude = record
-                    .extra
-                    .as_ref()
-                    .filter(|_| record.baseline.is_some())
-                    .map(fmgrep_watchman::prune::kept)
-                    .and_then(|t| fmgrep_watchman::prune::exclude(&t));
+                let terms = inputs.prune.as_deref();
+                let exclude = terms.and_then(fmgrep_watchman::prune::exclude);
                 match warm(&w, &record.token, root, exclude.as_ref()) {
                     Ok((token, changed)) => {
-                        return match (record.baseline, record.extra) {
-                            (Some(baseline), Some(extra)) => Remembered::Since {
-                                token,
-                                baseline,
-                                extra,
-                                changed,
-                            },
-                            _ => Remembered::Fresh {
-                                token,
-                                why: "the record holds no baseline".to_owned(),
-                            },
+                        return Remembered::Since {
+                            token,
+                            baseline: record.baseline,
+                            inputs: Box::new(inputs),
+                            changed,
                         };
                     }
                     Err((why, Some(token))) => return Remembered::Fresh { token, why },
@@ -782,100 +672,67 @@ fn look(root: &Path, of: &Of) -> Remembered {
     }
 }
 
-/// A search that could not ask watchman, for `why`, and said so: the note
-/// that keeps the next one quiet.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Said {
-    v: u32,
-    root: String,
-    of: String,
-    why: String,
-}
-
-const SAID_VERSION: u32 = 1;
-
-/// The note of the checkout at canonical `root`:
-/// `<cache>/<basename of root>-<16 hex>.said`. One per checkout, so that
-/// the served commit moving replaces it.
-fn said_path(root: &str) -> Option<PathBuf> {
-    let base = Path::new(root).file_name().and_then(|n| n.to_str());
-    let hash = fnv(format!("{root}\0said").as_bytes());
-    Some(cache_dir()?.join(format!("{}-{hash:016x}.said", base.unwrap_or("root"))))
-}
-
 /// For a search of the checkout at canonical `root` against `of` that
 /// cannot ask watchman, for reason `why`: `None` when the last such
 /// search already said this, for this commit; else what to run once it
-/// has said it, which keeps the note. A note that cannot be read, is
-/// malformed or was written by another fmgrep version is not used; one
-/// that cannot be written is not kept, and the next search says it again.
+/// has said it, which keeps the note. A note that cannot be used is not
+/// kept; one that cannot be written is not kept, and the next search says it
+/// again.
 pub fn unsaid(root: &Path, of: &Of, why: &str) -> Option<Box<dyn FnOnce()>> {
-    let said = root.to_str().map(|root| Said {
-        v: SAID_VERSION,
-        root: root.to_owned(),
-        of: of.of.clone(),
-        why: why.to_owned(),
-    });
-    let path = said.as_ref().and_then(|s| said_path(&s.root));
-    let (Some(said), Some(path)) = (said, path) else {
+    let Some(root) = root.to_str().map(str::to_owned) else {
         return Some(Box::new(|| {}));
     };
-    let last = std::fs::read(&path).ok();
-    let last = last.and_then(|b| serde_json::from_slice::<Said>(&b).ok());
-    if last.as_ref() == Some(&said) {
+    let said = (of.0.clone(), why.to_owned());
+    if load(&root).is_ok_and(|cache| cache.said.as_ref() == Some(&said)) {
         return None;
     }
     Some(Box::new(move || {
-        let bytes = serde_json::to_vec(&said).expect("a note serializes");
-        let _ = write_atomic(&path, &bytes);
+        let _ = store(&root, "the note", |cache| cache.say(Some(said)));
     }))
 }
 
 /// Drop the note of the checkout at canonical `root`: watchman answered, so
 /// the next time it cannot is news.
 fn forget(root: &Path) {
-    if let Some(path) = root.to_str().and_then(said_path) {
-        let _ = std::fs::remove_file(path);
+    if let Some(root) = root.to_str() {
+        let _ = store(root, "the note", |cache| cache.say(None));
     }
 }
 
 /// Whether the checkout at canonical `root` keeps a record against `of`:
 /// one was saved after git compared them.
 pub fn recorded(root: &Path, of: &Of) -> bool {
-    root.to_str()
-        .is_some_and(|root| Record::read(root, of).is_ok())
+    let cache = root.to_str().map(load);
+    matches!(cache, Some(Ok(c)) if c.commit(&of.0).is_some())
 }
 
-/// The file of the record of the checkout at canonical `root` against
-/// `of`, whether it exists or not.
-pub fn record_path(root: &Path, of: &Of) -> Option<PathBuf> {
-    path(root.to_str()?, &of.key)
+/// The cache file of the checkout at canonical `root`, whether it exists
+/// or not.
+pub fn record_path(root: &Path) -> Option<PathBuf> {
+    path(root.to_str()?)
 }
 
-/// Save `token`, `baseline` (ascending) and `extra` as what differs from
+/// Save `token`, `baseline` (ascending) and `inputs` as what differs from
 /// `of` in the checkout at canonical `root`; the warning of why it could not.
 pub fn remember(
     root: &Path,
     of: &Of,
     token: Token,
     baseline: Vec<String>,
-    extra: serde_json::Value,
+    inputs: Inputs,
 ) -> Result<(), String> {
     let Some(root) = root.to_str() else {
         return Err(cannot_save(format_args!(
             "the record (the checkout's path is not UTF-8)"
         )));
     };
-    let record = Record {
-        v: of.v,
-        root: root.to_owned(),
-        of: of.of.clone(),
+    let record = CommitRecord {
+        inputs: Inputs::default(),
+        id: of.0.clone(),
         token,
-        baseline: Some(baseline),
-        extra: Some(extra),
+        baseline,
     };
-    record.write(&of.key).map(drop)
+    store(root, "the record", |cache| cache.put_commit(record, inputs)).map(drop)
 }
 
 /// What a server prints once watchman answers after a warning.

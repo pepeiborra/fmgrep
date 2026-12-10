@@ -754,8 +754,7 @@ fn client(
     let status = match &had {
         Some(Pinned::Commit(id)) => {
             if crate::verbose::verbose() {
-                let pin =
-                    (top.as_deref()).and_then(|top| crate::source::pin_path(top, &server.addr));
+                let pin = (top.as_deref()).and_then(crate::source::record_path);
                 let pin = pin.map_or_else(|| "none".to_owned(), |p| p.display().to_string());
                 held.entries.push(Diagnostic::Note(format!(
                     "sent the query pinned to the served commit {}, which the pin {pin} keeps, \

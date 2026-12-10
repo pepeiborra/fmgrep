@@ -15,11 +15,10 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
-
 use crate::checkout::{Held, Local, changes, converts, resolve, short, tracked_info};
 use crate::diagnostic::Diagnostic;
 use crate::filter::PathFilter;
+use crate::source::cache::Inputs;
 use crate::source::{Of, Remembered, remember, remembered, unsaid};
 use crate::vcs;
 use crate::wire::MAX_SKIP;
@@ -46,7 +45,7 @@ pub fn skip_list(
     let of = Of::commit(commit);
     // Searches started together find no record and would all ask git: one
     // at a time asks (see [`Lock`]), and the others read what it saved.
-    let record = crate::source::record_path(top, &of);
+    let record = crate::source::record_path(top);
     let seen = record.as_deref().map(stamp);
     let mut lock: Option<Lock> = None;
     let mut found = remembered(top, &of);
@@ -55,11 +54,11 @@ pub fn skip_list(
             Remembered::Since {
                 token,
                 baseline,
-                extra,
+                inputs,
                 changed,
-            } => match since(top, &token, baseline, &extra, changed, commit) {
-                Ok((skip, extra)) => {
-                    if let Err(line) = remember(top, &of, token, skip.clone(), extra) {
+            } => match since(top, &token, baseline, *inputs, changed, commit) {
+                Ok((skip, inputs)) => {
+                    if let Err(line) = remember(top, &of, token, skip.clone(), inputs) {
                         left_out.push(Diagnostic::Unsaved(line));
                     }
                     let local = resolve(top, &skip, commit, left_out)?;
@@ -115,16 +114,23 @@ pub fn skip_list(
     // What git said already: its listing, unless that failed or is empty.
     let held = Held {
         listed: Some(&listed[..]).filter(|l| !l.is_empty()),
-        exclude: exclude.as_deref(),
+        exclude: Some(&exclude),
     };
     let (skip, entries) = changes(top, commit, held, left_out)?;
     let same = settings(top) == listed;
     let took = asked.elapsed();
     if same {
-        let mut extra = json!({"git": git, "stamps": stamps, "env": env(), "index": index,
-            "moves": moves, "entries": entries, "settings": digest(&listed)});
-        set_prune(&mut extra, collect_prune(top, &token, exclude.as_deref()));
-        if let Err(line) = remember(top, &of, token, skip.clone(), extra) {
+        let inputs = Inputs {
+            git,
+            stamps,
+            env: env(),
+            index,
+            moves,
+            entries,
+            settings: digest(&listed),
+            prune: collect_prune(top, &token, Some(&exclude)),
+        };
+        if let Err(line) = remember(top, &of, token, skip.clone(), inputs) {
             left_out.push(Diagnostic::Unsaved(line));
         }
     }
@@ -248,7 +254,7 @@ fn note(
         return None;
     }
     let record = of
-        .and_then(|of| crate::source::record_path(top, of))
+        .and_then(|_| crate::source::record_path(top))
         .map_or_else(|| "none".to_owned(), |p| p.display().to_string());
     let (n, bytes) = match filter {
         Some(f) => (f.kept_of(&local.files)).fold((0, 0), |(n, b), (i, k)| {
@@ -267,8 +273,8 @@ fn note(
     )))
 }
 
-/// The baseline plus what watchman says `changed`, and the record's `extra`
-/// as it is now, when the variables and the inputs that `extra` keeps are
+/// The baseline plus what watchman says `changed`, and the record's `inputs`
+/// as they are now, when the variables and the inputs it keeps are
 /// as they were, but for HEAD, the ref it is on, the packed refs and the
 /// index; else why git must be asked again.
 ///
@@ -306,20 +312,13 @@ fn since(
     top: &Path,
     token: &crate::source::Token,
     mut skip: Vec<String>,
-    extra: &Value,
+    mut rec: Inputs,
     changed: Vec<String>,
     commit: &str,
-) -> Result<(Vec<String>, Value), String> {
-    let malformed = |_| "the record is malformed".to_owned();
-    let git: Vec<String> = serde_json::from_value(extra["git"].clone()).map_err(malformed)?;
-    let was: Vec<(String, Option<(u64, i64)>)> =
-        serde_json::from_value(extra["stamps"].clone()).map_err(malformed)?;
-    let vars: Vec<(String, Option<String>)> =
-        serde_json::from_value(extra["env"].clone()).map_err(malformed)?;
-    let index: String = serde_json::from_value(extra["index"].clone()).map_err(malformed)?;
-    let moves: Vec<String> = serde_json::from_value(extra["moves"].clone()).map_err(malformed)?;
-    let entries: String = serde_json::from_value(extra["entries"].clone()).map_err(malformed)?;
-    if let Some((name, _)) = env().iter().find(|v| !vars.contains(v)) {
+) -> Result<(Vec<String>, Inputs), String> {
+    let (git, index, moves) = (rec.git.clone(), rec.index.clone(), rec.moves.clone());
+    let was = rec.stamps.clone();
+    if let Some((name, _)) = env().iter().find(|v| !rec.env.contains(v)) {
         return Err(format!("{name} changed"));
     }
     let now = stamps(&inputs(top, &git));
@@ -330,7 +329,6 @@ fn since(
     if let Some(path) = moved.iter().find(|p| **p != &index && !moves.contains(p)) {
         return Err(format!("{path} changed"));
     }
-    let mut extra = extra.clone();
     let mut listed = None;
     if let Some(path) = moved.iter().find(|p| moves.contains(p))
         && std::env::var_os("GIT_ATTR_SOURCE").is_some()
@@ -340,23 +338,23 @@ fn since(
     if moved.contains(&&index) {
         let asked = || format!("{index} changed");
         let (digest, attrs_as_tracked, has_attrs) = tracked_info(top).map_err(|_| asked())?;
-        if digest != entries {
+        if digest != rec.entries {
             let held = listed.insert(settings(top));
             let held = Some(&held[..]).filter(|l| !l.is_empty());
             let differs = !attrs_as_tracked
                 || (skip.iter()).any(|p| p.rsplit('/').next() == Some(".gitattributes"));
             converts(top, held, differs, has_attrs, commit).map_err(|_| asked())?;
-            extra["entries"] = Value::String(digest);
+            rec.entries = digest;
         }
     }
     if (moved.iter()).any(|p| moves.first() == Some(*p) || p.ends_with(TABLES)) {
         let listed = listed.unwrap_or_else(|| settings(top));
-        if listed.is_empty() || extra["settings"].as_str() != Some(&digest(&listed)) {
+        if listed.is_empty() || rec.settings != digest(&listed) {
             return Err("git's settings changed with the branch".to_owned());
         }
     }
     if !moved.is_empty() {
-        extra["stamps"] = json!(now);
+        rec.stamps = now;
     }
     let mut ignore_changed = false;
     for p in changed {
@@ -384,29 +382,18 @@ fn since(
     }
     if ignore_changed {
         let exclude = git.get(INFO_EXCLUDE).map(String::as_str);
-        set_prune(&mut extra, collect_prune(top, token, exclude));
+        rec.prune = collect_prune(top, token, exclude);
     }
     skip.sort_unstable();
     skip.dedup();
     if skip.len() > MAX_SKIP {
         return Err(format!("more than {MAX_SKIP} paths changed"));
     }
-    Ok((skip, extra))
+    Ok((skip, rec))
 }
 
-/// Where `info/exclude` lies among [`git_inputs`]'s paths (`extra["git"]`).
+/// Where `info/exclude` lies among [`git_inputs`]'s paths (`Inputs::git`).
 const INFO_EXCLUDE: usize = 5;
-
-fn set_prune(extra: &mut Value, terms: Option<Vec<String>>) {
-    match terms {
-        Some(terms) => extra["prune"] = json!(terms),
-        None => {
-            if let Some(obj) = extra.as_object_mut() {
-                obj.remove("prune");
-            }
-        }
-    }
-}
 
 fn collect_prune(
     top: &Path,
@@ -421,18 +408,17 @@ fn collect_prune(
 /// The list of ref tables of a reftable repository, in a git directory.
 const TABLES: &str = "reftable/tables.list";
 
-/// What [`git_inputs`] finds: the paths; the path that git says
-/// `info/exclude` has, as it printed it, when it printed one for each; the
+/// What [`git_inputs`] finds: the paths; the path of `info/exclude`; the
 /// path of the index; and those of HEAD, the packed refs, the ref HEAD is
 /// on and the ref tables, which may move without a new ask (see [`since`]).
-type Inputs = (Vec<String>, Option<String>, String, Vec<String>);
+type GitInputs = (Vec<String>, String, String, Vec<String>);
 
 /// The files in the git directory of the checkout at `top` that decide
 /// what git status says: HEAD, the ref it is on, the packed refs, the
 /// index, the repository's config and the worktree's, and its
 /// `info/exclude` and `info/attributes`; and the config files that git
 /// reads, from its settings `listed`; as paths. And the rest of [`Inputs`].
-fn git_inputs(top: &Path, listed: &[u8]) -> Result<Inputs, String> {
+fn git_inputs(top: &Path, listed: &[u8]) -> Result<GitInputs, String> {
     let names = [
         "HEAD",
         "index",
@@ -456,7 +442,7 @@ fn git_inputs(top: &Path, listed: &[u8]) -> Result<Inputs, String> {
     if let Some(name) = branch.filter(|n| n.starts_with("refs/")) {
         lines.push(show(repo.path(&name)));
     }
-    let exclude = Some(lines[INFO_EXCLUDE].clone());
+    let exclude = lines[INFO_EXCLUDE].clone();
     let index = lines[1].clone();
     let mut moves = vec![lines[0].clone(), lines[4].clone()];
     moves.extend(lines.get(names.len()).cloned());
@@ -685,7 +671,7 @@ mod tests {
             );
             let path = said(&["rev-parse", "--git-path", "info/exclude"]);
             let path = top.join(path).display().to_string();
-            assert_eq!(exclude, Some(path), "{top:?}");
+            assert_eq!(exclude, path, "{top:?}");
         }
     }
 }

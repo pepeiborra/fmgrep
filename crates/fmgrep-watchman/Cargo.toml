@@ -14,7 +14,6 @@ authors.workspace = true
 fake = ["dep:tempfile"]
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = { version = "3", optional = true }
 

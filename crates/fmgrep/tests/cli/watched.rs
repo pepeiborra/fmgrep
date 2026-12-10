@@ -5,6 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+use fmgrep_index::source::cache::Cache;
+
 use crate::remote::{ASKED_GIT, Remote, stderr, stdout};
 
 const FILES: [(&str, &str); 4] = [
@@ -967,18 +969,10 @@ fn a_commit_asks_git_again_while_attributes_follow_head() {
 }
 
 fn kept_terms(r: &Remote) -> Option<Vec<String>> {
-    let found: Vec<_> = std::fs::read_dir(r.s.path("cache/fmgrep"))
-        .unwrap()
-        .filter_map(|e| {
-            let t = std::fs::read_to_string(e.unwrap().path()).ok()?;
-            let rec: serde_json::Value = serde_json::from_str(&t).ok()?;
-            rec["extra"]["entries"]
-                .is_string()
-                .then(|| rec["extra"]["prune"].clone())
-        })
-        .collect();
-    assert_eq!(found.len(), 1, "{found:?}");
-    serde_json::from_value(found[0].clone()).unwrap()
+    let root = std::fs::canonicalize(&r.client).unwrap();
+    let cache = Cache::read(&r.cache_file(), root.to_str().unwrap()).unwrap();
+    let record = cache.commits.first().expect("a record was saved");
+    record.inputs.prune.clone()
 }
 
 /// Ignore rules are kept at the first git ask, updated without git when
