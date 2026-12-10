@@ -1221,6 +1221,40 @@ fn with<'a>(rest: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     FILES.iter().chain(rest).copied().collect()
 }
 
+/// Git is asked for the attributes of the commit only where a `.gitattributes`
+/// of the work tree differs from it: no `check-attr` run on the normal path,
+/// one for the commit where the file is deleted.
+#[test]
+fn the_attributes_of_the_commit_are_asked_only_where_the_file_differs() {
+    let files = with(&[(".gitattributes", "*.c eol=lf\n")]);
+    let args = ["-l", "printk"];
+    let check = |runs: &[String]| {
+        runs.iter()
+            .filter(|r| r.contains("check-attr"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let r = Remote::new(&files);
+    let (log, path) = logging_git(&r);
+    r.s.write(&r.client, &[("a.c", "none\n")]);
+    let (out, runs) = logged(&r, &log, &path, &args);
+    assert_eq!(check(&runs), Vec::<String>::new(), "{out:?}");
+    // One daemon at a time.
+    drop(r);
+    let r = Remote::new(&files);
+    let (log, path) = logging_git(&r);
+    std::fs::remove_file(r.client.join(".gitattributes")).unwrap();
+    r.s.write(&r.client, &[("a.c", "none\n")]);
+    let (out, runs) = logged(&r, &log, &path, &args);
+    assert!(!stderr(&out).contains("ignored"), "{}", stderr(&out));
+    let checks = check(&runs);
+    assert_eq!(checks.len(), 1, "{runs:?}");
+    assert!(
+        checks[0].contains(&format!("--source {}", r.commit)),
+        "{checks:?}"
+    );
+}
+
 /// Build output below an ignored directory is excluded by watchman so 16,000
 /// files stay off git, while ignore files inside it remain reported. A `!` line
 /// in one of them does not turn pruning off: neither git nor ripgrep reads an
