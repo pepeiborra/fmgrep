@@ -155,6 +155,9 @@ pub struct Asked {
     /// server whose daemon is late, the record's: every file is checked
     /// after it was taken, so the next query can ask since it.
     pub token: Option<Token>,
+    /// The saved clock could not answer. Checkpoint the replacement even
+    /// when a full recheck found the same baseline.
+    pub refresh: bool,
     /// What may differ, unsorted; `None`: check every file.
     pub paths: Option<Vec<String>>,
     /// Why watchman could not answer, as stderr says it.
@@ -254,6 +257,12 @@ impl Of {
     pub fn commit(id: &str) -> Self {
         Self(id.to_owned())
     }
+}
+
+/// Seconds since the epoch.
+fn now() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_secs())
 }
 
 /// The record of the local index build `index` in the cache of the tree at
@@ -373,6 +382,7 @@ pub fn ask(
     #[cfg(unix)]
     {
         let record = index_record(root_str, index);
+        let refresh = record.as_ref().is_ok_and(|r| r.baseline.is_some());
         let (why, taken) = match record.and_then(|r| same_socket(&r.token).map(|()| r)) {
             Ok(record) => {
                 let sock = record.token.sock.clone().into();
@@ -399,6 +409,7 @@ pub fn ask(
                 left_out.push(Diagnostic::Check(once(&why, served)));
                 Asked {
                     token: Some(token),
+                    refresh,
                     ..Asked::default()
                 }
             }
@@ -518,6 +529,10 @@ fn later(
     paths.extend(baseline.iter().cloned());
     Ok(Asked {
         token: Some(token),
+        // A path that watchman named and the baseline lacks (ignored build
+        // output, a file made and removed) is named again by every search
+        // since the old token: save the new one.
+        refresh: paths.iter().any(|p| baseline.binary_search(p).is_err()),
         paths: Some(paths),
         ..Asked::default()
     })
@@ -574,6 +589,7 @@ pub fn save(
     token: Token,
     baseline: Vec<String>,
     cap: usize,
+    refresh: bool,
 ) -> Result<PathBuf, String> {
     let (Some(root), Some(dir)) = (root.to_str(), index.dir.to_str()) else {
         return Err(cannot_save(format_args!(
@@ -584,9 +600,12 @@ pub fn save(
         dir: dir.to_owned(),
         started_ns: index.started_ns,
         token,
+        at: now(),
         baseline: (baseline.len() <= cap).then_some(baseline),
     };
-    store(root, "the watchman token", |cache| cache.put_index(record))
+    store(root, "the watchman token", |cache| {
+        cache.put_index(record, refresh)
+    })
 }
 
 /// What a search through a server learned of its checkout from its record
@@ -720,6 +739,7 @@ pub fn remember(
     token: Token,
     baseline: Vec<String>,
     inputs: Inputs,
+    refresh: bool,
 ) -> Result<(), String> {
     let Some(root) = root.to_str() else {
         return Err(cannot_save(format_args!(
@@ -730,9 +750,13 @@ pub fn remember(
         inputs: Inputs::default(),
         id: of.0.clone(),
         token,
+        at: now(),
         baseline,
     };
-    store(root, "the record", |cache| cache.put_commit(record, inputs)).map(drop)
+    store(root, "the record", |cache| {
+        cache.put_commit(record, inputs, refresh)
+    })
+    .map(drop)
 }
 
 /// What a server prints once watchman answers after a warning.

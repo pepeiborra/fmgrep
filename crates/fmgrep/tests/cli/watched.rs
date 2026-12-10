@@ -226,6 +226,47 @@ fn checked_and_converts(out: &Output, runs: &[String]) {
     assert!(!runs.iter().any(asked), "{runs:?}");
 }
 
+/// A search that finds nothing new, and `fmgrep status`, write nothing to
+/// the cache: the file keeps its inode and mtime, and no file comes or
+/// goes. A change in the checkout is written.
+#[test]
+fn a_clean_search_writes_nothing_to_the_cache() {
+    use std::os::unix::fs::MetadataExt as _;
+    let r = Remote::new(&FILES);
+    let Some(daemon) = &r.daemon else {
+        return;
+    };
+    let (log, path) = logging_git(&r);
+    let (first, runs) = logged(&r, &log, &path, &["-l", "printk"]);
+    asked_again(&r, &first, "no record of an earlier search");
+    assert!(bare(runs).iter().any(|r| r.starts_with("status")));
+    let seen = || {
+        let m = std::fs::metadata(r.cache_file()).unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(r.s.path("cache/fmgrep"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        (m.ino(), m.mtime(), m.mtime_nsec(), m.len(), names)
+    };
+    let before = seen();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    for args in [["-l", "printk"], ["-c", "printk"]] {
+        let (out, runs) = logged(&r, &log, &path, &args);
+        checked_only(&out, &bare(runs));
+        assert_eq!(seen(), before, "{args:?}");
+    }
+    let status = r.s.run(&r.client, &["status", "--server", &r.addr]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert_eq!(seen(), before, "status");
+    r.s.write(&r.client, &[("a.c", "none\n"), ("new.c", "printk new\n")]);
+    daemon.watch(&r.client);
+    let (out, runs) = logged(&r, &log, &path, &["-l", "printk"]);
+    assert_eq!(stdout(&out), stdout(&r.oracle("", &["-l", "printk"])));
+    assert!(bare(runs).is_empty());
+    assert_ne!(seen().0, before.0, "an edit is written");
+}
+
 /// A stat-only rewrite of the index (`git status` after a touch) is no
 /// reason to ask git what differs.
 #[test]
@@ -274,6 +315,163 @@ fn add_commit_and_reset_soft_do_not_ask_git() {
     };
     if let Some((out, runs)) = after(&FILES, on_top, soft) {
         assert_eq!((stderr(&out), runs), (String::new(), Vec::new()));
+    }
+}
+
+/// A change of the checkout.
+type Change = fn(&Remote, &Path);
+
+/// A search through a server of another commit than the checkout's, in the
+/// cache file that holds its records: the first search, and the git runs of
+/// the later ones.
+fn through(r: &Remote, log: &Path, path: &str, addr: &str) -> (Output, Vec<String>) {
+    let (out, runs) = logged_env(r, log, path, &[("FMGREP_SERVER", addr)], &["-l", "printk"]);
+    (out, bare(runs))
+}
+
+/// A server of the commit that the origin holds at `rev`, indexed as `name`.
+fn server_of(r: &Remote, rev: &str, name: &str) -> (crate::Server, String) {
+    r.s.git(&r.origin, &["checkout", "-q", rev]);
+    let (index, _) = r.s.index(&r.origin, name);
+    let served = r.s.serve(&index, &[]);
+    r.s.git(&r.origin, &["checkout", "-q", "main"]);
+    served
+}
+
+/// Servers of two commits of one checkout, each searched in turn: each keeps
+/// its record, so the staging of a file, a commit and a branch that is left
+/// and come back to ask git of neither; an edit of `.git/info/exclude` or of
+/// the config, which each record was stamped against, is seen by both.
+#[test]
+fn two_servers_of_two_commits_keep_a_record_each() {
+    let r = Remote::after(&[("a.c", "printk old\n")], &FILES);
+    let Some(daemon) = &r.daemon else {
+        return;
+    };
+    let (_other, addr1) = server_of(&r, "HEAD~1", "idx1");
+    let (log, path) = logging_git(&r);
+    let servers = [r.addr.clone(), addr1];
+    let search = |at: usize| through(&r, &log, &path, &servers[at]);
+    for at in 0..2 {
+        let (out, _) = search(at);
+        assert!(
+            stderr(&out).starts_with(crate::remote::ASKED_AGAIN),
+            "{}",
+            stderr(&out)
+        );
+    }
+    // Nothing changed: searches through either server write nothing.
+    let stat = || {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = std::fs::metadata(r.cache_file()).unwrap();
+        (m.ino(), m.mtime(), m.mtime_nsec())
+    };
+    let written = stat();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    for at in [0, 1, 0, 1] {
+        let (out, runs) = search(at);
+        checked_only(&out, &runs);
+        assert_eq!(stat(), written, "server {at}");
+    }
+    let c = &r.client;
+    let args = ["-l", "printk"];
+    let steps: [(&str, Change); 4] = [
+        ("add", |r, c| {
+            r.s.write(c, &[("a.c", "none\n")]);
+            r.s.git(c, &["add", "a.c"]);
+        }),
+        ("commit", |r, c| {
+            r.s.write(c, &[("a.c", "printk again\n")]);
+            r.s.commit(c, "on top");
+        }),
+        ("a branch", |r, c| {
+            r.s.git(c, &["checkout", "-q", "-b", "side"]);
+        }),
+        ("back to main", |r, c| {
+            r.s.git(c, &["checkout", "-q", "-"]);
+        }),
+    ];
+    for (what, change) in steps {
+        change(&r, c);
+        daemon.watch(c);
+        let want = stdout(&r.oracle("", &args));
+        for at in 0..2 {
+            let (out, runs) = search(at);
+            assert_eq!(stderr(&out), "", "{what}, server {at}");
+            let asked = |r: &String| r.starts_with("status") || r.starts_with("diff-tree");
+            assert!(!runs.iter().any(asked), "{what}, server {at}: {runs:?}");
+            assert_eq!(stdout(&out), want, "{what}, server {at}");
+        }
+    }
+    // What each record was stamped against changed: both ask, naming it.
+    let edits: [(&str, Change); 2] = [
+        (".git/info/exclude", |r, c| {
+            r.s.write(c, &[(".git/info/exclude", "# edited\n")])
+        }),
+        (".git/config", |r, c| {
+            r.s.git(c, &["config", "core.x", "y"]);
+        }),
+    ];
+    for (file, change) in edits {
+        change(&r, c);
+        daemon.watch(c);
+        for at in 0..2 {
+            let (out, _) = search(at);
+            let said = stderr(&out);
+            assert!(
+                said.starts_with(crate::remote::ASKED_AGAIN),
+                "{file}, server {at}: {said}"
+            );
+            assert!(
+                said.contains(&format!("{file} changed")),
+                "{file}, server {at}: {said}"
+            );
+        }
+    }
+}
+
+/// Three servers, three commits: after the first round, none of the searches
+/// of the next rounds asks git.
+#[test]
+fn three_servers_of_three_commits_ask_git_once_each() {
+    let r = Remote::after(&[("a.c", "printk old\n")], &FILES);
+    let Some(daemon) = &r.daemon else {
+        return;
+    };
+    let (_one, addr1) = server_of(&r, "HEAD~1", "idx1");
+    r.s.write(&r.origin, &[("n.c", "printk n\n")]);
+    r.s.commit(&r.origin, "third");
+    let (_two, addr2) = server_of(&r, "main", "idx2");
+    r.s.git(&r.client, &["fetch", "-q", "origin"]);
+    daemon.watch(&r.client);
+    let (log, path) = logging_git(&r);
+    let servers = [r.addr.clone(), addr1, addr2];
+    for round in 0..4 {
+        if round > 0 {
+            r.s.write(&r.client, &[("a.c", &format!("printk round {round}\n"))]);
+            r.s.commit(&r.client, "round");
+            daemon.watch(&r.client);
+        }
+        let want = stdout(&r.oracle("", &["-l", "printk"]));
+        for (at, addr) in servers.iter().enumerate() {
+            let (out, runs) = through(&r, &log, &path, addr);
+            let asked = |r: &String| r.starts_with("status") || r.starts_with("diff-tree");
+            match round {
+                0 => assert!(
+                    stderr(&out).starts_with(crate::remote::ASKED_AGAIN),
+                    "{}",
+                    stderr(&out)
+                ),
+                _ => {
+                    assert_eq!(stderr(&out), "", "round {round}, server {at}");
+                    assert!(
+                        !runs.iter().any(asked),
+                        "round {round}, server {at}: {runs:?}"
+                    );
+                }
+            }
+            assert_eq!(stdout(&out), want, "round {round}, server {at}");
+        }
     }
 }
 

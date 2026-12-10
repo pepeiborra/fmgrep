@@ -58,7 +58,7 @@ pub fn skip_list(
                 changed,
             } => match since(top, &token, baseline, *inputs, changed, commit) {
                 Ok((skip, inputs)) => {
-                    if let Err(line) = remember(top, &of, token, skip.clone(), inputs) {
+                    if let Err(line) = remember(top, &of, token, skip.clone(), inputs, false) {
                         left_out.push(Diagnostic::Unsaved(line));
                     }
                     let local = resolve(top, &skip, commit, left_out)?;
@@ -130,7 +130,7 @@ pub fn skip_list(
             settings: digest(&listed),
             prune: collect_prune(top, &token, Some(&exclude)),
         };
-        if let Err(line) = remember(top, &of, token, skip.clone(), inputs) {
+        if let Err(line) = remember(top, &of, token, skip.clone(), inputs, true) {
             left_out.push(Diagnostic::Unsaved(line));
         }
     }

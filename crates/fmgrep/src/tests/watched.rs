@@ -265,6 +265,115 @@ fn a_first_search_takes_a_token_then_checks_every_file() {
     assert!(notes().is_empty(), "the second search asks watchman");
 }
 
+/// A load that finds nothing new leaves the cache file as it is, with no
+/// other file; one that finds an edit writes it.
+#[test]
+fn a_clean_search_writes_nothing() {
+    use std::os::unix::fs::MetadataExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((folder, output, daemon)) = watched(tmp.path(), AB) else {
+        return;
+    };
+    let files = records(tmp.path());
+    let seen = || {
+        let m = std::fs::metadata(&files[0]).unwrap();
+        (m.ino(), m.mtime(), m.mtime_nsec(), m.len())
+    };
+    let before = seen();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    for _ in 0..2 {
+        assert_eq!(found(&daemon, &output, &["-l"], &["printk"]), "a.c\n");
+        assert_eq!(seen(), before);
+        assert_eq!(records(tmp.path()), files, "no temporary file either");
+    }
+    std::fs::write(folder.join("b.c"), b"printk now\n").unwrap();
+    assert_eq!(found(&daemon, &output, &["-l"], &["printk"]), "a.c\nb.c\n");
+    assert_ne!(seen().0, before.0, "an edit is written");
+    assert_eq!(baseline(tmp.path()), serde_json::json!(["b.c"]));
+}
+
+/// Output that no search reads (here ignored by `.ignore`) is named by
+/// watchman and never enters the baseline: the record must still move to
+/// the new token, or every search until the record is an hour old asks
+/// since the old one and is told the same paths.
+#[test]
+fn a_path_watchman_names_that_the_baseline_lacks_moves_the_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let docs: &[(&str, &[u8])] = &[(".ignore", b"*.o\n"), ("a.c", b"printk\n"), ("b.c", b"x\n")];
+    let Some((folder, output, daemon)) = watched(tmp.path(), docs) else {
+        return;
+    };
+    let first = clock(tmp.path());
+    put(&folder, "x.o", b"obj\n");
+    assert_eq!(found(&daemon, &output, &["-l"], &["printk"]), "a.c\n");
+    let second = clock(tmp.path());
+    assert_ne!(second, first, "the token moved past the ignored file");
+    assert_eq!(baseline(tmp.path()), serde_json::json!([]));
+    for _ in 0..2 {
+        assert_eq!(found(&daemon, &output, &["-l"], &["printk"]), "a.c\n");
+        assert_eq!(clock(tmp.path()), second, "a clean search writes nothing");
+    }
+}
+
+#[test]
+fn a_rejected_clock_of_the_same_watch_is_replaced() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use fmgrep_watchman::fake::Fake;
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("corpus");
+    for (rel, bytes) in AB {
+        put(&folder, rel, bytes);
+    }
+    backdate(&folder);
+    let output = tmp.path().join("idx");
+    index_it(&folder, &output, false);
+
+    let root = folder.canonicalize().unwrap();
+    let tick = AtomicU64::new(1);
+    let daemon = Fake::start(tmp.path(), move |cmd| {
+        let clock = || format!("c:1:2:3:{}", tick.fetch_add(1, Ordering::Relaxed));
+        match cmd[0].as_str().unwrap() {
+            "watch-list" => json!({"roots": [root]}),
+            "get-config" => json!({"config": {}}),
+            "clock" => json!({"clock": clock()}),
+            "query" => json!({"clock": clock(), "files": [],
+                "is_fresh_instance": cmd[2]["since"] == "c:1:2:3:2"}),
+            name => panic!("unexpected command: {name}"),
+        }
+    });
+    WATCHMAN.set(Some(daemon.sock().to_owned()));
+    ASK_FROM.set(Some(0));
+    CACHE.set(Some(tmp.path().join("cache")));
+
+    let search = || assert_eq!(printed(&output, &["-l"], &["printk"]), "a.c\n");
+    search();
+    assert_eq!(daemon.sent(), TAKES);
+    assert_eq!(clock(tmp.path()), "c:1:2:3:2");
+    search();
+    assert_eq!(
+        daemon.sent(),
+        [
+            "clock",
+            "query",
+            "watch-list",
+            "get-config",
+            "clock",
+            "clock"
+        ]
+    );
+    assert_eq!(clock(tmp.path()), "c:1:2:3:6", "save the replacement clock");
+    search();
+    assert_eq!(daemon.sent(), ["clock", "query"], "the replacement replays");
+    assert_eq!(
+        clock(tmp.path()),
+        "c:1:2:3:6",
+        "a clean replay leaves it alone"
+    );
+}
+
 #[test]
 fn a_later_search_uses_the_socket_in_its_record() {
     let tmp = tempfile::tempdir().unwrap();
@@ -644,7 +753,11 @@ fn past_the_limit_the_record_holds_no_baseline() {
     assert_eq!(found(&daemon, &output, &["-l"], &["printk"]), all);
     assert_eq!(notes(), [over], "every search, until re-index");
     assert_eq!(daemon.sent(), TAKES, "no token question");
-    assert_ne!(clock(tmp.path()), after);
+    assert_eq!(
+        clock(tmp.path()),
+        after,
+        "nothing new: the record is not written"
+    );
 }
 
 #[test]
