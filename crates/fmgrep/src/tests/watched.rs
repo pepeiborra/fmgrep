@@ -43,7 +43,16 @@ pub(super) fn records(tmp: &Path) -> Vec<PathBuf> {
 pub(super) fn record(tmp: &Path) -> serde_json::Value {
     let all = records(tmp);
     assert_eq!(all.len(), 1, "{all:?}");
-    serde_json::from_slice(&std::fs::read(&all[0]).unwrap()).unwrap()
+    let root = std::fs::canonicalize(tmp.join("corpus")).unwrap();
+    let root = root.to_str().unwrap();
+    let cache = crate::source::cache::Cache::read(&all[0], root).unwrap();
+    let (i, t) = (&cache.indexes[0], &cache.indexes[0].token);
+    serde_json::json!({
+        "root": root,
+        "of": format!("index {}@{}", i.dir, i.started_ns),
+        "token": {"sock": t.sock, "watch": t.watch, "relative": t.relative, "clock": t.clock},
+        "baseline": i.baseline,
+    })
 }
 
 pub(super) fn clock(tmp: &Path) -> serde_json::Value {
@@ -598,7 +607,7 @@ fn a_rebuilt_index_does_not_use_the_old_record() {
 }
 
 #[test]
-fn two_trees_or_two_indexes_keep_two_records() {
+fn two_indexes_of_a_tree_keep_two_records_in_one_file() {
     let tmp = tempfile::tempdir().unwrap();
     let Some((folder, output, daemon)) = watched(tmp.path(), AB) else {
         return;
@@ -607,7 +616,11 @@ fn two_trees_or_two_indexes_keep_two_records() {
     index_it(&folder, &other, false);
     found(&daemon, &other, &["-l"], &["printk"]);
     found(&daemon, &output, &["-l"], &["printk"]);
-    assert_eq!(records(tmp.path()).len(), 2);
+    let files = records(tmp.path());
+    assert_eq!(files.len(), 1, "one file for the tree");
+    let root = std::fs::canonicalize(&folder).unwrap();
+    let cache = crate::source::cache::Cache::read(&files[0], root.to_str().unwrap()).unwrap();
+    assert_eq!(cache.indexes.len(), 2);
 }
 
 #[test]

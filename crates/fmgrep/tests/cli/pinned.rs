@@ -65,23 +65,6 @@ fn seen(out: &Output, addr: &str) -> (String, String, Option<i32>) {
     (comparable(&stdout(out)), text, out.status.code())
 }
 
-/// The pin of the client's checkout and the server at `addr`.
-fn pin_of(r: &Remote, addr: &str) -> std::path::PathBuf {
-    let dir = r.s.path("cache/fmgrep");
-    let pins: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "pin"))
-        .filter(|p| {
-            std::fs::read_to_string(p)
-                .unwrap()
-                .contains(&format!("\"{addr}\""))
-        })
-        .collect();
-    assert_eq!(pins.len(), 1, "{pins:?}");
-    pins[0].clone()
-}
-
 const ALL: &str = "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n";
 
 /// After the first search of a checkout through a server, each search
@@ -237,38 +220,69 @@ fn a_server_of_another_index_of_the_commit_answers_right() {
     }
 }
 
-/// A damaged pin is not used: the search says why, asks for the status,
-/// answers as a first search does, and pins the commit again.
+/// A cache file that is cut, changed or of another version is not used,
+/// and not an error: the search asks for the status and the checkout
+/// again, as a first search does, and writes the file anew.
 #[test]
-fn a_damaged_pin_says_why_and_asks_for_the_status() {
+fn a_damaged_cache_file_is_ignored_and_rewritten() {
     let r = Remote::new(&FILES);
     let proxy = Proxy::new(&r.addr);
     let args = ["-l", "printk"];
     counted(&r, &proxy, &r.client, &args);
     let (want, asked) = counted(&r, &proxy, &r.client, &args);
     assert_eq!(asked, ["query"]);
-    let pin = pin_of(&r, &proxy.addr);
-    for (bytes, why) in [
-        ("{", "is malformed: "),
-        ("{\"v\":9}", "was written by another fmgrep version"),
-    ] {
-        std::fs::write(&pin, bytes).unwrap();
+    let file = r.cache_file();
+    let good = std::fs::read(&file).unwrap();
+    let mut other_version = good.clone();
+    other_version[8] += 1;
+    let cut = good[..good.len() - 1].to_vec();
+    let server = format!("the server at {} (FMGREP_SERVER)", proxy.addr);
+    let damage = [
+        (b"{".to_vec(), "is malformed (not an fmgrep cache file)"),
+        (other_version, "was written by another fmgrep version"),
+        (cut, "is malformed (the checksum differs)"),
+    ];
+    for (bytes, reason) in damage {
+        std::fs::write(&file, bytes).unwrap();
         let (out, asked) = counted(&r, &proxy, &r.client, &args);
         assert_eq!(asked, ["status", "query"]);
-        let text = stderr(&out);
-        let first = format!("warning: the pin {} {why}", pin.display());
-        let asked = format!(
-            "; asked the server at {} (FMGREP_SERVER) for its status",
-            proxy.addr
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert_eq!(stdout(&out), stdout(&want));
+        assert!(!stderr(&out).lines().any(|l| l.starts_with("error")));
+        // One warning, that names the file and why, and not twice.
+        let said = format!(
+            "warning: {} {reason}; asked {server} for its status",
+            file.display()
         );
-        let line = text.lines().next().unwrap_or_default();
-        assert!(line.starts_with(&first) && line.ends_with(&asked), "{text}");
-        let (printed, warned, code) = seen(&out, &proxy.addr);
-        let rest: String = warned.lines().skip(1).map(|l| format!("{l}\n")).collect();
-        assert_eq!((printed, rest, code), seen(&want, &proxy.addr));
+        let text = stderr(&out);
+        let named: Vec<&str> = text.lines().filter(|l| l.contains(reason)).collect();
+        assert_eq!(named, [said.as_str()], "{text}");
         let (_, asked) = counted(&r, &proxy, &r.client, &args);
-        assert_eq!(asked, ["query"]);
+        assert_eq!(asked, ["query"], "the file was written anew");
     }
+}
+
+/// A cache file that does not exist is no damage: the search says nothing
+/// of it.
+#[test]
+fn a_missing_cache_file_prints_no_warning() {
+    let r = Remote::new(&FILES);
+    let proxy = Proxy::new(&r.addr);
+    let (out, asked) = counted(&r, &proxy, &r.client, &["-l", "printk"]);
+    assert_eq!(asked, ["status", "query"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        !stderr(&out).lines().any(|l| l.contains("malformed")),
+        "{}",
+        stderr(&out)
+    );
+    std::fs::remove_file(r.cache_file()).unwrap();
+    let (out, asked) = counted(&r, &proxy, &r.client, &["-l", "printk"]);
+    assert_eq!(asked, ["status", "query"]);
+    let text = stderr(&out);
+    let file = r.cache_file().display().to_string();
+    assert!(!text.contains(&file), "{text}");
+    assert!(!text.contains("for its status"), "{text}");
 }
 
 /// Searches at once, with no pin and with one, and after the server
@@ -579,7 +593,7 @@ fn fmgrep_verbose_says_whether_the_status_was_asked() {
     let server = format!("the server at {} (FMGREP_SERVER)", proxy.addr);
     let asked = |why: &str| format!("note: asked {server} for its status ({why})");
     assert_eq!(note(&r.client), asked("no pin of an earlier search"));
-    let pin = pin_of(&r, &proxy.addr);
+    let pin = r.cache_file();
     let short = &r.commit[..7];
     let pinned = format!(
         "note: sent the query pinned to the served commit {short}, which the pin {} keeps, with \

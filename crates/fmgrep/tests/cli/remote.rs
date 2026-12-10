@@ -190,6 +190,17 @@ impl Remote {
         (out, serde_json::from_str(&query).unwrap())
     }
 
+    /// The cache file of the client's checkout.
+    pub fn cache_file(&self) -> PathBuf {
+        let files: Vec<_> = std::fs::read_dir(self.s.path("cache/fmgrep"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "bin"))
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        files[0].clone()
+    }
+
     /// The command of [`Self::once`].
     pub fn command(&self, addr: &str, cwd: &Path, args: &[&str]) -> std::process::Command {
         let mut cmd = self.s.fmgrep(cwd);

@@ -34,24 +34,22 @@ fn the_cap_is_where_the_stat_pass_gets_cheaper() {
 }
 
 #[test]
-fn a_record_is_named_by_its_tree_and_index() {
+fn the_cache_file_is_named_by_its_tree() {
     let tmp = tempfile::tempdir().unwrap();
     crate::tests::CACHE.set(Some(tmp.path().into()));
-    let one = path("/src/linux", "/src/linux/.fmgrep").unwrap();
+    let one = path("/src/linux").unwrap();
     assert_eq!(one.parent(), Some(tmp.path()));
     let name = one.file_name().unwrap().to_str().unwrap();
     assert!(
-        name.starts_with("linux-") && name.ends_with(".json") && name.len() == 27,
+        name.starts_with("linux-") && name.ends_with(".bin") && name.len() == 26,
         "{name}"
     );
     assert_eq!(fnv(b""), 0xcbf2_9ce4_8422_2325, "FNV-1a's offset basis");
     assert_eq!(fnv(b"a"), 0xaf63_dc4c_8601_ec8c);
-    let other_index = path("/src/linux", "/idx/linux").unwrap();
-    let other_tree = path("/src/linux2", "/src/linux/.fmgrep").unwrap();
-    assert!(one != other_index && one != other_tree && other_index != other_tree);
-    assert_eq!(path("/", "/idx").unwrap().file_name().unwrap().len(), 26);
+    assert_ne!(one, path("/src/linux2").unwrap());
+    assert_eq!(path("/").unwrap().file_name().unwrap().len(), 25);
     crate::tests::CACHE.set(None);
-    assert_eq!(path("/src/linux", "/src/linux/.fmgrep"), None);
+    assert_eq!(path("/src/linux"), None);
 }
 
 #[test]
@@ -59,75 +57,56 @@ fn a_record_is_used_only_by_its_index_build() {
     let tmp = tempfile::tempdir().unwrap();
     let cache = tmp.path().join("cache");
     crate::tests::CACHE.set(Some(cache.clone()));
+    let (root, tree) = (Path::new("/src/linux"), "/src/linux");
     let idx = index("/src/linux/.fmgrep", 7);
     let baseline = vec!["a.c".to_owned(), "new".to_owned()];
-    save(
-        Path::new("/src/linux"),
-        &idx,
-        token("c:1:2"),
-        baseline.clone(),
-        64,
-    )
-    .unwrap();
-    let of = idx.of().unwrap();
-    let record = Record::read("/src/linux", &of).unwrap();
-    let want = Record {
-        v: 2,
-        root: "/src/linux".into(),
-        of: "index /src/linux/.fmgrep@7".into(),
-        token: token("c:1:2"),
-        baseline: Some(baseline),
-        extra: None,
-    };
-    assert_eq!(record, want);
-    let file = path("/src/linux", "/src/linux/.fmgrep").unwrap();
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(
-        text.starts_with(r#"{"v":2,"root":"/src/linux","of":"index /src/linux/.fmgrep@7","#),
-        "{text}"
-    );
+    save(root, &idx, token("c:1:2"), baseline.clone(), 64).unwrap();
+    let record = index_record(tree, &idx).unwrap();
+    assert_eq!(record.token, token("c:1:2"));
+    assert_eq!(record.baseline, Some(baseline));
     assert_eq!(
         std::fs::read_dir(&cache).unwrap().count(),
         1,
         "no temp left"
     );
-    let rebuilt = Record::read("/src/linux", &index("/src/linux/.fmgrep", 8).of().unwrap());
+    let rebuilt = index_record(tree, &index("/src/linux/.fmgrep", 8));
     assert!(
         rebuilt
             .unwrap_err()
             .ends_with(" was written for another index build")
     );
-    std::fs::remove_file(&file).unwrap();
-    let none = Record::read("/src/linux", &of).unwrap_err();
-    assert_eq!(none, "no record of an earlier search");
-    for bad in [&b"{"[..], br#"{"v":2}"#, b""] {
+    let other = index_record(tree, &index("/src/other/.fmgrep", 7));
+    assert_eq!(other.unwrap_err(), "no record of an earlier search");
+    let file = path(tree).unwrap();
+    let good = std::fs::read(&file).unwrap();
+    // A file that is cut, changed or of another version is not used, and
+    // the next save replaces it.
+    let mut next = good.clone();
+    next[8] += 1;
+    for (bad, why) in [
+        (&good[..good.len() - 1], " is malformed ("),
+        (b"", " is malformed ("),
+        (b"{\"v\":2}", " is malformed ("),
+        (&next[..], " was written by another fmgrep version"),
+    ] {
         std::fs::write(&file, bad).unwrap();
-        let err = Record::read("/src/linux", &of).unwrap_err();
-        assert!(err.contains("malformed"), "{err}");
+        let err = index_record(tree, &idx).unwrap_err();
+        assert!(err.contains(why), "{err}");
     }
-    // A checkout's record of the version before its index digest is not used.
-    let commit = Of::commit("abc");
-    let old = json!({"v": 2, "root": "/src/linux", "of": "git abc", "token": token("c:1:2"),
-        "baseline": [], "extra": {}});
-    std::fs::write(path("/src/linux", &commit.key).unwrap(), old.to_string()).unwrap();
-    let err = Record::read("/src/linux", &commit).unwrap_err();
-    assert!(
-        err.ends_with(" was written by another fmgrep version"),
-        "{err}"
-    );
-    // A record of fmgrep 0.1's format names the index and its build apart.
-    let old = json!({"v": 1, "root": "/src/linux", "index": "/src/linux/.fmgrep",
-        "index_started_ns": 7, "token": token("c:1:2"), "baseline": []});
-    std::fs::write(&file, old.to_string()).unwrap();
-    let err = Record::read("/src/linux", &of).unwrap_err();
-    assert!(
-        err.ends_with(" was written by another fmgrep version"),
-        "{err}"
-    );
+    save(root, &idx, token("c:1:3"), vec![], 64).unwrap();
+    assert_eq!(index_record(tree, &idx).unwrap().token, token("c:1:3"));
+    // The files of 0.2.0 are not read, nor touched.
+    let old = cache.join(format!("linux-{:016x}.json", fnv(b"old")));
+    std::fs::write(&old, br#"{"v":2}"#).unwrap();
+    assert!(index_record(tree, &index("/x", 1)).is_err());
+    assert_eq!(std::fs::read(&old).unwrap(), br#"{"v":2}"#);
     let many: Vec<String> = (0..65).map(|i| format!("n{i}.c")).collect();
-    save(Path::new("/src/linux"), &idx, token("c:1:3"), many, 64).unwrap();
-    let over = Record::read("/src/linux", &idx.of().unwrap()).unwrap();
-    assert_eq!(over.baseline, None, "past the cap");
+    save(root, &idx, token("c:1:4"), many, 64).unwrap();
+    assert_eq!(
+        index_record(tree, &idx).unwrap().baseline,
+        None,
+        "past the cap"
+    );
 }
 
 /// A search that cannot ask watchman says why once for each checkout,
@@ -155,15 +134,11 @@ fn a_reason_is_said_once_for_a_checkout_and_a_commit() {
     assert!(!say(&b, "no daemon"));
     assert!(say(&a, "no daemon"), "the commit moved back");
     assert!(unsaid(Path::new("/src/other"), &a, "no daemon").is_some());
-    let file = said_path("/src/linux").unwrap();
-    let name = file.file_name().unwrap().to_str().unwrap();
-    assert!(
-        name.starts_with("linux-") && name.ends_with(".said"),
-        "{name}"
-    );
+    let file = path("/src/linux").unwrap();
     assert_eq!(
         std::fs::read_dir(tmp.path().join("cache")).unwrap().count(),
-        1
+        1,
+        "the note is in the cache file"
     );
     forget(src);
     assert!(say(&a, "no daemon"), "watchman answered in between");
@@ -183,8 +158,8 @@ fn a_reason_is_said_once_for_a_checkout_and_a_commit() {
     assert!(unsaid(src, &a, "no daemon").is_some(), "no cache directory");
 }
 
-/// A pin keeps one commit per checkout and server; one that cannot be
-/// used says why, as a record does.
+/// A pin keeps one commit per checkout and server, in the cache file of
+/// the checkout; a cache that cannot be used has none.
 #[test]
 fn a_pin_keeps_the_served_commit_of_a_checkout_and_a_server() {
     let tmp = tempfile::tempdir().unwrap();
@@ -197,61 +172,32 @@ fn a_pin_keeps_the_served_commit_of_a_checkout_and_a_server() {
     assert_eq!(pinned(src, addr, full), Pinned::Commit(id.clone()));
     assert_eq!(pinned(src, "h:8", full), Pinned::Missing, "another server");
     assert_eq!(pinned(Path::new("/src/l2"), addr, full), Pinned::Missing);
-    let file = pin_path(src, addr).unwrap();
-    let name = file.file_name().unwrap().to_str().unwrap();
-    assert!(
-        name.starts_with("linux-") && name.ends_with(".pin"),
-        "{name}"
-    );
-    assert_ne!(Some(file.clone()), record_path(src, &Of::commit(&id)));
-    let text = std::fs::read_to_string(&file).unwrap();
-    let want = format!(r#"{{"v":1,"root":"/src/linux","server":"h:7","commit":"{id}"}}"#);
-    assert_eq!(text, want);
     assert_eq!(
         std::fs::read_dir(tmp.path()).unwrap().count(),
         1,
         "no temp left"
     );
+    let file = record_path(src).unwrap();
     pin(src, addr, None).unwrap();
     assert_eq!(pinned(src, addr, full), Pinned::Missing, "removed");
     pin(src, addr, None).unwrap();
-    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
-    let shown = file.display();
-    let other = json!({"v": 1, "root": "/src/l2", "server": addr, "commit": id});
-    let none = json!({"v": 1, "root": "/src/linux", "server": addr, "commit": null});
-    for (bytes, why) in [
-        (b"{".to_vec(), format!("the pin {shown} is malformed: ")),
-        (
-            b"{\"v\":1}".to_vec(),
-            format!("the pin {shown} is malformed: "),
-        ),
-        (
-            b"{\"v\":2}".to_vec(),
-            format!("the pin {shown} was written by another"),
-        ),
-        (
-            other.to_string().into_bytes(),
-            format!("the pin {shown} was written for another"),
-        ),
-        (
-            want.replace(&id, "HEAD").into_bytes(),
-            format!("the pin {shown} is malformed: not"),
-        ),
-        (
-            none.to_string().into_bytes(),
-            format!("the pin {shown} is malformed: "),
-        ),
-    ] {
-        std::fs::write(&file, &bytes).unwrap();
-        match pinned(src, addr, full) {
-            Pinned::Damaged(got) => assert!(got.starts_with(&why), "{got}"),
-            got => panic!("{got:?}"),
+    std::fs::write(&file, b"garbage").unwrap();
+    match pinned(src, addr, full) {
+        Pinned::Damaged(got) => {
+            let want = format!("{} is malformed (not an fmgrep cache file)", file.display());
+            assert_eq!(got, want);
         }
+        got => panic!("{got:?}"),
     }
     std::fs::remove_file(&file).unwrap();
-    std::fs::create_dir(&file).unwrap();
+    assert_eq!(
+        pinned(src, addr, full),
+        Pinned::Missing,
+        "no file is no damage"
+    );
+    pin(src, addr, Some("HEAD")).unwrap();
     match pinned(src, addr, full) {
-        Pinned::Damaged(got) => assert!(got.starts_with("cannot read the pin "), "{got}"),
+        Pinned::Damaged(got) => assert!(got.contains("not a git commit id"), "{got}"),
         got => panic!("{got:?}"),
     }
 }
@@ -638,7 +584,7 @@ mod watchman_tests {
         let sock = fake.sock().to_owned();
         crate::tests::WATCHMAN.set(Some(sock.clone()));
         let (root, of) = (Path::new("/w/sub"), Of::commit("abc"));
-        remember(root, &of, faked(&sock), vec![], json!({})).unwrap();
+        remember(root, &of, faked(&sock), vec![], Inputs::default()).unwrap();
         let got = remembered(root, &of);
         let late = "watchman did not answer within 500 ms";
         assert!(matches!(&got, Remembered::Cannot(why) if why == late));
@@ -757,7 +703,7 @@ mod watchman_tests {
     }
 
     #[test]
-    fn remembered_prunes_watchman_query_from_extra_and_keeps_local_unpruned() {
+    fn remembered_prunes_watchman_query_from_inputs_and_keeps_local_unpruned() {
         let tmp = tempfile::tempdir().unwrap();
         crate::tests::CACHE.set(Some(tmp.path().join("cache")));
         let ticks = std::sync::atomic::AtomicUsize::new(10);
@@ -768,14 +714,11 @@ mod watchman_tests {
         });
         let sock = fake.sock().to_owned();
         let (root, of) = (Path::new("/w/sub"), Of::commit("abc"));
-        remember(
-            root,
-            &of,
-            faked(&sock),
-            vec![],
-            json!({"prune": ["**/out/**"]}),
-        )
-        .unwrap();
+        let pruned = Inputs {
+            prune: Some(vec!["**/out/**".into()]),
+            ..Inputs::default()
+        };
+        remember(root, &of, faked(&sock), vec![], pruned).unwrap();
         assert!(matches!(remembered(root, &of), Remembered::Since { .. }));
         let cmds = fake.commands();
         let q = &cmds[1][2];
@@ -788,7 +731,7 @@ mod watchman_tests {
             ])
         );
         // Empty prune terms, local `--index` ask(), and files-layout again() keep unpruned queries.
-        remember(root, &of, faked(&sock), vec![], json!({})).unwrap();
+        remember(root, &of, faked(&sock), vec![], Inputs::default()).unwrap();
         assert!(matches!(remembered(root, &of), Remembered::Since { .. }));
         let idx = index("/i", 1);
         save(root, &idx, faked(&sock), vec![], 64).unwrap();

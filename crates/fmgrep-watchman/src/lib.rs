@@ -27,10 +27,8 @@ pub mod fake;
 #[cfg(unix)]
 pub use watchman::{Watchman, hides, late_find, ticked};
 
-use serde::{Deserialize, Serialize};
-
 /// A watchman clock of the watch on a tree, and the daemon that gave it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Token {
     pub sock: String,
     pub watch: String,
