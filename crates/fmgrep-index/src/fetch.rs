@@ -80,10 +80,14 @@ struct FetchWorker {
     pool_bytes: u64,
 }
 
+#[derive(Clone)]
 enum Source {
     Shard { path: PathBuf },
-    Files(Box<Files>),
+    Files(Arc<Files>),
 }
+
+/// Exact per-document counts and candidate documents of a term.
+pub(crate) type Hits = (Vec<(usize, u64)>, Vec<usize>);
 
 /// The query's one read path for document bytes, from `docs.shard` or the
 /// indexed files, with a cross-term cache cleared per query. Nothing is
@@ -242,7 +246,7 @@ impl DocStore {
                 if ask != Ask::Never {
                     files.ask(index, ask == Ask::EachQuery);
                 }
-                Source::Files(Box::new(files))
+                Source::Files(Arc::new(files))
             }
         };
         Ok(Self::of(source, manifest.doc_ends.clone()))
@@ -253,9 +257,15 @@ impl DocStore {
     pub fn listed(root: PathBuf, rels: &[String]) -> Result<Self, String> {
         let files = Files::listed(root, rels)?;
         Ok(Self::of(
-            Source::Files(Box::new(files)),
+            Source::Files(Arc::new(files)),
             EndTable::default(),
         ))
+    }
+
+    /// The same documents for another query at once: what is known of the
+    /// tree is shared, the cache and the skip list are the new store's own.
+    pub fn share(&self) -> Self {
+        Self::of(self.source.clone(), self.lens.clone())
     }
 
     fn of(source: Source, lens: EndTable) -> Self {
@@ -290,7 +300,7 @@ impl DocStore {
     #[cfg(test)]
     fn files(files: Files, doc_lens: &[u64]) -> Self {
         Self::of(
-            Source::Files(Box::new(files)),
+            Source::Files(Arc::new(files)),
             EndTable::from_lengths(doc_lens.iter().copied()).unwrap(),
         )
     }
@@ -552,6 +562,18 @@ impl DocStore {
     /// last call.
     pub fn screen(&mut self, exact: &mut Vec<(usize, u64)>, candidates: &mut Vec<usize>) {
         self.refresh(false);
+        self.screen_snapshot(exact, candidates);
+    }
+
+    /// Screen every leaf of an expression against the same snapshot.
+    pub(crate) fn screen_all(&mut self, hits: &mut [Hits]) {
+        self.refresh(false);
+        for (exact, candidates) in hits {
+            self.screen_snapshot(exact, candidates);
+        }
+    }
+
+    fn screen_snapshot(&self, exact: &mut Vec<(usize, u64)>, candidates: &mut Vec<usize>) {
         if self.changed.is_empty() && self.skip.is_empty() {
             return;
         }

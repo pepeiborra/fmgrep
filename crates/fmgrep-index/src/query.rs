@@ -99,6 +99,14 @@ impl Loaded {
         self.docs.refusal()
     }
 
+    /// The same documents for another query at once ([`DocStore::share`]).
+    pub fn share(&self) -> Self {
+        Self {
+            docs: self.docs.share(),
+            ..*self
+        }
+    }
+
     /// Before a served query, re-check what changed since the last one.
     /// Whether it re-checked.
     pub fn recheck(

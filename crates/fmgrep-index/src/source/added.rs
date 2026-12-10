@@ -105,6 +105,30 @@ impl super::Files {
             eprintln!("note: {n} file(s) added since indexing are scanned in full by every query");
         }
     }
+
+    /// Added doc `doc`'s whole bytes. An unreadable or oversized file has
+    /// an entry in `left_out`; a missing or binary file is dropped silently.
+    pub fn read_added(&self, doc: usize, left_out: &mut Vec<Diagnostic>) -> Option<Vec<u8>> {
+        let known = &*self.known;
+        let checked = self.checked.load(Ordering::Acquire);
+        let slot = doc.checked_sub(known.num_docs)?;
+        let rel = known.added().paths.get(slot)?.clone();
+        let path = known.root.join(&rel);
+        match crate::binary::read_text(&path) {
+            Ok(text) => Some(text.bytes),
+            Err(why) => {
+                self.update_from_read(checked, || {
+                    if let Some(why) = why {
+                        known.skipped(path, why, left_out);
+                    }
+                    if known.added().set(&rel, false) {
+                        known.epoch.fetch_add(1, Ordering::AcqRel);
+                    }
+                });
+                None
+            }
+        }
+    }
 }
 
 /// The first index, from `from` on, of an ascending list of `len` paths
@@ -307,24 +331,6 @@ impl Known {
             .as_deref()
             .and_then(|x| x.strip_prefix(root).ok())
             .is_some_and(|x| Path::new(rel).starts_with(x))
-    }
-
-    pub fn read_added(&self, doc: usize, left_out: &mut Vec<Diagnostic>) -> Option<Vec<u8>> {
-        let slot = doc.checked_sub(self.num_docs)?;
-        let rel = self.added().paths.get(slot)?.clone();
-        let path = self.root.join(&rel);
-        match crate::binary::read_text(&path) {
-            Ok(text) => Some(text.bytes),
-            Err(why) => {
-                if let Some(why) = why {
-                    self.skipped(path, why, left_out);
-                }
-                if self.added().set(&rel, false) {
-                    self.epoch.fetch_add(1, Ordering::AcqRel);
-                }
-                None
-            }
-        }
     }
 }
 
