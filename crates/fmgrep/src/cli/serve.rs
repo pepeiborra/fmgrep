@@ -172,8 +172,8 @@ struct Served<'m> {
     files: Checked<'m>,
     index_dir: &'m Path,
     root: PathBuf,
-    /// The numbers of the request in hand, when logging.
-    tally: Option<Tally>,
+    /// Whether each connection logs its requests.
+    log: bool,
 }
 
 impl Served<'_> {
@@ -196,7 +196,12 @@ impl Served<'_> {
         })
     }
 
-    fn query(&mut self, p: &mut QueryParams, out: &mut dyn Write) -> Result<Answer, RpcError> {
+    fn query(
+        &self,
+        p: &mut QueryParams,
+        out: &mut dyn Write,
+        tally: &mut Option<Tally>,
+    ) -> Result<Answer, RpcError> {
         self.pinned(p)?;
         // A pinned query's cwd is in the client's checkout, not in the
         // served tree: its `paths` already say what to search.
@@ -220,10 +225,9 @@ impl Served<'_> {
         if checked {
             self.docs.note_added();
         }
-        // Until the next query sets its own.
-        self.docs.skip(skip);
-        let (index, loaded) = (&self.index, &mut self.docs);
-        let tally = &mut self.tally;
+        let mut loaded = self.docs.share();
+        loaded.skip(skip);
+        let (index, loaded) = (&self.index, &mut loaded);
         let mut run = |sink: &mut dyn MatchSink| {
             let mut left_out = Vec::new();
             let report = match tally.as_mut() {
@@ -273,7 +277,7 @@ impl Served<'_> {
                 render(p, false, &mut out, run).map(|r| Answer::Rendered(Rendered::new(out, r)))
             }
         };
-        if let (Ok(a), Some(t)) = (&answered, self.tally.as_mut()) {
+        if let (Ok(a), Some(t)) = (&answered, tally.as_mut()) {
             let (Answer::Report(r) | Answer::Rendered(Rendered { report: r, .. })) = a;
             let detailed = p.mode != Mode::Counts && (p.stats || p.mode == Mode::JsonMatches);
             t.close(r, detailed);
@@ -341,7 +345,12 @@ fn failure(id: &Value, code: i64, message: String) -> String {
 
 /// One request line to its response line, after any frames on `out`, and
 /// whether it asked to shut down.
-fn respond(session: &mut Served<'_>, line: &str, out: &mut dyn Write) -> (String, bool) {
+fn respond(
+    session: &Served<'_>,
+    tally: &mut Option<Tally>,
+    line: &str,
+    out: &mut dyn Write,
+) -> (String, bool) {
     let null = Value::Null;
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -360,7 +369,7 @@ fn respond(session: &mut Served<'_>, line: &str, out: &mut dyn Write) -> (String
         };
         return (failure(&null, INVALID_REQUEST, what.to_owned()), false);
     };
-    if let Some(t) = session.tally.as_mut() {
+    if let Some(t) = tally.as_mut() {
         t.set_request(obj);
     }
     let id = match obj.get("id") {
@@ -424,7 +433,7 @@ fn respond(session: &mut Served<'_>, line: &str, out: &mut dyn Write) -> (String
                     false,
                 );
             }
-            match session.query(&mut p, out) {
+            match session.query(&mut p, out, tally) {
                 Ok(answer) => (success(id, answer), false),
                 Err(e) => (failure(id, e.code, e.message), false),
             }
@@ -462,12 +471,13 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 /// Answer `input` line by line until EOF (false) or a shutdown (true).
 /// `peer` is the client's address, for the log.
 fn serve_lines(
-    session: &mut Served<'_>,
+    session: &Served<'_>,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     peer: Option<SocketAddr>,
 ) -> Result<bool, String> {
     let mut buf = Vec::new();
+    let mut tally = session.log.then(Tally::default);
     loop {
         buf.clear();
         if input
@@ -482,7 +492,7 @@ fn serve_lines(
             continue;
         }
         // Nothing of this runs without the flag.
-        let started = session.tally.as_mut().map(|t| {
+        let started = tally.as_mut().map(|t| {
             *t = Tally::default();
             Started::now()
         });
@@ -495,7 +505,7 @@ fn serve_lines(
             None => &mut *counted.out,
         };
         let (response, shutdown) = match &utf8 {
-            Ok(line) => respond(session, line, out),
+            Ok(line) => respond(session, &mut tally, line, out),
             Err(e) => (
                 failure(&Value::Null, PARSE_ERROR, format!("parse error: {e}")),
                 false,
@@ -505,7 +515,7 @@ fn serve_lines(
             .write_all(format!("{response}\n").as_bytes())
             .and_then(|()| out.flush())
             .map_err(|e| format!("{WRITE_FAILED} response: {e}"));
-        if let (Some(started), Some(tally)) = (&started, session.tally.as_mut()) {
+        if let (Some(started), Some(tally)) = (&started, tally.as_mut()) {
             let bytes = counted.bytes;
             let failed = sent.as_ref().err().cloned();
             let text = log::line(started, peer, &response, failed, tally, bytes);
@@ -520,7 +530,7 @@ fn serve_lines(
 }
 
 /// Serve connections one at a time, each until EOF, until a shutdown.
-fn serve_tcp(session: &mut Served<'_>, listener: TcpListener) -> Result<(), String> {
+fn serve_tcp(session: &Served<'_>, listener: TcpListener) -> Result<(), String> {
     for stream in listener.incoming() {
         let served = stream
             .and_then(|s| {
@@ -612,7 +622,7 @@ fn hold<'m>(req: &ServeRequest<'m>) -> Result<Served<'m>, String> {
         files,
         index_dir: req.index_dir,
         root,
-        tally: req.log.then(Tally::default),
+        log: req.log,
     })
 }
 
@@ -623,7 +633,7 @@ pub fn run_serve(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let mut session = hold(req)?;
+    let session = hold(req)?;
     let listener = match req.listen {
         None => None,
         Some(addr) => {
@@ -639,8 +649,8 @@ pub fn run_serve(
         }
     };
     match listener {
-        None => serve_lines(&mut session, input, out, None).map(|_| ()),
-        Some(listener) => serve_tcp(&mut session, listener),
+        None => serve_lines(&session, input, out, None).map(|_| ()),
+        Some(listener) => serve_tcp(&session, listener),
     }
 }
 

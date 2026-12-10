@@ -18,7 +18,7 @@ use super::{Loaded, QueryRequest, copies, corpus, in_index, names, path_of, prep
 use crate::UNIFIED_SEPARATOR;
 use crate::diagnostic::Diagnostic;
 use crate::expr::{Expr, REGEX_REFUSAL, TERMS_REFUSAL};
-use crate::fetch::{DocStore, Paths, fetch_stream_parallel, fetch_threads};
+use crate::fetch::{DocStore, Hits, Paths, fetch_stream_parallel, fetch_threads};
 use crate::filter::PathFilter;
 use crate::manifest::{FileTable, Manifest};
 use crate::matching::{self, DocSearch, QueryOutput};
@@ -96,9 +96,6 @@ fn leaves<'a>(expr: &'a Expr, req: &QueryRequest<'_>) -> Result<Vec<Leaf<'a>>, S
     }
     Ok(out)
 }
-
-/// A leaf's exact counts and candidates, screened.
-type Hits = (Vec<(usize, u64)>, Vec<usize>);
 
 /// A node's documents: `yes` satisfy it for sure, `maybe` need a scan, and
 /// every other document fails it. Both ascending, disjoint.
@@ -367,16 +364,7 @@ pub fn answer_expr(
             None => (Vec::new(), Vec::new()),
         });
     }
-    // One snapshot of the changed docs for every leaf.
-    loop {
-        let seen = docs.changed().to_vec();
-        for (exact, candidates) in &mut hits {
-            docs.screen(exact, candidates);
-        }
-        if docs.changed() == seen {
-            break;
-        }
-    }
+    docs.screen_all(&mut hits);
     let paths = docs.paths(&manifest.files);
     let mut stale = docs.stale().to_vec();
     if let Some(f) = &req.filter {

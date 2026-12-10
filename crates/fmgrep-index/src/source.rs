@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
 
 use crate::Stamp;
 use crate::diagnostic::Diagnostic;
@@ -609,6 +609,10 @@ pub struct Files {
     said: Mutex<Option<String>>,
     /// Why a server cannot use watchman at all, found at its start.
     refusal: Mutex<Option<String>>,
+    /// Serializes re-checks, token saves, and updates from document reads.
+    rechecking: Mutex<()>,
+    /// Advances after a re-check, invalidating updates from older reads.
+    checked: AtomicUsize,
 }
 
 impl Files {
@@ -649,6 +653,8 @@ impl Files {
             saved: AtomicBool::new(false),
             said: Mutex::default(),
             refusal: Mutex::default(),
+            rechecking: Mutex::default(),
+            checked: AtomicUsize::new(0),
         })
     }
 
@@ -772,6 +778,21 @@ impl Files {
         if self.index.is_none() || !self.known.each_query {
             return Ok(false);
         }
+        let _one = self
+            .rechecking
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let result = self.recheck_locked(files, lens, left_out);
+        self.checked.fetch_add(1, Ordering::Release);
+        result
+    }
+
+    fn recheck_locked(
+        &self,
+        files: Checked<'_>,
+        lens: &EndTable,
+        left_out: &mut Vec<Diagnostic>,
+    ) -> Result<bool, String> {
         self.known.reload_rules();
         let why = match self.askable() {
             Ok((root, recorded)) => self.ask_again(&root, recorded, files, lens, left_out)?,
@@ -794,6 +815,21 @@ impl Files {
         }
         *said = why;
         Ok(true)
+    }
+
+    /// Publish a read's changes only if no re-check happened during the read.
+    /// The caller loads `checked` before doing I/O.
+    fn update_from_read<T>(&self, checked: usize, update: impl FnOnce() -> T) -> Option<T> {
+        if !self.known.each_query {
+            return Some(update());
+        }
+        // A re-check under way makes the read's news old: drop it, never wait.
+        let _one = match self.rechecking.try_lock() {
+            Ok(one) => one,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        (self.checked.load(Ordering::Acquire) == checked).then(update)
     }
 
     /// The ask and re-check of [`Self::recheck`]: why every file must be
@@ -870,6 +906,16 @@ impl Files {
         let Some(index) = &self.index else {
             return Ok(None);
         };
+        // Saved once: `saved` only goes from false to true, so a query
+        // that finds it set need not queue behind the re-checks of the
+        // queries that came after it.
+        if self.saved.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let _one = self
+            .rechecking
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.saved.load(Ordering::Acquire) || !self.known.complete.load(Ordering::Acquire) {
             return Ok(None);
         }
@@ -970,13 +1016,6 @@ impl Files {
         snap
     }
 
-    /// Added doc `doc`'s whole bytes; one now missing or binary is dropped
-    /// silently, one unreadable or too large with an entry in `left_out`:
-    /// `None`.
-    pub fn read_added(&self, doc: usize, left_out: &mut Vec<Diagnostic>) -> Option<Vec<u8>> {
-        self.known.read_added(doc, left_out)
-    }
-
     /// Doc `doc`'s current text: `buf` (its recorded length) filled while
     /// the stamp holds and the doc is not UTF-16, else
     /// [`crate::binary::text`] of the whole file, and the doc turns stale
@@ -991,12 +1030,16 @@ impl Files {
     ) -> Option<Vec<u8>> {
         use std::io::Read as _;
         let known = &*self.known;
+        let checked = self.checked.load(Ordering::Acquire);
         if known.kind(doc) == IGNORED {
             return None;
         }
         let path = known.root.join(rel);
+        let exclude = |why: &str, out: &mut Vec<Diagnostic>| {
+            self.update_from_read(checked, || known.exclude(doc, &path, why, out));
+        };
         let failed = |e: std::io::Error, out: &mut Vec<Diagnostic>| {
-            known.exclude(doc, &path, &format!("cannot read ({e})"), out);
+            exclude(&format!("cannot read ({e})"), out);
             None
         };
         let mut file = match std::fs::File::open(&path) {
@@ -1014,16 +1057,15 @@ impl Files {
                 Err(e) => failed(e, left_out),
             };
         }
-        if !holds && !known.settle(doc, STALE) {
+        let stale = || {
+            self.update_from_read(checked, || known.settle(doc, STALE))
+                .unwrap_or_else(|| known.kind(doc) != IGNORED)
+        };
+        if !holds && !stale() {
             return None;
         }
         if meta.len() > crate::binary::MAX_DOC_BYTES {
-            known.exclude(
-                doc,
-                &path,
-                &crate::binary::Skip::TooLarge.to_string(),
-                left_out,
-            );
+            exclude(&crate::binary::Skip::TooLarge.to_string(), left_out);
             return None;
         }
         let mut whole = Vec::with_capacity(meta.len().try_into().unwrap_or(0));
@@ -1032,13 +1074,13 @@ impl Files {
         }
         match crate::binary::text(whole) {
             Ok(text) => {
-                if text.bytes.len() != buf.len() {
-                    known.settle(doc, STALE);
+                if holds && text.bytes.len() != buf.len() {
+                    stale();
                 }
                 Some(text.bytes)
             }
             Err(why) => {
-                known.exclude(doc, &path, &why.to_string(), left_out);
+                exclude(&why.to_string(), left_out);
                 None
             }
         }
@@ -1254,6 +1296,61 @@ mod tests {
         assert_eq!(read(0), None);
         assert_eq!(files.kinds(), [GONE, STALE, GONE]);
         assert!(files.warned(0) && files.warned(2));
+    }
+
+    #[test]
+    fn a_read_started_before_a_recheck_cannot_hide_a_restored_doc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage_files(tmp.path(), &[b"printk", b"zz"]);
+        let mut files = open_files(&fix);
+        files.ask(
+            Index {
+                dir: fix.index.clone(),
+                started_ns: 0,
+            },
+            true,
+        );
+        let path = fix.path.join(&fix.paths()[0]);
+        std::fs::remove_file(&path).unwrap();
+        let checked = files.checked.load(Ordering::Acquire);
+        let why = std::fs::File::open(&path).unwrap_err().to_string();
+
+        std::fs::write(&path, b"restored printk").unwrap();
+        let mut found = Vec::new();
+        assert!(files.recheck(fix.paths(), &fix.lens, &mut found).unwrap());
+        assert_eq!(files.kinds(), [STALE, FRESH]);
+        files.update_from_read(checked, || files.known.exclude(0, &path, &why, &mut found));
+        assert_eq!(stale_gone(&files), (vec![0], vec![]));
+    }
+
+    /// Once the record is saved, a query's checkpoint returns at once: it
+    /// does not wait for a re-check that another query holds the lock for.
+    #[test]
+    fn a_checkpoint_after_the_save_does_not_wait_for_a_recheck() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fix = stage_files(tmp.path(), &[b"printk", b"zz"]);
+        let mut files = open_files(&fix);
+        files.ask(
+            Index {
+                dir: fix.index.clone(),
+                started_ns: 0,
+            },
+            true,
+        );
+        files.saved.store(true, Ordering::Release);
+        let files = &files;
+        let held = files.rechecking.lock().unwrap();
+        std::thread::scope(|scope| {
+            let done = scope.spawn(move || files.checkpoint(&fix.files, &mut Vec::new()));
+            let start = std::time::Instant::now();
+            while !done.is_finished() && start.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let returned = done.is_finished();
+            drop(held);
+            assert_eq!(done.join().unwrap().unwrap(), None);
+            assert!(returned, "the checkpoint queued behind the held lock");
+        });
     }
 
     #[test]

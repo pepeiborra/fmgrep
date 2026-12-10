@@ -125,6 +125,24 @@ pub(super) fn served_on_time<T: PartialEq + std::fmt::Debug>(
     }
 }
 
+/// A query's re-check on its own store of the documents of a server.
+fn recheck_of(
+    docs: &mut DocStore,
+    table: &crate::manifest::FileTable,
+) -> (Vec<String>, Vec<String>) {
+    let mut found = Vec::new();
+    docs.recheck(table.checked().unwrap(), &mut found).unwrap();
+    docs.begin();
+    let paths = docs.paths(table);
+    let name = |&id: &usize| paths.path(id).unwrap().unwrap().to_owned();
+    let read = docs.stale().iter().map(name).collect();
+    let gone = docs.changed().iter().filter(|&&id| docs.is_gone(id));
+    let gone = gone.map(name).collect();
+    docs.checkpoint(table, &mut found).unwrap();
+    crate::tests::note_entries(&found);
+    (read, gone)
+}
+
 impl Served {
     /// One query's re-check: the paths it reads in full (stale, then
     /// added) and those it drops; then the record, as a query saves it.
@@ -136,23 +154,7 @@ impl Served {
     }
 
     fn recheck(&mut self) -> (Vec<String>, Vec<String>) {
-        let mut found = Vec::new();
-        self.docs
-            .recheck(self.files.checked().unwrap(), &mut found)
-            .unwrap();
-        self.docs.begin();
-        let paths = self.docs.paths(&self.files);
-        let name = |&id: &usize| paths.path(id).unwrap().unwrap().to_owned();
-        let read = self.docs.stale().iter().map(name).collect();
-        let gone = self
-            .docs
-            .changed()
-            .iter()
-            .filter(|&&id| self.docs.is_gone(id));
-        let gone = gone.map(name).collect();
-        self.docs.checkpoint(&self.files, &mut found).unwrap();
-        crate::tests::note_entries(&found);
-        (read, gone)
+        recheck_of(&mut self.docs, &self.files)
     }
 
     /// One query's re-check that a damaged stamps file stops.
@@ -234,6 +236,39 @@ fn a_changed_ignore_file_warns_of_each_query() {
     let warning = "1 ignore file changed since the index; each query reads its directory again \
                    (re-run index to make searches fast again)";
     assert_eq!(notes(), [warning]);
+}
+
+/// Queries at once, each on its own store of one server's documents, take
+/// one edit and one new file once: each sees them, and the new file is
+/// listed once.
+#[test]
+fn queries_at_once_apply_an_edit_and_a_new_file_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((folder, served, _daemon)) = started(tmp.path()) else {
+        return;
+    };
+    put(&folder, "b.c", b"printk now\n");
+    put(&folder, "n/new.c", b"printk\n");
+    let answers: Vec<_> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..8)
+            .map(|_| {
+                let hooks = Hooks::here();
+                let (docs, files) = (&served.docs, &served.files);
+                scope.spawn(move || {
+                    hooks.apply();
+                    recheck_of(&mut docs.share(), files)
+                })
+            })
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    for (read, gone) in &answers {
+        let new = read.iter().filter(|p| *p == "n/new.c").count();
+        assert_eq!(new, 1, "listed once: {read:?}");
+        assert!(read.iter().any(|p| p == "b.c"), "{read:?}");
+        assert!(gone.is_empty(), "{gone:?}");
+    }
+    assert_eq!(records(tmp.path()).len(), 1, "the record is saved once");
 }
 
 #[test]
@@ -406,6 +441,53 @@ fn a_damaged_stamp_row_fails_every_later_query() {
         want,
         "and stays so until the index is rebuilt"
     );
+}
+
+/// The same, for queries at once: each fails with the error, and a later
+/// one does too.
+#[test]
+fn a_damaged_stamp_row_fails_queries_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((folder, output, daemon)) =
+        indexed(tmp.path(), &[("a.c", b"printk\n"), ("d/b.c", b"none\n")])
+    else {
+        return;
+    };
+    let (mut served, _) = tried(&daemon, || serving(&output));
+    assert_eq!(served.asked(&daemon), (vec![], vec![]));
+    let stamps = output.join("dirs.stamps");
+    let end = std::fs::metadata(&stamps).unwrap().len() - 1;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stamps)
+        .unwrap();
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(end)).unwrap();
+    std::io::Write::write_all(&mut file, &[0xff]).unwrap();
+    drop(file);
+    put(&folder, "d/b.c", b"printk now\n");
+    let want = format!(
+        "error: {} holds a path that is not UTF-8; re-run `index`",
+        stamps.display()
+    );
+    let refused: Vec<String> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..4)
+            .map(|_| {
+                let hooks = Hooks::here();
+                let (docs, files) = (&served.docs, &served.files);
+                scope.spawn(move || {
+                    hooks.apply();
+                    let mut found = Vec::new();
+                    docs.share()
+                        .recheck(files.checked().unwrap(), &mut found)
+                        .unwrap_err()
+                })
+            })
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(refused, vec![want.clone(); 4]);
+    put(&folder, "a.c", b"printk now\n");
+    assert_eq!(served.refused(), want, "a later query fails the same way");
 }
 
 #[test]
