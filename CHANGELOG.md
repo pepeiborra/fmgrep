@@ -5,6 +5,7 @@
 ### Breaking changes
 
 - `fmgrep trust` is a command: search for the word with `fmgrep -- trust`.
+- The files that 0.2.0 kept in the cache directory (`*.json`, `*.pin`, `*.said` and `*.json.lock`) are not read. The first search through a server from a git checkout, or of a local index that watchman watches, asks again and writes one `*.bin` file for the tree. Delete the old files; fmgrep leaves them.
 - An index written by 0.2.0 is refused, and the error says to re-run `fmgrep index`: the index format is now 10, where 0.2.0 wrote 9, and a shard now indexes each empty file as a document. Run `fmgrep index` again; a client and a server must be the same version.
 
 ### New
@@ -28,6 +29,7 @@
   A filter that is configured but that no file uses (git-lfs set up globally, say) starts no probe: 0.2.0 ran one `git ls-files` for each of its `clean`, `smudge` and `process` settings, three for git-lfs, in a repository whose attributes never name it.
 
 - A later search of a tree that watchman watches asks it a clock and one query, which also gives the next token, over one connection: two commands where 0.2.0 sent five. The tokens and what they list are the same.
+- A search keeps what it learned of a tree, its records, pins and notes, in one binary file in the cache directory: `<tree name>-<16 hex digits>.bin`. 0.2.0 wrote a JSON file for each tree and index, and for each checkout and commit, a file for each pin and one for the note of a warning. A cache file that is cut, changed or of another version is not an error: the search asks git or checks every file as it does without one, and writes the file anew.
 - A search through a server from a git checkout passes the checkout's local ignore rules (`.gitignore`, `.ignore`, `.rgignore`, `.git/info/exclude` and the global git excludes file, up to 64 rules when no `!` negation appears in an ignore file that is read; an ignore file inside an ignored directory, such as `out/.gitignore`, is not read) to watchman so ignored build output (`out/`, `target/`, `bazel-*`) no longer sends the checkout past the 10,000-path limit back to git; 0.2.0 received every ignored change.
 
 - On Linux, fmgrep tells a network filesystem (NFS, CIFS, 9p, Ceph and the like) by `statfs(2)`, once for each device, and reads `/proc/self/mountinfo` only for a FUSE tree, to tell `virtiofs` from bindfs or EdenFS. 0.2.0 parsed the mount table at every search. A tree on a network filesystem is still refused.
