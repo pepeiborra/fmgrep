@@ -64,6 +64,26 @@ fn knobs(text: &str) -> BTreeSet<String> {
     out
 }
 
+/// The API breaks of `docfm` are listed under "Breaking changes" of 0.3.0,
+/// not under "Changed".
+#[test]
+fn the_docfm_breaks_of_the_changelog_are_breaking_changes() {
+    let log = read(&repo().join("CHANGELOG.md"));
+    let section = log
+        .split("\n## ")
+        .find(|s| s.starts_with("0.3.0"))
+        .expect("a 0.3.0 section");
+    let mut heading = "";
+    for line in section.lines() {
+        if let Some(h) = line.strip_prefix("### ") {
+            heading = h;
+        } else if line.starts_with("- For `docfm` users") {
+            assert_eq!(heading, "Breaking changes", "{line}");
+        }
+    }
+    assert!(section.contains("`FmIndex::verify`"));
+}
+
 #[test]
 fn tuning_names_every_env_knob_and_no_other() {
     let mut code = BTreeSet::new();
