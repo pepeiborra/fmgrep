@@ -72,6 +72,7 @@
 - A file with control bytes and no NUL byte (a protobuf, a text file starting with `%PDF-`) is indexed and found, as rg finds it. It was skipped as binary: `rg -c static` printed 4 for a 20 KB protobuf file and `fmgrep -c static` printed nothing.
 - A repository with `eol=crlf` in its own `.gitattributes` (`*.bat eol=crlf`: LF in the commit, CRLF on disk, git status clean) can now record its commit, and a clone of it merges its changes; 0.2.0 refused both.
 - Each warning and note on stderr is written as one line with one write call, so processes that share a pipe no longer cut each other's lines (up to the pipe's atomic write size: 512 bytes on macOS, 4 KiB on Linux), and a stderr pipe whose reader has gone (`2>&1 | head -1`) no longer makes `fmgrep index -v`, or a search that prints a note, panic (exit 101; `index -v` wrote no index). 0.2.0 wrote a line in several pieces.
+- A checkout whose settings hide only carriage returns from git status (`eol=lf`, `text`, `text=auto`, `core.autocrlf=input`) merges its local changes; 0.2.0 warned and answered with the server's results alone. The limit: a file saved with CRLF endings and then staged is clean for git status, so a pattern can answer differently from rg (`needle\r` misses it, `needle$` finds it). A file with the legacy `crlf` attribute under `core.eol=crlf` now gets the server's answer and the warning that git converts files; it was missed silently.
 
 ## 0.2.0 (2026-11-25)
 
