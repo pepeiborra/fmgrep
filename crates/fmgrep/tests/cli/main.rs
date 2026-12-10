@@ -52,6 +52,19 @@ fn run_in(dir: &Path, args: &[&str]) -> Output {
         .expect("spawn fmgrep")
 }
 
+fn combined_output(mut cmd: Command) -> (std::process::ExitStatus, String) {
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let mut child = cmd
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    drop(cmd);
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut text).unwrap();
+    (child.wait().unwrap(), text)
+}
+
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }

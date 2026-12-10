@@ -901,3 +901,56 @@ fn a_nested_repository_in_a_checkout_with_the_commit_is_unchanged() {
     assert_eq!(stdout(&out), "inner/z.c\n", "{}", stderr(&out));
     assert_eq!(out.status.code(), Some(0));
 }
+
+/// Warnings are whole lines that start a line, come before the output when
+/// known before it, and never go to stdout.
+#[test]
+fn warnings_come_before_the_output_and_never_on_stdout() {
+    let body: String = (0..20_000).map(|i| format!("needle line {i}\n")).collect();
+    let r = Remote::new(&[("a.txt", &body)]);
+    let fresh = |cache: &str| {
+        let mut cmd = r.s.fmgrep(&r.client);
+        cmd.env("XDG_CACHE_HOME", r.s.path(cache))
+            .args(["--server", &r.addr, "-n", "needle"]);
+        cmd
+    };
+    let asked = format!(
+        "asked git what differs from the served commit {}",
+        &r.commit[..7]
+    );
+    let check_warning = |text: &str| {
+        assert!(
+            text.starts_with(ASKED_GIT) && text.contains(&asked),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.ends_with('\n'), "{text}");
+    };
+    let mut want: String = body
+        .lines()
+        .enumerate()
+        .map(|(i, line)| format!("a.txt:{}:{line}\n", i + 1))
+        .collect();
+    for (local, combined_cache, separate_cache) in [
+        (false, "cache-clean-combined", "cache-clean-separate"),
+        (true, "cache-edited-combined", "cache-edited-separate"),
+    ] {
+        if local {
+            std::fs::write(r.client.join("new.txt"), "needle local\n").unwrap();
+            want.push_str("new.txt:1:needle local\n");
+        }
+        let (status, text) = crate::combined_output(fresh(combined_cache));
+        assert!(status.success(), "{status}");
+        let (warning, matches) = text.split_at(text.find('\n').unwrap() + 1);
+        check_warning(warning);
+        assert!(
+            matches == want,
+            "unexpected combined output after the warning"
+        );
+
+        let out = fresh(separate_cache).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(out.stdout == want.as_bytes(), "unexpected stdout");
+        check_warning(&stderr(&out));
+    }
+}
