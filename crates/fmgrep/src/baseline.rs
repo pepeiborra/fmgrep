@@ -170,6 +170,14 @@ impl Lock {
     /// The lock of the record at `record`, waiting at most [`LOCK_WAIT`].
     /// Under `FMGREP_VERBOSE`, a note to `left_out` says why it is not held.
     fn take(record: Option<&Path>, left_out: &mut Vec<Diagnostic>) -> Self {
+        Self::take_within(LOCK_WAIT, record, left_out)
+    }
+
+    /// [`take`], waiting at most `wait`. A holder that lets go wakes the
+    /// waiter at once: it blocks in `flock` on a thread of its own, and the
+    /// search waits for it with a timeout. A thread that gets the lock after
+    /// the timeout finds no one to give it to, and lets go.
+    fn take_within(wait: Duration, record: Option<&Path>, left_out: &mut Vec<Diagnostic>) -> Self {
         let mut held = Self {
             waited: false,
             _file: None,
@@ -185,10 +193,16 @@ impl Lock {
                 left_out.push(Diagnostic::Note(line));
             }
         };
+        // Not truncated: it holds nothing, and is never written.
+        let open = |path: &Path| {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).write(true).truncate(false);
+            options.open(path)
+        };
         let file = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| File::create(&path));
+            .and_then(|()| open(&path));
         let file = match file {
             Ok(file) => file,
             Err(e) => {
@@ -199,34 +213,38 @@ impl Lock {
                 return held;
             }
         };
-        let started = Instant::now();
-        loop {
-            match file.try_lock() {
-                Ok(()) => {
-                    held._file = Some(file);
-                    return held;
-                }
-                Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
-                    held.waited = true;
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(TryLockError::WouldBlock) => {
-                    let secs = LOCK_WAIT.as_secs();
-                    say(format!(
-                        "another search held {} for {secs} s; asked git as well",
-                        path.display()
-                    ));
-                    return held;
-                }
-                Err(TryLockError::Error(e)) => {
-                    say(format!(
-                        "cannot lock {} ({e}); asked git without it",
-                        path.display()
-                    ));
-                    return held;
-                }
+        match file.try_lock() {
+            Ok(()) => {
+                held._file = Some(file);
+                return held;
+            }
+            Err(TryLockError::WouldBlock) => held.waited = true,
+            Err(TryLockError::Error(e)) => {
+                say(format!(
+                    "cannot lock {} ({e}); asked git without it",
+                    path.display()
+                ));
+                return held;
             }
         }
+        let (send, receive) = std::sync::mpsc::channel();
+        let blocked = std::thread::Builder::new().spawn(move || {
+            let locked = file.lock();
+            let _ = send.send((locked, file));
+        });
+        match blocked.map(|_| receive.recv_timeout(wait)) {
+            Ok(Ok((Ok(()), file))) => held._file = Some(file),
+            Ok(Ok((Err(e), _))) | Err(e) => say(format!(
+                "cannot lock {} ({e}); asked git without it",
+                path.display()
+            )),
+            Ok(Err(_)) => say(format!(
+                "another search held {} for {} s; asked git as well",
+                path.display(),
+                wait.as_secs()
+            )),
+        }
+        held
     }
 }
 
@@ -598,8 +616,51 @@ fn stamps(paths: &[PathBuf]) -> Vec<(String, Option<(u64, i64)>)> {
 mod tests {
     use std::path::Path;
 
-    use super::git_inputs;
+    use std::time::{Duration, Instant};
+
+    use super::{Lock, git_inputs};
     use crate::vcs::{git, line, listed};
+
+    /// A waiter gets the lock when the holder lets go, before its wait is
+    /// over, and says it waited; one whose wait is over asks without it, and
+    /// the thread that was blocked for it lets go once it has the lock.
+    #[test]
+    fn a_waiter_takes_the_lock_when_the_holder_lets_go_or_gives_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = tmp.path().join("sub/r.bin");
+        let mut out = Vec::new();
+        let wait = Duration::from_secs(30);
+        let first = Lock::take_within(wait, Some(&record), &mut out);
+        assert!(!first.waited && first._file.is_some());
+        let lock = tmp.path().join("sub/r.bin.lock");
+        // Opening it again must not truncate it, as `File::create` would.
+        std::fs::write(&lock, b"kept").unwrap();
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(first);
+        });
+        let started = Instant::now();
+        let second = Lock::take_within(wait, Some(&record), &mut out);
+        assert!(second.waited && second._file.is_some());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "not the whole wait"
+        );
+        holder.join().unwrap();
+        assert_eq!(std::fs::read(&lock).unwrap(), b"kept", "not truncated");
+
+        let third = Lock::take_within(Duration::from_millis(100), Some(&record), &mut out);
+        assert!(third.waited && third._file.is_none(), "gave up");
+        drop(second);
+        // The thread that waited for the third gets the lock and drops it.
+        let file = std::fs::File::open(&lock).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while file.try_lock().is_err() {
+            assert!(Instant::now() < until, "the lock stays held");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(Lock::take_within(wait, None, &mut out)._file.is_none());
+    }
 
     /// A commit in the repository at `top`.
     fn commit(top: &Path) {
