@@ -155,6 +155,12 @@ runs no git or watchman and prints no warning.
   that way is not seen: a local `core.autocrlf=input` under an exported
   `core.autocrlf=true` can print the server's copy of a file that git
   counts as changed.
+- A server that lags behind the clone's commit, where the later commit dropped
+  a conversion that the served commit made (a `.gitattributes` with
+  `*.txt ident` deleted), gives the server's answer and the warning that git
+  converts files, even for a fresh clone whose files hold the blobs' bytes:
+  the attributes cannot tell that clone from a checkout that moved from the
+  served commit and kept `$Id: ...$`. Index the server's checkout again at the later commit.
 - Only a `--store-docs` index records a served commit, so the server
   holds a copy of the files.
 - An ignore file that differs from the commit makes the client search

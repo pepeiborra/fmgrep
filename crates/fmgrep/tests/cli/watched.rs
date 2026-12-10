@@ -1221,9 +1221,9 @@ fn with<'a>(rest: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     FILES.iter().chain(rest).copied().collect()
 }
 
-/// Git is asked for the attributes of the commit only where a `.gitattributes`
-/// of the work tree differs from it: no `check-attr` run on the normal path,
-/// one for the commit where the file is deleted.
+/// Git is asked for the attributes of the commit and of the index only where
+/// a `.gitattributes` of the work tree differs from the index: no
+/// `check-attr` run on the normal path, two where the file is deleted.
 #[test]
 fn the_attributes_of_the_commit_are_asked_only_where_the_file_differs() {
     let files = with(&[(".gitattributes", "*.c eol=lf\n")]);
@@ -1248,11 +1248,30 @@ fn the_attributes_of_the_commit_are_asked_only_where_the_file_differs() {
     let (out, runs) = logged(&r, &log, &path, &args);
     assert!(!stderr(&out).contains("ignored"), "{}", stderr(&out));
     let checks = check(&runs);
-    assert_eq!(checks.len(), 1, "{runs:?}");
+    assert_eq!(checks.len(), 2, "{runs:?}");
     assert!(
         checks[0].contains(&format!("--source {}", r.commit)),
         "{checks:?}"
     );
+    assert!(checks[1].contains("--cached"), "{checks:?}");
+    // HEAD is not the served commit: the index holds its attributes. A local
+    // commit adds `ident`, the file is checked out again, and the
+    // attributes file is deleted.
+    drop(r);
+    let r = Remote::new(&with(&[("a.txt", "printk a $Id$\n")]));
+    let (log, path) = logging_git(&r);
+    let c = &r.client;
+    r.s.write(c, &[(".gitattributes", "*.txt ident\n")]);
+    r.s.commit(c, "ident");
+    std::fs::remove_file(c.join("a.txt")).unwrap();
+    r.s.git(c, &["checkout", "--", "a.txt"]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    r.s.git(c, &["update-index", "-q", "--refresh"]);
+    std::fs::remove_file(c.join(".gitattributes")).unwrap();
+    let (out, runs) = logged(&r, &log, &path, &["-l", "printk"]);
+    let why = "git converts files (the attribute ident applies to a.txt)";
+    assert_eq!(stderr(&out), crate::remote::ignored(why));
+    assert_eq!(check(&runs).len(), 2, "{runs:?}");
 }
 
 /// Build output below an ignored directory is excluded by watchman so 16,000

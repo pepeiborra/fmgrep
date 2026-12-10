@@ -535,31 +535,61 @@ fn conversion(v: &Values, crlf_native: bool, filters: &[String]) -> Option<Strin
     })
 }
 
+/// Where `git check-attr` reads the attributes files.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Worktree,
+    Tree(&'a str),
+    Index,
+}
+
 /// What `git check-attr` says of each tracked file, for the attributes of
-/// [`Values`]: as git reads them here, or with `source` from that tree's
-/// `.gitattributes` files and `info/attributes` alone. None when git
-/// cannot say (`--source` needs git 2.40).
+/// [`Values`], as git reads them for `source`: from the attributes files of
+/// the work tree, of a tree, or of the index (what git reads for a file
+/// missing from the work tree), with `info/attributes` and the global and
+/// system files. None when git cannot say; an error where `--source`
+/// fails (it needs git 2.40) and so does the temporary index that a git
+/// before 2.40 can read the tree through.
 fn check_attr(
     repo: &vcs::Repo,
-    source: Option<&str>,
+    source: Source<'_>,
 ) -> Result<Option<Vec<(String, Values)>>, String> {
-    let mut args = vec!["-c", "core.attributesFile=/dev/null", "check-attr"];
-    let env = [("GIT_ATTR_NOSYSTEM", "1")];
-    let env = match source {
-        Some(source) => {
-            args.extend(["--source", source]);
-            &env[..]
-        }
-        None => {
-            args.drain(..2);
-            &[]
-        }
-    };
-    args.extend(["-z", "--stdin", "text", "eol", "crlf", "ident", "filter"]);
-    args.push("working-tree-encoding");
     let paths = tracked_list(repo)?;
-    let Ok(got) = vcs::git_with_input(repo.top(), &args, env, &paths) else {
-        return Ok(None);
+    let ask = |head: &[&str], env: &[(&str, &str)]| {
+        let mut args = vec!["check-attr"];
+        args.extend(head);
+        args.extend(["-z", "--stdin", "text", "eol", "crlf", "ident", "filter"]);
+        args.push("working-tree-encoding");
+        vcs::git_with_input(repo.top(), &args, env, &paths)
+    };
+    let got = match source {
+        Source::Worktree => ask(&[], &[]),
+        Source::Index => ask(&["--cached"], &[]),
+        Source::Tree(tree) => ask(&["--source", tree], &[]).or_else(|_| {
+            // A git before 2.40 has no `--source`: the tree as an index in
+            // a temporary file answers alike, and the real index stays.
+            let file = repo.path(&format!("fmgrep-attributes-{}", std::process::id()));
+            let at = file.to_string_lossy();
+            // Through `GIT_INDEX_FILE`, not `--index-output`, which takes the
+            // lock of the real index and fails a `git add` that runs at once.
+            let env = [("GIT_INDEX_FILE", &*at)];
+            let out = vcs::git_with_input(repo.top(), &["read-tree", tree], &env, b"")
+                .and_then(|_| ask(&["--cached"], &env));
+            let _ = std::fs::remove_file(&file);
+            out
+        }),
+    };
+    let got = match got {
+        Ok(got) => got,
+        Err(why) => {
+            return match source {
+                Source::Tree(tree) => Err(format!(
+                    "`git check-attr --source` (git 2.40) failed on {} ({why})",
+                    short(tree)
+                )),
+                _ => Ok(None),
+            };
+        }
     };
     // Unlike Git's path lists, check-attr can have empty fields (`eol=`).
     let Some(all): Option<Vec<_>> = got
@@ -597,16 +627,16 @@ fn check_attr(
 }
 
 /// The first of the tracked files `full` (the attributes of those that have
-/// any) that `hit` (those with `ident`, `eol=crlf`, or `text` where the
-/// platform converts) whose conversion is not one that the commit alone
-/// fixes: `eol=crlf` alone (no `ident`, `crlf` or unset `text`) when no
+/// any) whose conversion is not one that the commit alone fixes:
+/// `eol=crlf` alone (no `ident`, `crlf` or unset `text`) when no
 /// `.gitattributes` differs from the commit's, `attr.tree` and
 /// `GIT_ATTR_SOURCE` are unset, `info/attributes` holds no pattern, and the
-/// global and system files change no answer. With no hit, a
-/// `.gitattributes` that differs may have dropped the `eol=crlf` of `commit`,
-/// and when `has_attrs`, `info/attributes` or global/system attributes may
-/// have suppressed `eol=crlf`. Attributes come from the files of the work
-/// tree; only the check against `commit` (git reads its blobs) runs git.
+/// global and system files change no answer. Where a `.gitattributes` differs,
+/// the bytes on disk may have been written with the attributes of `commit`,
+/// the index, or the client's HEAD before an attributes change was staged.
+/// `git check-attr` reads each source. With
+/// `attr.tree` or `GIT_ATTR_SOURCE` set, one more run reads that source.
+/// Otherwise the attributes come from the files of the work tree.
 #[allow(clippy::too_many_arguments)]
 fn unfixed(
     repo: &vcs::Repo,
@@ -629,7 +659,7 @@ fn unfixed(
     if from_tree {
         // Git reads the attributes of a tree, not of the work tree: it says
         // which tracked file that tree converts.
-        match check_attr(repo, None)? {
+        match check_attr(repo, Source::Worktree)? {
             Some(all) if first(&all).is_none() => {}
             Some(all) => return Ok(first(&all)),
             None => return Ok(dot()),
@@ -641,15 +671,24 @@ fn unfixed(
     let hits: Vec<&(String, Values)> = full.iter().filter(|(_, v)| hit(v)).collect();
     if hits.is_empty() {
         if moved {
-            if has_info {
-                return Ok(dot());
+            // Staging an attributes change can replace the index rules
+            // without rewriting files materialized from a different HEAD.
+            let head_is_served = repo
+                .head()
+                .is_ok_and(|head| head.id.as_deref() == Some(commit));
+            let head = (!head_is_served).then_some(Source::Tree("HEAD"));
+            for source in [Source::Tree(commit), Source::Index]
+                .into_iter()
+                .chain(head)
+            {
+                match check_attr(repo, source)? {
+                    Some(all) if first(&all).is_none() => {}
+                    Some(all) => return Ok(first(&all)),
+                    None => return Ok(dot()),
+                }
             }
-            // The bytes on disk are those that the commit's conversions
-            // wrote: git reads that tree's attributes files.
-            return Ok(match check_attr(repo, Some(commit))? {
-                Some(all) => first(&all),
-                None => dot(),
-            });
+            // info/attributes can hide a tree's original conversion.
+            return Ok(if has_info { dot() } else { None });
         }
         if !has_attrs {
             return Ok(None);
