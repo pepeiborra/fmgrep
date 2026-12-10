@@ -477,7 +477,7 @@ fn respond(
     }));
     ran.unwrap_or_else(|payload| {
         if crate::verbose::verbose() {
-            eprintln!("note: request {id} panicked; the server goes on");
+            fmgrep_index::eprintln_whole!("note: request {id} panicked; the server goes on");
         }
         let msg = format!("error: internal error: {}", panic_message(&*payload));
         (failure(id, INTERNAL_ERROR, msg), false)
@@ -649,7 +649,7 @@ fn serve_tcp(session: &Served<'_>, listener: TcpListener) -> Result<(), String> 
                         Ok(false) => {}
                         Err(e) if stop.load(Ordering::Acquire) => drop(e),
                         Err(e) => {
-                            eprintln!("{e}");
+                            fmgrep_index::eprintln_whole!("{e}");
                         }
                     }
                 }

@@ -195,3 +195,84 @@ impl Server {
         }
     }
 }
+
+/// Processes that share a stderr pipe do not tear each other's lines: each
+/// warning is one write.
+#[test]
+fn warnings_of_parallel_processes_in_one_pipe_are_whole_lines() {
+    const FILES: usize = 1000;
+    const PROCESSES: usize = 4;
+    let tmp = tempfile::tempdir().unwrap();
+    let docs = tmp.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(docs.join("a.txt"), "text\n").unwrap();
+    let mut expected = Vec::new();
+    for i in 0..FILES {
+        let name = format!("bin_{i:04}.dat");
+        std::fs::write(docs.join(&name), b"\0\x01 binary").unwrap();
+        let warning = format!("warning: skipping {name}: holds a NUL byte");
+        expected.extend(std::iter::repeat_n(warning, PROCESSES));
+    }
+    let summary = format!(
+        "skipped {FILES} non-text file(s) (binary or NUL); set FMGREP_VERBOSE=1 \
+         or pass --verbose to list them"
+    );
+    expected.extend(std::iter::repeat_n(summary, PROCESSES));
+
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let mut children = Vec::new();
+    for k in 0..PROCESSES {
+        let index = tmp.path().join(format!("idx{k}"));
+        let child = fmgrep()
+            .args(["index", "-v"])
+            .arg(&docs)
+            .arg("--output")
+            .arg(&index)
+            .stdout(Stdio::null())
+            .stderr(writer.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        children.push(child);
+    }
+    drop(writer);
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut text).unwrap();
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    assert!(text.ends_with('\n'));
+    let mut lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), expected.len());
+    lines.sort_unstable();
+    expected.sort_unstable();
+    for (line, want) in lines.into_iter().zip(expected) {
+        assert_eq!(line, want);
+    }
+}
+
+/// A stderr pipe whose reader has gone is not a reason to fail: `index -v`
+/// finishes and writes its index. (A warning written with `eprintln!`
+/// panics there, exit 101, and no index is left.)
+#[test]
+fn a_stderr_pipe_with_no_reader_does_not_fail_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let docs = tmp.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    std::fs::write(docs.join("a.txt"), "text\n").unwrap();
+    std::fs::write(docs.join("b.dat"), b"\0\x01 binary").unwrap();
+    let index = tmp.path().join("idx");
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = fmgrep()
+        .args(["index", "-v"])
+        .arg(&docs)
+        .arg("--output")
+        .arg(&index)
+        .stdout(Stdio::null())
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert!(status.success(), "index -v exited with {status}");
+    assert!(index.join("manifest.bin").exists(), "no index was written");
+}

@@ -102,7 +102,9 @@ impl super::Files {
         }
         let n = self.known.added().live().count();
         if n > 0 {
-            eprintln!("note: {n} file(s) added since indexing are scanned in full by every query");
+            crate::eprintln_whole!(
+                "note: {n} file(s) added since indexing are scanned in full by every query"
+            );
         }
     }
 

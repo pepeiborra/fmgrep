@@ -71,6 +71,7 @@
 - `fmgrep index --store-docs` records the served commit when the global git ignore file, `.git/info/exclude` or an `.ignore` or `.rgignore` above the checkout hides no tracked file. Any pattern there refused it. The reason now names the tracked file that is hidden.
 - A file with control bytes and no NUL byte (a protobuf, a text file starting with `%PDF-`) is indexed and found, as rg finds it. It was skipped as binary: `rg -c static` printed 4 for a 20 KB protobuf file and `fmgrep -c static` printed nothing.
 - A repository with `eol=crlf` in its own `.gitattributes` (`*.bat eol=crlf`: LF in the commit, CRLF on disk, git status clean) can now record its commit, and a clone of it merges its changes; 0.2.0 refused both.
+- Each warning and note on stderr is written as one line with one write call, so processes that share a pipe no longer cut each other's lines (up to the pipe's atomic write size: 512 bytes on macOS, 4 KiB on Linux), and a stderr pipe whose reader has gone (`2>&1 | head -1`) no longer makes `fmgrep index -v`, or a search that prints a note, panic (exit 101; `index -v` wrote no index). 0.2.0 wrote a line in several pieces.
 
 ## 0.2.0 (2026-11-25)
 

@@ -531,8 +531,8 @@ fn left_out_too(folder: &Path, oids: &[&str], files: &[&String]) -> Result<(), S
 /// [`after`], said on stderr in one note.
 pub fn note(commit: &Result<Commit, String>) {
     match commit {
-        Ok(c) => eprintln!("note: the index holds commit {}", c.id),
-        Err(why) => eprintln!("note: the index records no served commit ({why})"),
+        Ok(c) => crate::eprintln_whole!("note: the index holds commit {}", c.id),
+        Err(why) => crate::eprintln_whole!("note: the index records no served commit ({why})"),
     }
 }
 

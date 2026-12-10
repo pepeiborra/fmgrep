@@ -3,6 +3,7 @@
 //! down; only the command line prints them, in the order found.
 
 use std::fmt;
+use std::io::Write;
 use std::path::PathBuf;
 
 /// A case that the answer lacks something for, and the reason.
@@ -84,9 +85,47 @@ impl fmt::Display for Diagnostic {
     }
 }
 
+/// Prints a line on stderr with one write call, as `eprintln!` does not: it
+/// writes each piece of its arguments apart, so that processes sharing a
+/// pipe tear each other's lines. A line longer than the pipe's atomic
+/// write size (`PIPE_BUF`) can still be cut. A failed write is ignored.
+#[macro_export]
+macro_rules! eprintln_whole {
+    ($($arg:tt)*) => {
+        $crate::diagnostic::line_to(&mut ::std::io::stderr().lock(), format_args!($($arg)*))
+    };
+}
+
+#[doc(hidden)]
+pub fn line_to(out: &mut dyn Write, args: fmt::Arguments<'_>) {
+    let mut line = fmt::format(args);
+    line.push('\n');
+    let _ = out.write_all(line.as_bytes());
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Diagnostic;
+    use super::{Diagnostic, line_to};
+
+    /// Counts the write calls that reach it.
+    struct Writes(Vec<Vec<u8>>);
+
+    impl std::io::Write for Writes {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.push(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_line_is_one_write_that_ends_in_a_newline() {
+        let mut w = Writes(Vec::new());
+        line_to(&mut w, format_args!("warning: skipping {}: {}", "a b", 7));
+        assert_eq!(w.0, [b"warning: skipping a b: 7\n".to_vec()]);
+    }
 
     #[test]
     fn a_skipped_file_reads_as_rg_names_it() {
