@@ -34,6 +34,8 @@
 //! The library items serve the binary and its benchmark harness; they are
 //! not a stable API.
 
+#![warn(clippy::print_stderr)]
+
 mod base64;
 mod baseline;
 mod checkout;

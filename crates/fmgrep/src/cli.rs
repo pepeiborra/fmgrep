@@ -416,7 +416,7 @@ fn search(
             .filter(|t| t.len() > 1 && t.starts_with('/') && t.ends_with('/'))
             .filter(|t| found_nothing(r, t))
         {
-            eprintln!(
+            fmgrep_index::eprintln_whole!(
                 "note: the pattern {t} matches its slashes too; write {} for what they hold",
                 &t[1..t.len() - 1]
             );
@@ -576,7 +576,7 @@ fn find(
         Choice::Server(server, note) => match reach(&server, fallback)? {
             Reached::Conn(conn) => {
                 if let Some(note) = note {
-                    eprintln!("warning: Using {server}{note}");
+                    fmgrep_index::eprintln_whole!("warning: Using {server}{note}");
                 }
                 return client(&server, conn, ignore, p, typed, s.json, out);
             }
@@ -591,7 +591,7 @@ fn find(
         });
     }
     if let Some(note) = note {
-        eprintln!(
+        fmgrep_index::eprintln_whole!(
             "warning: Using local index {}{note}",
             found.index_dir.display()
         );
@@ -682,7 +682,7 @@ fn print_diagnostics(left_out: Vec<Diagnostic>) {
     #[cfg(test)]
     crate::tests::note_entries(&left_out);
     for d in left_out {
-        eprintln!("{d}");
+        fmgrep_index::eprintln_whole!("{d}");
     }
 }
 
@@ -791,7 +791,7 @@ fn client(
         other => {
             match other {
                 Some(Pinned::Damaged(why)) => {
-                    eprintln!("warning: {why}; asked {server} for its status")
+                    fmgrep_index::eprintln_whole!("warning: {why}; asked {server} for its status")
                 }
                 // Outside a checkout no pin applies: no note.
                 None => {}
@@ -820,7 +820,7 @@ fn client(
         && let Err(line) = crate::source::pin(&top, &server.addr, now)
         && !held.unsaved
     {
-        eprintln!("warning: {line}");
+        fmgrep_index::eprintln_whole!("warning: {line}");
     }
     answered
 }
@@ -1221,7 +1221,7 @@ fn run_stdio(retain: Option<&mut Option<LocalState>>) -> i32 {
         Ok(true) => 0,
         Ok(false) => 1,
         Err(m) => {
-            eprintln!("{m}");
+            fmgrep_index::eprintln_whole!("{m}");
             if m.starts_with(WRITE_FAILED) { 1 } else { 2 }
         }
     }

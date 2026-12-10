@@ -363,7 +363,7 @@ pub fn for_each_listed_doc(
             let Some((raw, stamp)) = read else {
                 vanished += 1;
                 if verbose() {
-                    eprintln!("warning: skipping {rel}: vanished while indexing");
+                    crate::eprintln_whole!("warning: skipping {rel}: vanished while indexing");
                 }
                 continue;
             };
@@ -379,7 +379,7 @@ pub fn for_each_listed_doc(
                     let binary = why == Skip::Binary;
                     skipped += usize::from(binary);
                     if !binary || verbose() {
-                        eprintln!("warning: skipping {rel}: {why}");
+                        crate::eprintln_whole!("warning: skipping {rel}: {why}");
                     }
                     notes.skipped.push(rel.clone());
                     continue;
@@ -402,10 +402,10 @@ pub fn for_each_listed_doc(
         ));
     }
     if skipped > 0 {
-        eprintln!("{}", skip_summary(skipped));
+        crate::eprintln_whole!("{}", skip_summary(skipped));
     }
     if vanished > 0 {
-        eprintln!("warning: {vanished} file(s) vanished while indexing; left out");
+        crate::eprintln_whole!("warning: {vanished} file(s) vanished while indexing; left out");
     }
     Ok(notes)
 }
@@ -471,7 +471,7 @@ fn list(root: &Path, exclude: Option<&Path>) -> Result<(Vec<(String, u64)>, Walk
                 }
                 Err(e) => {
                     if verbose() {
-                        eprintln!("warning: {e}");
+                        crate::eprintln_whole!("warning: {e}");
                     }
                     return ignore::WalkState::Continue;
                 }
@@ -479,7 +479,7 @@ fn list(root: &Path, exclude: Option<&Path>) -> Result<(Vec<(String, u64)>, Walk
             if let Some(e) = entry.error()
                 && verbose()
             {
-                eprintln!("warning: {e}");
+                crate::eprintln_whole!("warning: {e}");
             }
             if entry.file_type().is_some_and(|t| t.is_file()) {
                 let len = entry.metadata().map_or(0, |m| m.len());

@@ -85,7 +85,7 @@ impl Loaded {
         let start = Instant::now();
         self.locate_us = read::locate_us(index.locate_us());
         if crate::verbose::verbose() {
-            eprintln!(
+            crate::eprintln_whole!(
                 "note: a read costs {:.1} µs per file, a locate {:.3} µs per occurrence (sampled in {} µs)",
                 self.band.min_us,
                 self.locate_us,
@@ -304,7 +304,7 @@ pub fn note_stale(docs: &mut DocStore, files: &FileTable) -> usize {
     docs.begin();
     let stale = docs.stale().partition_point(|&id| id < files.len());
     if stale > 0 {
-        eprintln!(
+        crate::eprintln_whole!(
             "note: {stale} file(s) changed since indexing are scanned in full by every query; re-run index"
         );
     }

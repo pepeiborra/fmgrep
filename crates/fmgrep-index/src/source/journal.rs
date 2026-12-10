@@ -84,7 +84,7 @@ pub fn request_watch(root: &Path, files: usize) {
     if let Err(why) = asked
         && crate::verbose::verbose()
     {
-        eprintln!("note: {why}");
+        crate::eprintln_whole!("note: {why}");
     }
 }
 

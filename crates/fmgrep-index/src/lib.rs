@@ -4,6 +4,7 @@
 //! The items serve the `fmgrep` binary and its benchmark harness; they are
 //! not a stable API.
 
+#![warn(clippy::print_stderr)]
 // Their docs link to the private items they build on.
 #![allow(rustdoc::private_intra_doc_links)]
 
