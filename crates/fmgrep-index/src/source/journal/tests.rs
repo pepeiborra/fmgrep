@@ -60,7 +60,7 @@ fn a_record_is_used_only_by_its_index_build() {
     let (root, tree) = (Path::new("/src/linux"), "/src/linux");
     let idx = index("/src/linux/.fmgrep", 7);
     let baseline = vec!["a.c".to_owned(), "new".to_owned()];
-    save(root, &idx, token("c:1:2"), baseline.clone(), 64).unwrap();
+    save(root, &idx, token("c:1:2"), baseline.clone(), 64, false).unwrap();
     let record = index_record(tree, &idx).unwrap();
     assert_eq!(record.token, token("c:1:2"));
     assert_eq!(record.baseline, Some(baseline));
@@ -93,7 +93,7 @@ fn a_record_is_used_only_by_its_index_build() {
         let err = index_record(tree, &idx).unwrap_err();
         assert!(err.contains(why), "{err}");
     }
-    save(root, &idx, token("c:1:3"), vec![], 64).unwrap();
+    save(root, &idx, token("c:1:3"), vec![], 64, false).unwrap();
     assert_eq!(index_record(tree, &idx).unwrap().token, token("c:1:3"));
     // The files of 0.2.0 are not read, nor touched.
     let old = cache.join(format!("linux-{:016x}.json", fnv(b"old")));
@@ -101,7 +101,7 @@ fn a_record_is_used_only_by_its_index_build() {
     assert!(index_record(tree, &index("/x", 1)).is_err());
     assert_eq!(std::fs::read(&old).unwrap(), br#"{"v":2}"#);
     let many: Vec<String> = (0..65).map(|i| format!("n{i}.c")).collect();
-    save(root, &idx, token("c:1:4"), many, 64).unwrap();
+    save(root, &idx, token("c:1:4"), many, 64, false).unwrap();
     assert_eq!(
         index_record(tree, &idx).unwrap().baseline,
         None,
@@ -213,6 +213,7 @@ fn a_record_that_cannot_be_saved_says_so() {
             token("c:1:2"),
             vec![],
             64,
+            false,
         );
         saved.expect_err("the record is not saved")
     };
@@ -435,7 +436,7 @@ mod watchman_tests {
         crate::tests::CACHE.set(Some(tmp.path().join("cache")));
         let sock = fake(tmp.path()).sock().to_owned();
         let (root, idx) = (Path::new("/w/sub"), index("/i", 1));
-        save(root, &idx, faked(&sock), vec!["b.c".into()], 64).unwrap();
+        save(root, &idx, faked(&sock), vec!["b.c".into()], 64, false).unwrap();
         let mut found = Vec::new();
         let asked = ask(root, &idx, 1000, false, &mut found);
         assert_eq!(asked.token, None, "nothing to save");
@@ -459,7 +460,7 @@ mod watchman_tests {
         );
         let sock = fake.sock().to_owned();
         let (root, idx) = (Path::new("/w/sub"), index("/i", 1));
-        save(root, &idx, faked(&sock), vec!["b.c".into()], 64).unwrap();
+        save(root, &idx, faked(&sock), vec!["b.c".into()], 64, false).unwrap();
         for served in [true, false] {
             let mut found = Vec::new();
             let asked = ask(root, &idx, 1000, served, &mut found);
@@ -488,7 +489,7 @@ mod watchman_tests {
         });
         let sock = fake.sock().to_owned();
         let (root, idx) = (Path::new("/w/sub"), index("/i", 1));
-        save(root, &idx, faked(&sock), vec!["b.c".into()], 64).unwrap();
+        save(root, &idx, faked(&sock), vec!["b.c".into()], 64, false).unwrap();
         let said = "this watchman daemon is poisoned: it hit a non-recoverable condition; run \
                     `watchman shutdown-server` once the cause is fixed";
         for served in [true, false] {
@@ -525,7 +526,7 @@ mod watchman_tests {
         });
         let sock = fake.sock().to_owned();
         let (root, idx) = (Path::new("/w/sub"), index("/i", 1));
-        save(root, &idx, faked(&sock), vec!["b.c".into()], 64).unwrap();
+        save(root, &idx, faked(&sock), vec!["b.c".into()], 64, false).unwrap();
         let late = "watchman did not answer within 100 ms";
         for served in [true, false] {
             let mut found = Vec::new();
@@ -584,7 +585,7 @@ mod watchman_tests {
         let sock = fake.sock().to_owned();
         crate::tests::WATCHMAN.set(Some(sock.clone()));
         let (root, of) = (Path::new("/w/sub"), Of::commit("abc"));
-        remember(root, &of, faked(&sock), vec![], Inputs::default()).unwrap();
+        remember(root, &of, faked(&sock), vec![], Inputs::default(), false).unwrap();
         let got = remembered(root, &of);
         let late = "watchman did not answer within 500 ms";
         assert!(matches!(&got, Remembered::Cannot(why) if why == late));
@@ -718,7 +719,7 @@ mod watchman_tests {
             prune: Some(vec!["**/out/**".into()]),
             ..Inputs::default()
         };
-        remember(root, &of, faked(&sock), vec![], pruned).unwrap();
+        remember(root, &of, faked(&sock), vec![], pruned, false).unwrap();
         assert!(matches!(remembered(root, &of), Remembered::Since { .. }));
         let cmds = fake.commands();
         let q = &cmds[1][2];
@@ -731,10 +732,10 @@ mod watchman_tests {
             ])
         );
         // Empty prune terms, local `--index` ask(), and files-layout again() keep unpruned queries.
-        remember(root, &of, faked(&sock), vec![], Inputs::default()).unwrap();
+        remember(root, &of, faked(&sock), vec![], Inputs::default(), false).unwrap();
         assert!(matches!(remembered(root, &of), Remembered::Since { .. }));
         let idx = index("/i", 1);
-        save(root, &idx, faked(&sock), vec![], 64).unwrap();
+        save(root, &idx, faked(&sock), vec![], 64, false).unwrap();
         assert!(
             ask(root, &idx, 1000, false, &mut Vec::new())
                 .paths

@@ -588,6 +588,12 @@ pub struct Snapshot {
     pub names: Arc<[String]>,
 }
 
+#[derive(Default)]
+struct LastClock {
+    token: Option<journal::Token>,
+    refresh: bool,
+}
+
 /// The files source: root plus the recorded stamps, and what is known of
 /// each doc since.
 pub struct Files {
@@ -596,7 +602,7 @@ pub struct Files {
     index: Option<journal::Index>,
     /// The last token taken, before its re-check: the next ask is since
     /// it, and [`Self::checkpoint`] saves it.
-    last: Mutex<Option<journal::Token>>,
+    last: Mutex<LastClock>,
     /// Whether the record was saved: once per process.
     saved: AtomicBool,
     /// The warning a server printed last, until watchman answers again.
@@ -714,7 +720,10 @@ impl Files {
         if let Some(why) = answer.lasting {
             *self.refusal.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
         }
-        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = answer.token;
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = LastClock {
+            token: answer.token,
+            refresh: answer.refresh,
+        };
         let Some(paths) = answer.paths else {
             return Ok(Learned::Checked);
         };
@@ -801,11 +810,12 @@ impl Files {
     ) -> Result<Option<String>, String> {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         let asked = std::time::Instant::now();
-        let again = journal::again(root, last.as_ref());
+        let again = journal::again(root, last.token.as_ref());
         let moves = again.token.is_some() || !again.keep;
         let Some(paths) = again.paths else {
             if moves {
-                *last = again.token;
+                last.refresh |= again.token.is_some();
+                last.token = again.token;
             }
             return Ok(again.why);
         };
@@ -816,7 +826,10 @@ impl Files {
         // same paths and fails the same way: no change is dropped.
         let replayed = self.known.replay(recorded, &paths, files, lens, left_out)?;
         if moves {
-            *self.last.lock().unwrap_or_else(PoisonError::into_inner) = again.token;
+            self.last
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .token = again.token;
         }
         let Some(kept) = replayed else {
             return Ok(Some(journal::over_since(journal::reported_cap(
@@ -860,11 +873,10 @@ impl Files {
         if self.saved.load(Ordering::Acquire) || !self.known.complete.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let token = self
-            .last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let (token, refresh) = {
+            let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+            (last.token.clone(), last.refresh)
+        };
         let (Some(token), Ok(root)) = (token, self.known.root.canonicalize()) else {
             return Ok(None);
         };
@@ -888,7 +900,7 @@ impl Files {
         baseline.sort_unstable();
         baseline.dedup();
         let cap = journal::reported_cap(files.len());
-        match journal::save(&root, index, token, baseline, cap) {
+        match journal::save(&root, index, token, baseline, cap, refresh) {
             Ok(path) => Ok(Some(path)),
             Err(line) => {
                 left_out.push(Diagnostic::Check(line));

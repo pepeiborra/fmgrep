@@ -33,6 +33,9 @@ const MAX_COMMITS: usize = 8;
 const MAX_INDEXES: usize = 2;
 /// Servers that keep a pin.
 const MAX_PINS: usize = 8;
+/// Seconds that a token is left as it is when a search learns nothing new:
+/// well inside the 12 hours after which watchman forgets what changed.
+const MAX_AGE: u64 = 3600;
 
 /// What git's answer depends on besides the commit: while it stays the
 /// same, a baseline may grow with the paths that watchman reports.
@@ -68,6 +71,8 @@ pub struct CommitRecord {
     /// The served commit, a full git commit id.
     pub id: String,
     pub token: Token,
+    /// When the token was taken, in seconds since the epoch.
+    pub at: u64,
     /// Ascending root-relative paths that may differ from the commit.
     pub baseline: Vec<String>,
 }
@@ -80,6 +85,8 @@ pub struct IndexRecord {
     /// When the build began.
     pub started_ns: i64,
     pub token: Token,
+    /// When the token was taken, in seconds since the epoch.
+    pub at: u64,
     /// Ascending root-relative paths; [`None`] when more than the cap differ.
     pub baseline: Option<Vec<String>>,
 }
@@ -97,6 +104,27 @@ pub struct Cache {
     /// [`(commit, why)`]: a search against the commit that could not ask
     /// watchman, and said so.
     pub said: Option<(String, String)>,
+}
+
+/// Whether the token taken at `at` only moves the clock of one taken at
+/// `old_at`: the same daemon, watch and clock epoch (a watchman clock is
+/// `c:<start time>:<pid>:<root number>:<tick>`: a restart or a new watch
+/// of the tree changes what precedes the tick, and the old token is then
+/// of no use), and within [`MAX_AGE`] of it, in either direction (the clock
+/// of the machine may have been set back). A later search then asks
+/// watchman since the older token, and gets what the baseline holds, and
+/// the paths it already has.
+fn later(old: &Token, old_at: u64, token: &Token, at: u64) -> bool {
+    let epoch = |t: &Token| t.clock.rsplit_once(':').map(|(epoch, _)| epoch.to_owned());
+    let place = |t: &Token| {
+        (
+            t.sock.clone(),
+            t.watch.clone(),
+            t.relative.clone(),
+            epoch(t),
+        )
+    };
+    place(old) == place(token) && old_at.abs_diff(at) <= MAX_AGE
 }
 
 /// Put [`new`] first in [`list`], in place of what [`same`] says it replaces,
@@ -137,15 +165,40 @@ impl Cache {
 
     /// Keep `record` and the `inputs` it rests on. The records of the other
     /// commits keep the inputs they rested on: a server whose commit differs
-    /// never ends the record of another. Whether anything changed.
-    pub fn put_commit(&mut self, mut record: CommitRecord, inputs: Inputs) -> bool {
+    /// never ends the record of another. Whether anything changed: a record
+    /// that only has a later token than the saved one, and the same inputs,
+    /// changes nothing (see [`later`]), unless a full check had to replace a
+    /// clock Watchman could not use, or the list is full and the record is not
+    /// first: it is written to come first, or the next record of another
+    /// commit would end it, the one in use.
+    pub fn put_commit(&mut self, mut record: CommitRecord, inputs: Inputs, refresh: bool) -> bool {
         record.inputs = inputs;
+        if !refresh
+            && let Some(pos) = self.commits.iter().position(|c| c.id == record.id)
+            && (pos == 0 || self.commits.len() < MAX_COMMITS)
+            && let Some(old) = self.commits.get(pos)
+            && old.inputs == record.inputs
+            && old.baseline == record.baseline
+            && later(&old.token, old.at, &record.token, record.at)
+        {
+            return false;
+        }
         let id = record.id.clone();
         front(&mut self.commits, record, |c| c.id == id, MAX_COMMITS)
     }
 
-    /// Keep `record`; whether anything changed.
-    pub fn put_index(&mut self, record: IndexRecord) -> bool {
+    /// Keep `record`; whether anything changed, as for [`Self::put_commit`].
+    pub fn put_index(&mut self, record: IndexRecord, refresh: bool) -> bool {
+        if !refresh
+            && let Some(pos) = self.indexes.iter().position(|i| i.dir == record.dir)
+            && (pos == 0 || self.indexes.len() < MAX_INDEXES)
+            && let Some(old) = self.indexes.get(pos)
+            && old.started_ns == record.started_ns
+            && old.baseline == record.baseline
+            && later(&old.token, old.at, &record.token, record.at)
+        {
+            return false;
+        }
         let dir = record.dir.clone();
         front(&mut self.indexes, record, |i| i.dir == dir, MAX_INDEXES)
     }
@@ -322,12 +375,14 @@ fields!(CommitRecord {
     inputs,
     id,
     token,
+    at,
     baseline
 });
 fields!(IndexRecord {
     dir,
     started_ns,
     token,
+    at,
     baseline
 });
 fields!(Cache {
