@@ -302,23 +302,30 @@ and waits at most 100 ms for the reply; watchman then crawls the tree
 while `index` reads the files and builds.
 A search of a files-layout index of 50,000 documents or more
 keeps a record between searches, in the user's cache directory
-(`$XDG_CACHE_HOME/fmgrep`, else `~/.cache/fmgrep`), one per tree and
-index: `<tree name>-<16 hex digits>.json`. A search never writes into the
-index directory. The record is one line of JSON:
+(`$XDG_CACHE_HOME/fmgrep`, else `~/.cache/fmgrep`): one file for each tree,
+`<tree name>-<16 hex digits>.bin`, which holds all that the searches of the
+tree keep. A search never writes into the index directory. The file is
+binary: the magic `fmcache\0`, a little-endian `u32` version (`1`), the
+canonical tree, the fields below, and an FNV-1a checksum of all of it.
 
 | field | holds |
 |---|---|
-| `v` | `2` for an index load, `3` for a checkout; a record of another version is not used |
-| `root` | the canonical tree |
-| `of` | what the baseline differs from: `index <canonical index directory>@<the manifest's index_started_ns>`, so a rebuilt index does not use it; or `git <commit>` |
-| `extra` | a search through a server only: `git`, the paths in the checkout's git directory that decide what git status says and the config files that git reads (system, global, the repository's and the worktree's, those that `include.path` and `includeIf` name and the system file that `git var GIT_CONFIG_SYSTEM` names, also when missing or empty, the system attributes file that `git var GIT_ATTR_SYSTEM` names, and the `core.excludesFile` and `core.attributesFile` they set); `stamps`, the `[path, [size, mtime_ns]]` (or `null`) of those and of the global git config, ignore and attributes files and the `.ignore` and `.rgignore` files above the checkout; and `env`, the `[name, value]` (or `[name, null]` when unset) of the variables that choose those files: `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`, `HOME`, `XDG_CONFIG_HOME`, `GIT_ATTR_NOSYSTEM` and `GIT_ATTR_SOURCE`; and, of a checkout, `index` (the path of git's index), `moves` (the paths of HEAD, the packed refs and the ref HEAD is on, and `reftable/tables.list` in a reftable repository, of the worktree and of the common git directory, which may move with no new ask), `entries`, a digest (FNV-1a, 16 hex digits) of the tag, mode and path of each entry of `git ls-files -s -v`, and of the blob of each `.gitattributes`, `settings`, a digest (FNV-1a, 16 hex digits) of what `git config --list --show-origin -z` printed, and `prune`, up to 64 watchman glob terms translated from the checkout's ignore files (`.gitignore`, `.ignore`, `.rgignore`, `.git/info/exclude`, and the global git excludes file), absent when a `!` negation appears in an ignore file that is read, an ignore file cannot be read, or more than 64 terms apply |
-| `token` | `sock`, `watch`, `relative`, `clock`: a watchman clock of the watch on the tree, and the daemon's socket |
-| `baseline` | the paths that may differ from the index, ascending; `null` when more than an eighth of the documents (at least 64) do |
+| `inputs` | of each record of `commits`, what its baseline rests on (a record has its own, written first): a search through a server only: `git`, the paths in the checkout's git directory that decide what git status says and the config files that git reads (system, global, the repository's and the worktree's, those that `include.path` and `includeIf` name and the system file that `git var GIT_CONFIG_SYSTEM` names, also when missing or empty, the system attributes file that `git var GIT_ATTR_SYSTEM` names, and the `core.excludesFile` and `core.attributesFile` they set); `stamps`, the `[path, [size, mtime_ns]]` (or `null`) of those and of the global git config, ignore and attributes files and the `.ignore` and `.rgignore` files above the checkout; and `env`, the `[name, value]` (or `[name, null]` when unset) of the variables that choose those files: `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`, `HOME`, `XDG_CONFIG_HOME`, `GIT_ATTR_NOSYSTEM` and `GIT_ATTR_SOURCE`; and, of a checkout, `index` (the path of git's index), `moves` (the paths of HEAD, the packed refs and the ref HEAD is on, and `reftable/tables.list` in a reftable repository, of the worktree and of the common git directory, which may move with no new ask), `entries`, a digest (FNV-1a, 16 hex digits) of the tag, mode and path of each entry of `git ls-files -s -v`, and of the blob of each `.gitattributes`, `settings`, a digest (FNV-1a, 16 hex digits) of what `git config --list --show-origin -z` printed, and `prune`, up to 64 watchman glob terms translated from the checkout's ignore files (`.gitignore`, `.ignore`, `.rgignore`, `.git/info/exclude`, and the global git excludes file), absent when a `!` negation appears in an ignore file that is read, an ignore file cannot be read, or more than 64 terms apply |
+| `commits` | at most eight records of a checkout, newest first: the served commit (the full git id), the `inputs` above, the `token` and the `baseline` (below) |
+| `indexes` | at most two records of a local index: its canonical directory, the manifest's `index_started_ns`, so that a rebuilt index does not use the record, the `token` and the `baseline` |
+| `pins` | for each server address, the served commit of its last status (below) |
+| `said` | the commit and the reason of the warning that the last search said (below) |
+
+A `token` is `sock`, `watch`, `relative` and `clock`: a watchman clock of the watch on the tree, and the daemon's socket. A `baseline` is the paths that may differ from the index, ascending; for an index it is absent when more than an eighth of the documents (at least 64) do.
 
 A search through a server from a git checkout keeps a record too, at any
-checkout size, one per checkout and served commit, so that searches
-through servers of two commits keep two. Its `baseline` is the skip list:
-what `git status` (and `git diff-tree`, when HEAD moved) found to differ
+checkout size, in the same file: one per served commit, the last eight, so
+that searches through servers of several commits each keep a record. A
+record keeps the inputs it rests on, so a search through one server never
+ends the record of another; a stamped file that changed (`.git/info/exclude`,
+a config file) is seen by each server in its own search. Its
+`baseline` is the skip list: what `git status` (and `git diff-tree`, when
+HEAD moved) found to differ
 from the served commit. A later search takes a new token, asks watchman what changed since the old
 one (filtering out paths matching `prune` case-sensitively while keeping
 ignore files reported, and refreshing `prune` when an ignore file
@@ -344,16 +351,14 @@ as attributes follow HEAD. Git lists its settings before and after it runs
 for a new baseline; when the two lists differ, the search saves no
 record, and the next one asks git again. Without watchman it asks git
 on every search and saves no record. It says so on stderr once for each
-reason and served commit, and keeps a note of what it said in a file of
-the same directory, `<checkout name>-<16 hex digits>.said`, written in
-the same way: one line of JSON, `v` (`1`), `root`, `of` (`git <commit>`) and
-`why`, one note per checkout. `FMGREP_VERBOSE=1` says it every time. The
+reason and served commit, and keeps a note of what it said in the cache
+file (`said`). `FMGREP_VERBOSE=1` says it every time. The
 note goes once watchman answers, so the line comes again when it cannot;
 a note that cannot be written is not kept, and the next search says it
 again.
 
 A search that is about to ask git takes a lock first: an advisory `flock`
-on the record's file name with `.lock` added (`<checkout name>-<16 hex digits>.json.lock`,
+on the cache file's name with `.lock` added (`<tree name>-<16 hex digits>.bin.lock`,
 never removed; the kernel lets go of the lock when the search ends, crashed
 or not). Searches started together in one checkout thus ask git once: the
 others wait up to 2 s, then read the record again and go on with watchman;
@@ -361,29 +366,20 @@ only the one that asked prints the warning.
 A search that cannot open or lock the file, or that waited 2 s, asks git
 as it would without a lock; `FMGREP_VERBOSE=1` says so in a note.
 
-Such a search also keeps a **pin**, one per checkout and server
-address: `<checkout name>-<16 hex digits>.pin`, in the same directory,
-written in the same way. It keeps the served commit of the server's
-last `status`, so that a later search sends its pinned query with no
-`status` first ([protocol.md](protocol.md#from-a-checkout)). It is one
-line of JSON:
+Such a search also keeps a **pin** for each server address (up to 8, in
+the cache file): the served commit of the server's last `status`, so that
+a later search sends its pinned query with no `status` first
+([protocol.md](protocol.md#from-a-checkout)). A `status` that reports no
+served commit, or one that is not a full git id, removes the pin.
 
-| field | holds |
-|---|---|
-| `v` | `1` |
-| `root` | the canonical top of the checkout |
-| `server` | the server's address, as `--server` or `FMGREP_SERVER` gives it |
-| `commit` | the served commit, by its full git id |
-
-A `status` that reports no served commit, or one that is not a full git
-id, removes the pin.
-
-A record or a pin that cannot be read, is malformed, was written by
-another fmgrep version or for another tree, index, commit or server, is
-not used, and the search says why on stderr: a record in the line that
-says the search asked git or checked every file, a pin in `warning:
-<why>; asked the server at ADDR for its status`. The search then does
-what it does without one, and writes a new one.
+A cache file that cannot be read, is cut or changed (its checksum differs),
+was written by another fmgrep version (0.2.0 wrote `*.json`, `*.pin` and
+`*.said` files, which are never read, nor removed: delete them), or was
+written for another tree, is not an error: it is as if there were none,
+but a search through a server names the file and why in a warning.
+The search asks git, or checks every file, as it does without one, says so
+on stderr when it did, and writes the file anew. A pin or a record absent
+from a good file is the same.
 
 A **token** is a watchman clock synced within 100 ms, kept only when it
 is a later tick than a clock read just before it, which is not synced.

@@ -56,9 +56,8 @@ watchman. The served rows start `fmgrep serve --no-watch`, a server of a
 tree that does not change, as a shared server of one commit is: it stats
 every indexed file at its start and asks watchman nothing. The first load of an index takes a token and stats every
 indexed file; after it answers it keeps the token and the paths that
-differ from the index in a small record in the user's cache directory
-(`$XDG_CACHE_HOME/fmgrep`, else `~/.cache/fmgrep`), one per tree and
-index. Each later load asks watchman what changed since that token. A smaller index, or a load that
+differ from the index in a small file in the user's cache directory
+(`$XDG_CACHE_HOME/fmgrep`, else `~/.cache/fmgrep`), one per tree. Each later load asks watchman what changed since that token. A smaller index, or a load that
 watchman cannot answer, stats every indexed file
 ([Staleness](index-format.md#staleness)); while watchman crawls a big
 tree, every load of it stats every file. Each fmgrep row builds its own
