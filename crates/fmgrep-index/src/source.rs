@@ -14,6 +14,7 @@ use crate::diagnostic::Diagnostic;
 use crate::manifest::{Checked, EndTable, FileTable, Paths};
 
 mod added;
+pub mod cache;
 mod journal;
 mod recorded;
 
