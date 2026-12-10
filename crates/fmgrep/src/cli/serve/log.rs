@@ -6,6 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::remote::RpcError;
 use crate::sink::{DocMatches, MatchSink};
@@ -34,11 +35,13 @@ pub struct Tally {
 }
 
 impl Tally {
-    /// Capture method and raw query params from the parsed JSON-RPC object.
-    pub fn set_request(&mut self, obj: &serde_json::Map<String, Value>) {
-        self.method = obj.get("method").and_then(Value::as_str).map(str::to_owned);
+    /// Capture the method and the query params as the request gave them.
+    pub fn set_request(&mut self, method: Option<&str>, params: Option<&RawValue>) {
+        self.method = method.map(str::to_owned);
         if self.method.as_deref() == Some("query") {
-            self.query = obj.get("params").cloned().map(asked);
+            self.query = params
+                .and_then(|p| serde_json::from_str(p.get()).ok())
+                .map(asked);
         }
     }
 
@@ -248,6 +251,17 @@ mod tests {
 
     fn at(secs: u64, ms: u64) -> String {
         rfc3339_ms(UNIX_EPOCH + Duration::from_millis(secs * 1000 + ms))
+    }
+
+    #[test]
+    fn a_query_is_logged_with_its_params_and_a_status_without() {
+        let raw = |s: &str| RawValue::from_string(s.to_owned()).unwrap();
+        let mut t = Tally::default();
+        t.set_request(Some("query"), Some(&raw(r#"{"terms":["x"],"regex":true}"#)));
+        assert_eq!(t.query.as_ref().unwrap()["terms"], serde_json::json!(["x"]));
+        let mut t = Tally::default();
+        t.set_request(Some("status"), Some(&raw(r#"{"terms":["x"]}"#)));
+        assert_eq!((t.method.as_deref(), t.query), (Some("status"), None));
     }
 
     #[test]

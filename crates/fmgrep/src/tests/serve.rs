@@ -578,7 +578,7 @@ fn a_query_pinned_to_another_index_is_refused() {
 fn malformed_requests_are_refused_and_serving_continues() {
     let tmp = tempfile::tempdir().unwrap();
     let index = staged(tmp.path(), true);
-    let cases: [(&str, i64, serde_json::Value); 16] = [
+    let cases: [(&str, i64, serde_json::Value); 17] = [
         ("{not json", -32700, serde_json::Value::Null),
         (
             r#"[{"jsonrpc":"2.0","id":1,"method":"status"}]"#,
@@ -647,6 +647,11 @@ fn malformed_requests_are_refused_and_serving_continues() {
             -32601,
             14.into(),
         ),
+        (
+            r#"{"jsonrpc":"2.0","id":15,"id":16,"method":"status","params":}"#,
+            -32700,
+            serde_json::Value::Null,
+        ),
     ];
     let mut requests: Vec<&str> = cases.iter().map(|c| c.0).collect();
     requests.push(r#"{"jsonrpc":"2.0","id":9,"method":"query","params":{"terms":["printk"]}}"#);
@@ -673,6 +678,57 @@ fn malformed_requests_are_refused_and_serving_continues() {
         result_report(&got[cases.len()]),
         timeless(query_it(&index, false, &["printk"]))
     );
+}
+
+/// A request is read without a tree of its params: the refusals that 0.2.0
+/// gave for params that are missing, null or lack `terms` are the same.
+#[test]
+fn a_request_without_params_or_terms_is_refused_as_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let index = staged(tmp.path(), true);
+    let got = serve_stdio(
+        &index,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"query"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"query","params":null}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"query","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"query","params":{"terms":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"query","params":[1]}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"status","params":{"x":[1,{"y":2}]}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"id":8,"method":"status"}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"query","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"query","params":[["printk"]]}"#,
+        ],
+    );
+    let said = |i: usize| got[i]["error"]["message"].as_str().unwrap_or("");
+    let codes: Vec<_> = got.iter().map(|r| r["error"]["code"].as_i64()).collect();
+    assert_eq!(
+        codes,
+        [
+            Some(-32602),
+            Some(-32602),
+            Some(-32602),
+            None,
+            Some(-32602),
+            None,
+            Some(-32600),
+            Some(-32602),
+            Some(-32602),
+        ]
+    );
+    assert!(said(0).starts_with("invalid params: invalid type: null, expected struct QueryParams"));
+    assert!(said(1).starts_with("invalid params: invalid type: null, expected struct QueryParams"));
+    assert_eq!(said(2), "invalid params: missing field `terms`");
+    assert!(said(4).starts_with("invalid params: invalid type: integer `1`, expected a sequence"));
+    assert!(got[3].get("result").is_some(), "empty terms are answered");
+    assert_eq!(got[5]["result"]["files"], 2, "a status ignores its params");
+    // 0.2.0 kept the last of two equal keys; this server refuses the line.
+    assert_eq!(
+        said(6),
+        "invalid request: duplicate field `id` at line 1 column 28"
+    );
+    assert_eq!(said(7), "invalid params: missing field `terms`");
+    assert_eq!(said(8), "invalid params: missing field `terms`");
 }
 
 /// Forwards every write to the test thread.

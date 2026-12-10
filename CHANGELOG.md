@@ -58,6 +58,8 @@
 
 - `fmgrep serve` answers up to 16 connections at once, each in the order of its requests, and closes a connection that is idle for 5 minutes. 0.2.0 answered one connection at a time until EOF: a client that kept its connection open, or stalled between its status and its query, delayed every other client.
 
+- `fmgrep serve` refuses repeated `jsonrpc`, `id`, `method`, or `params` fields with -32600 and repeated query parameters with -32602. 0.2.0 kept the last value of those fields. An `invalid params` message for params that do not fit ends with ` at line L column C`.
+
 ### Fixed
 
 - `fmgrep index` of a tree of only empty files indexes it; it panicked (exit 101). A search of it finds nothing, exit 1.
