@@ -125,9 +125,13 @@ pub fn after(
     let (mut left_out, mut left_oids) = (Vec::new(), Vec::new());
     let mut want = files.iter().peekable();
     let mut skips = walk.skipped.iter().peekable();
+    let mut attrs = Vec::new();
     for entry in entries(&listed) {
         let entry = entry?;
         no_submodule(&entry)?;
+        if entry.path.rsplit(|&b| b == b'/').next() == Some(b".gitattributes") {
+            attrs.push(entry.oid);
+        }
         // A skipped file that git does not track is in no checkout.
         while skips.next_if(|f| f.as_bytes() < entry.path).is_some() {}
         if let Some(file) = skips.next_if(|f| f.as_bytes() == entry.path) {
@@ -151,7 +155,13 @@ pub fn after(
         return Err(format!("{file} is not tracked by git"));
     }
     ignores_are_tracked(&folder, &listed, walk)?;
-    same_text(&folder, output, &oids, files, lens, &head)?;
+    // Whether an attributes file of HEAD can say `eol=crlf`.
+    let mut crlf = false;
+    fmgrep_vcs::blobs(&folder, &attrs, |_, blob| {
+        crlf |= blob.windows(8).any(|w| w == b"eol=crlf");
+        Ok(())
+    })?;
+    same_text(&folder, output, &oids, files, lens, &head, crlf)?;
     left_out_too(&folder, &left_oids, &left_out)?;
     Ok(Commit {
         vcs: "git".to_owned(),
@@ -345,6 +355,48 @@ pub fn has_pattern(path: &Path) -> bool {
     std::fs::read(path).is_ok_and(|text| patterns(&text).next().is_some())
 }
 
+/// Whether the attributes file at `path` exists and assigns an attribute
+/// that can convert a file (`text`, `eol`, `crlf`, `ident`, `filter`,
+/// `working-tree-encoding` or `binary`), or defines a macro, or uses one
+/// that a top-level attributes file of `tops` (read only when needed)
+/// defines: a macro can stand for them. One that sets `diff` or
+/// `linguist-vendored` converts nothing.
+pub fn converts(path: &Path, tops: impl FnOnce() -> Vec<Vec<u8>>) -> bool {
+    const CONVERTING: [&str; 7] = [
+        "text",
+        "eol",
+        "crlf",
+        "ident",
+        "filter",
+        "working-tree-encoding",
+        "binary",
+    ];
+    let Ok(text) = std::fs::read(path) else {
+        return false;
+    };
+    // Git skips blanks before a comment or `[attr]`.
+    let lines: Vec<_> = patterns(&text)
+        .map(<[u8]>::trim_ascii_start)
+        .filter(|l| !l.starts_with(b"#"))
+        .map(String::from_utf8_lossy)
+        .collect();
+    let names: Vec<&str> = (lines.iter())
+        .flat_map(|l| l.split_ascii_whitespace().skip(1))
+        .map(|a| a.trim_start_matches(['-', '!']))
+        .map(|a| a.split('=').next().unwrap_or(a))
+        .collect();
+    lines.iter().any(|l| l.starts_with("[attr]"))
+        || names.iter().any(|n| CONVERTING.contains(n))
+        || !names.is_empty() && {
+            let tops = tops();
+            let macros: Vec<&[u8]> = (tops.iter().flat_map(|t| patterns(t)))
+                .filter_map(|l| l.trim_ascii_start().strip_prefix(b"[attr]"))
+                .filter_map(|l| l.split(|b| b.is_ascii_whitespace()).next())
+                .collect();
+            names.iter().any(|n| macros.contains(&n.as_bytes()))
+        }
+}
+
 /// Whether the `.ignore` or `.rgignore` file at `path`, in a directory
 /// above `root`, holds a pattern that can change what a walk of `root`
 /// lists. rg tests neither the root nor what lies above it, so a pattern
@@ -388,7 +440,10 @@ fn names_below(p: &[u8], dir: &Path, root: &Path) -> bool {
 
 /// Whether each stored document is the text of its blob, as the index
 /// reads a file (or its `eol=crlf` checkout form when fixed by HEAD's
-/// attributes): one `git cat-file --batch`, `docs.shard` read in order.
+/// attributes), and, when `crlf` (an attributes file of HEAD may say
+/// `eol=crlf`), whether a document stored with a bare LF is one that
+/// HEAD's attributes leave alone: one `git cat-file --batch`,
+/// `docs.shard` read in order.
 fn same_text(
     folder: &Path,
     output: &Path,
@@ -396,55 +451,86 @@ fn same_text(
     files: &[String],
     lens: &[u64],
     oid: &str,
+    crlf: bool,
 ) -> Result<(), String> {
     let path = output.join(DOCS_SHARD);
     let failed = |e: std::io::Error| format!("cannot read {} ({e})", path.display());
     let mut shard =
         std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&path).map_err(failed)?);
     let mut stored = Vec::new();
-    // Documents that equal the `eol=crlf` form of their blob, and whether
-    // `text=auto` would convert it: what the attributes must allow.
-    let mut converted: Vec<(usize, bool)> = Vec::new();
+    // Documents that equal the `eol=crlf` form of their blob (kept_lf
+    // false) or the blob with a bare LF (kept_lf true), and whether
+    // `text=auto` would convert it: what the attributes must allow, or
+    // must not.
+    let mut checks: Vec<(usize, bool, bool)> = Vec::new();
     fmgrep_vcs::blobs(folder, oids, |i, blob| {
         stored.resize(lens[i] as usize, 0);
         shard.read_exact(&mut stored).map_err(failed)?;
         // A document with CRs may be the blob under `eol=crlf`.
         let form = stored.contains(&b'\r').then(|| crlf_form(&blob));
-        let auto = form.as_ref().is_some_and(|f| f.is_some()) && auto_converts(&blob);
+        let bare = |form: &Option<Option<Vec<u8>>>| match form {
+            Some(f) => f.is_some(),
+            None => blob.contains(&b'\n'),
+        };
+        let auto = (form.as_ref().is_some_and(|f| f.is_some()) || crlf && bare(&form))
+            && auto_converts(&blob);
+        let kept = crlf && bare(&form);
         match crate::binary::text(blob) {
-            Ok(text) if text.bytes == stored => Ok(()),
+            Ok(text) if text.bytes == stored => {
+                if kept {
+                    checks.push((i, auto, true));
+                }
+                Ok(())
+            }
             _ => match form.flatten().map(crate::binary::text) {
                 Some(Ok(text)) if text.bytes == stored => {
-                    converted.push((i, auto));
+                    checks.push((i, auto, false));
                     Ok(())
                 }
                 _ => Err(format!("{} differs from its blob in HEAD", files[i])),
             },
         }
     })?;
-    fixed(folder, oid, files, &converted)
+    fixed(folder, oid, files, &checks)
 }
 
-/// Whether the commit alone fixes the conversion of each document that
-/// equals the `eol=crlf` form of its blob: one `git check-attr` on the
-/// attributes of the commit's tree, with no global or system file.
-/// `info/attributes` outranks the tree's files and no clone has it, so
-/// it must hold no pattern. Else the first such file differs.
+/// Whether the commit alone fixes the conversion of each checked document:
+/// one that equals the `eol=crlf` form of its blob must be converted by
+/// the attributes, one that holds a bare LF (`kept_lf`) must not be. One
+/// `git check-attr` on the attributes of the commit's tree, with no global
+/// or system file. `info/attributes` outranks the tree's files and no
+/// clone has it, so it must assign no attribute that converts (see
+/// [`converts`]; a macro of HEAD's top `.gitattributes` counts). Where that
+/// cannot be asked (one there, or a git older than 2.40), the first
+/// converted file differs, and a file kept with LF gets a reason that says so.
 fn fixed(
     folder: &Path,
     oid: &str,
     files: &[String],
-    converted: &[(usize, bool)],
+    checks: &[(usize, bool, bool)],
 ) -> Result<(), String> {
-    let Some(&(first, _)) = converted.first() else {
+    if checks.is_empty() {
         return Ok(());
-    };
-    let differs = |i: usize| Err(format!("{} differs from its blob in HEAD", files[i]));
-    if has_pattern(&exclude_file(folder)?.with_file_name("attributes")) {
-        return differs(first);
     }
-    let paths: Vec<u8> = (converted.iter())
-        .flat_map(|&(i, _)| [files[i].as_bytes(), b"\0"])
+    let differs = |i: usize| Err(format!("{} differs from its blob in HEAD", files[i]));
+    // Where the attributes cannot be asked: a converted file differs from
+    // its blob; else no honest claim about a clone is possible.
+    let unknown = |why: &str| match checks.iter().find(|c| !c.2) {
+        Some(&(i, _, _)) => differs(i),
+        None => Err(format!(
+            "cannot tell whether a clone writes CRLF where HEAD's attributes \
+             say eol=crlf ({why})"
+        )),
+    };
+    let top = || {
+        let blob = format!("{oid}:.gitattributes");
+        Vec::from_iter(fmgrep_vcs::git(folder, &["cat-file", "blob", &blob]).ok())
+    };
+    if converts(&exclude_file(folder)?.with_file_name("attributes"), top) {
+        return unknown("info/attributes may convert files");
+    }
+    let paths: Vec<u8> = (checks.iter())
+        .flat_map(|&(i, _, _)| [files[i].as_bytes(), b"\0"])
         .flatten()
         .copied()
         .collect();
@@ -464,15 +550,46 @@ fn fixed(
         "working-tree-encoding",
     ];
     let env = [("GIT_ATTR_NOSYSTEM", "1")];
-    // A git older than 2.40 has no `--source`: today's refusal.
-    let Ok(out) = fmgrep_vcs::git_with_input(folder, &args, &env, &paths) else {
-        return differs(first);
+    // A git older than 2.40 has no `--source`; git says why it failed.
+    let out = match fmgrep_vcs::git_with_input(folder, &args, &env, &paths) {
+        Ok(out) => out,
+        Err(e) => {
+            return unknown(&format!(
+                "`git check-attr --source` (git 2.40) failed ({e})"
+            ));
+        }
     };
-    // `<path>`, `<attribute>`, `<value>`, for each attribute, in order.
-    let fields: Vec<&[u8]> = fmgrep_vcs::records(&out).collect();
-    for (&(i, auto), got) in converted.iter().zip(fields.chunks(18)) {
-        let value = |n: usize| got.get(3 * n + 2).copied().unwrap_or(b"?");
-        let text = matches!(value(0), b"set" | b"unspecified") || (value(0) == b"auto" && auto);
+    // `<path>`, `<attribute>`, `<value>`, for each attribute, in order;
+    // an empty value (`filter=`) is a field too.
+    let fields: Vec<&[u8]> = out
+        .strip_suffix(b"\0")
+        .unwrap_or(&out)
+        .split(|&b| b == 0)
+        .collect();
+    let (groups, rest) = fields.as_chunks::<18>();
+    if groups.len() != checks.len() || !rest.is_empty() {
+        return unknown("`git check-attr` gave an incomplete answer");
+    }
+    for (&(i, auto, kept_lf), got) in checks.iter().zip(groups) {
+        let value = |n: usize| got[3 * n + 2];
+        if kept_lf {
+            // Git reads a `text` value it knows, else the legacy `crlf`:
+            // `eol=crlf` writes CRLF unless that is unset (binary), or
+            // `auto` finds no text.
+            let action = match value(0) {
+                v @ (b"set" | b"input" | b"unset" | b"auto") => v,
+                _ => value(2),
+            };
+            if value(1) == b"crlf" && action != b"unset" && (action != b"auto" || auto) {
+                return Err(format!(
+                    "{} holds LF where a clone of HEAD holds CRLF (eol=crlf)",
+                    files[i]
+                ));
+            }
+            continue;
+        }
+        let text =
+            matches!(value(0), b"set" | b"input" | b"unspecified") || (value(0) == b"auto" && auto);
         let others = (2..6).all(|n| value(n) == b"unspecified");
         if !(text && value(1) == b"crlf" && others) {
             return differs(i);

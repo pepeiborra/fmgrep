@@ -242,6 +242,183 @@ fn an_eol_attribute_of_the_commit_records_its_head() {
     }
 }
 
+/// Under `text=auto eol=crlf`, a blob that git's heuristic calls binary (a
+/// lone CR) is checked out as it is: the commit is recorded.
+#[test]
+fn a_blob_git_calls_binary_under_text_auto_records_the_commit() {
+    let s = Sandbox::new();
+    if !s.has_check_attr_source() {
+        return;
+    }
+    let repo = s.repo("auto", &FILES);
+    s.write(
+        &repo,
+        &[
+            ("run.bat", "a\rb\nc\n"),
+            (".gitattributes", "*.bat text=auto eol=crlf\n"),
+        ],
+    );
+    s.commit(&repo, "attributes");
+    assert_eq!(s.git(&repo, &["status", "--porcelain"]), "");
+    let (index, stderr) = s.index(&repo, "idx-auto");
+    assert_eq!(commit_of(&index), Some(s.head(&repo)), "{stderr}");
+}
+
+/// A file committed under the commit's own `eol=crlf` and never checked
+/// out again holds LF here and CRLF in every clone, while git status is
+/// clean: the index records no commit, so that clients warn. `-text`
+/// and the legacy `-crlf` convert nothing, and an attribute in
+/// `info/attributes` that can convert a file (not `diff=cpp`) makes the
+/// reason an honest "cannot tell".
+#[test]
+fn a_file_left_with_lf_under_eol_crlf_records_no_commit() {
+    let s = Sandbox::new();
+    let lf = "run.bat holds LF where a clone of HEAD holds CRLF (eol=crlf)";
+    let cannot = "cannot tell whether a clone writes CRLF where HEAD's attributes \
+                  say eol=crlf (info/attributes may convert files)";
+    // A git before 2.40 has no `check-attr --source`: nothing is fixed by
+    // the commit's attributes, and the reason says so.
+    let source = s.has_check_attr_source();
+    let old = "cannot tell whether a clone writes CRLF where HEAD's attributes \
+               say eol=crlf (`git check-attr --source` (git 2.40) failed (git failed: ";
+    for (name, line, info, why) in [
+        ("eol", "*.bat eol=crlf\n", "", Some(lf)),
+        (
+            "macro",
+            "[attr]win text eol=crlf\n*.bat win\n",
+            "",
+            Some(lf),
+        ),
+        ("auto", "*.bat text=auto eol=crlf\n", "", Some(lf)),
+        ("binary", "*.bat -text eol=crlf\n", "", None),
+        ("legacy", "*.bat -crlf eol=crlf\n", "", None),
+        ("override", "*.bat text -crlf eol=crlf\n", "", Some(lf)),
+        // `text=input` is a text value: the legacy `-crlf` is not read, so
+        // the file is not binary.
+        (
+            "input-legacy",
+            "*.bat text=input -crlf eol=crlf\n",
+            "",
+            Some(lf),
+        ),
+        ("input", "*.bat text=input eol=crlf\n", "", Some(lf)),
+        ("empty", "a.c filter=\n*.bat eol=crlf\n", "", Some(lf)),
+        ("comment", "# never crlf here\n", "", None),
+        ("info", "*.bat eol=crlf\n", "*.c text\n", Some(cannot)),
+        (
+            "info-macro",
+            "*.bat eol=crlf\n",
+            "[attr]x -diff\n",
+            Some(cannot),
+        ),
+        ("info-diff", "*.bat eol=crlf\n", "*.c diff=cpp\n", Some(lf)),
+        // A macro of HEAD's own `.gitattributes`, used from info/attributes.
+        (
+            "info-head-macro",
+            "[attr]plain -text\n*.bat eol=crlf\n",
+            "*.bat plain\n",
+            Some(cannot),
+        ),
+        // A comment with leading blanks, which git skips, converts nothing.
+        (
+            "info-blank-comment",
+            "*.nothing eol=crlf\n",
+            "  # *.c text\n",
+            None,
+        ),
+        // A macro defined after blanks in HEAD's own file is still a macro.
+        (
+            "info-head-macro-blank",
+            " [attr]plain -text\n*.bat eol=crlf\n",
+            "*.bat plain\n",
+            Some(cannot),
+        ),
+    ] {
+        let repo = s.repo(name, &FILES);
+        s.write(
+            &repo,
+            &[("run.bat", "echo a\r\nexit\n"), (".gitattributes", line)],
+        );
+        s.commit(&repo, "attributes");
+        s.write(&repo, &[("run.bat", "echo a\nexit\n")]);
+        s.git(&repo, &["add", "run.bat"]);
+        s.commit(&repo, "lf");
+        s.write(&repo, &[(".git/info/attributes", info)]);
+        assert_eq!(s.git(&repo, &["status", "--porcelain"]), "", "{name}");
+        let why = if source || name == "comment" || why == Some(cannot) {
+            why
+        } else {
+            Some(old)
+        };
+        let (index, stderr) = s.index(&repo, &format!("idx-{name}"));
+        let Some(why) = why else {
+            assert_eq!(commit_of(&index), Some(s.head(&repo)), "{name}: {stderr}");
+            continue;
+        };
+        let want = format!("note: the index records no served commit ({why}");
+        if why == old {
+            // Git's own words follow.
+            assert!(note(&stderr).starts_with(&want), "{name}: {stderr}");
+        } else {
+            assert_eq!(note(&stderr), format!("{want})"), "{name}");
+        }
+        unrecorded(&index, &stderr, name);
+    }
+}
+
+/// A `git check-attr` that fails says why in the note, whatever the git:
+/// not that git is too old.
+#[test]
+fn a_check_attr_that_fails_gives_gits_reason() {
+    let s = Sandbox::new();
+    let repo = s.repo("r", &FILES);
+    s.write(
+        &repo,
+        &[
+            ("run.bat", "echo a\r\nexit\n"),
+            (".gitattributes", "*.bat eol=crlf\n"),
+        ],
+    );
+    s.commit(&repo, "attributes");
+    s.write(&repo, &[("run.bat", "echo a\nexit\n")]);
+    s.git(&repo, &["add", "run.bat"]);
+    s.commit(&repo, "lf");
+    let path = std::env::var_os("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("git on PATH");
+    let bin = s.path("shim");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = check-attr ]; then\n    \
+         echo 'fatal: unable to read tree (simulated)' >&2\n    exit 128\n  fi\ndone\n\
+         exec {} \"$@\"\n",
+        real.display()
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    let mut mode = std::fs::metadata(bin.join("git")).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+    std::fs::set_permissions(bin.join("git"), mode).unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+    let index = s.path("idx");
+    let out = s
+        .fmgrep(&repo)
+        .env("PATH", path.unwrap())
+        .args(["index", "--store-docs", ".", "--output"])
+        .arg(&index)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let why = note(&stderr);
+    assert!(
+        why.contains("fatal: unable to read tree (simulated)") && !why.contains("needs git 2.40"),
+        "{why}"
+    );
+    unrecorded(&index, &stderr, "shim");
+}
+
 /// An ignore rule that a checkout of the commit would not have: an
 /// untracked ignore file in the tree, or a pattern above it (in an
 /// `.ignore` or `.rgignore`, not a `.gitignore`), in the global excludes

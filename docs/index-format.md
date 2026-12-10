@@ -700,9 +700,15 @@ replace refs and no fetch) and records HEAD only when all of these hold:
    on checkout (line endings, a filter) differs here, though git status
    shows no change, except a file with `eol=crlf` (and `text`, or `text=auto`
    where git converts the blob) from a `.gitattributes` file of HEAD alone,
-   no other converting attribute, and no pattern in `info/attributes`: it
-   equals its blob with each LF that no CR precedes turned into CRLF. That
-   costs one `git check-attr --source HEAD` (git 2.40) per such repository.
+   no other converting attribute, and none in `info/attributes`: it
+   equals its blob with each LF that no CR precedes turned into CRLF; a
+   file left with LF where HEAD's attributes make git write CRLF
+   (`eol=crlf` unless `-text`, or `-crlf` with no `text` value; committed,
+   never checked out again) is not the file of a clone, and records no commit. That
+   costs one `git check-attr --source HEAD` (git 2.40) per such repository:
+   with an older git, or an attribute in `info/attributes` that can convert a
+   file (not `diff=cpp`; a macro of HEAD's `.gitattributes` can), a repository whose
+   attributes say `eol=crlf` records no commit.
 
 The build then prints `note: the index holds commit <id>`; otherwise
 `note: the index records no served commit (<why>)`, and the manifest has
