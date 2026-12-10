@@ -56,6 +56,8 @@
 
 - A search that asks watchman reads no path of the manifest when it reports nothing, and reads only the paths it touches when it reports some; 0.2.0 checked every path first. When it reports nothing, only the ignore files outside the tree, in the root and the racy ones are statted (see [docs/index-format.md](docs/index-format.md#ignoresstamps)), where 0.2.0 statted every ignore file in `ignores.stamps`. Those two files are now tables that a search maps and reads one row at a time, with a `fstatat` of each name on Unix; a damaged row fails the search that reads it, with exit 2 and an error that names the file and says to re-run `fmgrep index`, as a damaged `manifest.bin` does; 0.2.0 refused the whole file at its open, with exit 2, when a path of it was not UTF-8, whatever the search needed. After `fmgrep index`, restart a running `fmgrep serve`: it keeps the old files mapped, and every query that reads the damaged row fails until then. An ignore file edited in the tree stays in the saved baseline until it is put back. The check that the manifest lists its files in order is gone.
 
+- `fmgrep serve` answers up to 16 connections at once, each in the order of its requests, and closes a connection that is idle for 5 minutes. 0.2.0 answered one connection at a time until EOF: a client that kept its connection open, or stalled between its status and its query, delayed every other client.
+
 ### Fixed
 
 - `fmgrep index` of a tree of only empty files indexes it; it panicked (exit 101). A search of it finds nothing, exit 1.

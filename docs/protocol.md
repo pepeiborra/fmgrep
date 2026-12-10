@@ -17,9 +17,9 @@ response line each, after any [frames](#streamed-output).
 - `--listen ADDR` (default `127.0.0.1:0`): TCP. The bound address is the
   only line on stdout, printed once the index is loaded and the tree
   checked, so it doubles as the readiness signal. `fmgrep serve` answers
-  one connection at a time, each until EOF, until a `shutdown`. A client
-  that reads its answer slowly, or keeps its connection open, delays the
-  other clients.
+  up to 16 connections at once, each in the order of its requests until
+  EOF, until a `shutdown`; a 17th waits to be accepted. A connection that
+  sends no request, or takes none of its answer, for 5 minutes is closed.
 - `--log-queries`: one JSON line on stderr per request answered; see
   [tuning.md](tuning.md#logging-queries).
 - `--stdio`: requests on stdin, responses on stdout, ending at EOF.
@@ -149,8 +149,7 @@ comes once for each, in PATH order. Banners, headings and `--`
 separators are not in the frames: the client adds them. A file's frame
 holds all that the file prints, however long. The result is
 `{"report"}`. A search that fails after output started sends the frames
-so far, then the error. `counts` ignores `stream`. Connections are still
-served one at a time.
+so far, then the error. `counts` ignores `stream`.
 
 A client with no files of its own to put between the server's has no use
 for the events, and decoding one frame per file costs it CPU. With
@@ -452,8 +451,10 @@ Known limits of this first version:
   attributes files, a setting added to a system file that held none at
   the baseline is not seen until another stamped input moves. Nor is
   another `git` on `PATH`, whose built-in system files may be others.
-- fmgrep serve answers one connection at a time. A client that reads its
-  answer slowly delays the other clients.
+- fmgrep serve answers 16 connections at once. A 17th waits until one
+  closes, and a client that takes more than 5 minutes between two requests
+  is closed: its next request fails with "connection closed without a
+  response".
 
 `FMGREP_SERVER=ADDR` stands for `--server ADDR` in a search that has
 neither `--server` nor `--index` and finds no `.fmgrep` by walking up from

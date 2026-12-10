@@ -95,17 +95,29 @@ impl MatchSink for Tallied<'_> {
 pub struct Counted<'a> {
     pub out: &'a mut dyn Write,
     pub bytes: u64,
+    /// The first error of a write or flush: the answer is cut, and what
+    /// follows would be written into the cut frame.
+    pub failed: Option<std::io::Error>,
 }
 
 impl Write for Counted<'_> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        let n = self.out.write(b)?;
+        let n = self.out.write(b).inspect_err(|e| self.note(e))?;
         self.bytes += n as u64;
         Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.out.flush()
+        self.out.flush().inspect_err(|e| self.note(e))
+    }
+}
+
+impl Counted<'_> {
+    fn note(&mut self, e: &std::io::Error) {
+        // `write_all` retries an interrupted write by itself.
+        if self.failed.is_none() && e.kind() != std::io::ErrorKind::Interrupted {
+            self.failed = Some(std::io::Error::new(e.kind(), e.to_string()));
+        }
     }
 }
 
