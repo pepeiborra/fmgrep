@@ -444,13 +444,7 @@ pub fn converts(
         }
     }
     let crlf_native = crlf_native(&get)?;
-    // The files with one of these attributes. `core.eol` converts only a
-    // file with `text`, and `eol` sets `text`.
-    let hit = |v: &Values| {
-        v.ident == Value::Set
-            || v.eol.is("crlf")
-            || (crlf_native && (v.text == Value::Set || v.text.is("auto")))
-    };
+    let hit = |v: &Values| v.ident == Value::Set || crlf_attribute(v, crlf_native).is_some();
     let found = match unfixed(
         &repo,
         listed,
@@ -472,7 +466,7 @@ pub fn converts(
     match found {
         Some(path) => converts(format!(
             "the attribute {} applies to {path}",
-            attribute(&full, &path)
+            attribute(&full, &path, crlf_native)
         )),
         None => Ok(()),
     }
@@ -490,6 +484,37 @@ fn crlf_native(get: &dyn Fn(&str) -> Result<String, String>) -> Result<bool, Str
         "crlf" => true,
         v => cfg!(windows) && v != "lf",
     })
+}
+
+/// Whether git treats a file as binary: `-text`, or `-crlf` where `text` has
+/// no recognized value. It reads no `eol` for it.
+fn binary(v: &Values) -> bool {
+    let text_known =
+        matches!(v.text, Value::Set | Value::Unset) || v.text.is("auto") || v.text.is("input");
+    v.text == Value::Unset || (!text_known && v.crlf == Value::Unset)
+}
+
+/// An explicit `eol` overrides the configured default. Without it, Git
+/// uses the legacy `crlf` when `text` has no recognized value, and
+/// checks out explicitly enabled or auto-detected text with the default.
+fn crlf_attribute(v: &Values, crlf_native: bool) -> Option<(&'static str, &Value)> {
+    if binary(v) {
+        return None;
+    }
+    if v.eol.is("crlf") {
+        return Some(("eol", &v.eol));
+    }
+    if !crlf_native || v.eol.is("lf") {
+        return None;
+    }
+    match &v.text {
+        Value::Set => Some(("text", &v.text)),
+        Value::Unset => None,
+        text if text.is("auto") => Some(("text", text)),
+        text if text.is("input") => None,
+        _ if v.crlf == Value::Set || v.crlf.is("auto") => Some(("crlf", &v.crlf)),
+        _ => None,
+    }
 }
 
 /// The first of the tracked files `full` (the attributes of those that have
@@ -520,7 +545,6 @@ fn unfixed(
     if from_tree {
         // Git reads the attributes of a tree, not of the work tree: it says
         // which tracked file that tree converts.
-        let crlf_native = crlf_native(get)?;
         let names = vcs::filter_names(listed);
         let args = [
             "check-attr",
@@ -533,25 +557,37 @@ fn unfixed(
             "filter",
             "working-tree-encoding",
         ];
-        let got = vcs::git_with_input(top, &args, &[], &tracked_list(repo)?);
-        let all: Vec<_> = got.iter().flat_map(|o| vcs::records(o)).collect();
-        let hit = all
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .find(|[_, attr, val]| match *attr {
-                b"ident" => *val == b"set",
-                b"eol" => *val == b"crlf",
-                b"text" => crlf_native && matches!(*val, b"set" | b"auto"),
-                b"filter" => names.iter().any(|n| n.as_bytes() == *val),
-                b"crlf" | b"working-tree-encoding" => !matches!(*val, b"unspecified" | b"unset"),
-                _ => false,
-            });
-        if got.is_err() || hit.is_some() {
-            let path = hit.map_or(".gitattributes".into(), |[p, _, _]| {
-                String::from_utf8_lossy(p)
-            });
-            return Ok(Some(path.into_owned()));
+        let Ok(got) = vcs::git_with_input(top, &args, &[], &tracked_list(repo)?) else {
+            return Ok(Some(".gitattributes".into()));
+        };
+        let all: Vec<_> = vcs::records(&got).collect();
+        let (files, rest) = all.as_chunks::<18>();
+        if !rest.is_empty() {
+            return Ok(Some(".gitattributes".into()));
+        }
+        for fields in files {
+            let raw = |i: usize| fields[3 * i + 2];
+            let value = |i| match raw(i) {
+                b"set" => Value::Set,
+                // Git prints both `-text` and `text=unset` as `unset`.
+                // Keep the legacy fallback possible because the latter
+                // is an unrecognized text value.
+                b"unset" | b"unspecified" => Value::Unspecified,
+                v => Value::Text(String::from_utf8_lossy(v).into_owned()),
+            };
+            let v = Values {
+                text: value(0),
+                eol: value(1),
+                crlf: value(2),
+                ident: value(3),
+                ..Values::default()
+            };
+            if hit(&v)
+                || names.iter().any(|n| n.as_bytes() == raw(4))
+                || !matches!(raw(5), b"unspecified" | b"unset")
+            {
+                return Ok(Some(String::from_utf8_lossy(fields[0]).into_owned()));
+            }
         }
     }
     let has_info = crate::served::has_pattern(&repo.path("info/attributes"));
@@ -603,7 +639,7 @@ fn unfixed(
     let mut a: Vec<&str> = hits.iter().map(|(p, _)| p.as_str()).collect();
     let mut b: Vec<&str> = off
         .iter()
-        .filter(|(_, v)| v.eol.is("crlf"))
+        .filter(|(_, v)| v.eol.is("crlf") && !binary(v))
         .map(|(p, _)| p.as_str())
         .collect();
     a.sort_unstable();
@@ -640,14 +676,26 @@ fn same_answers(hits: &[&(String, Values)], own: &[(String, Values)]) -> bool {
 
 /// The first attribute by which git converts the tracked file `path`, as
 /// an attributes file writes it: `ident`, `text=auto`.
-fn attribute(full: &[(String, Values)], path: &str) -> String {
-    let names = ["text", "eol", "ident", "working-tree-encoding"];
+fn attribute(full: &[(String, Values)], path: &str, crlf_native: bool) -> String {
+    let names = ["text", "eol", "crlf", "ident", "working-tree-encoding"];
     let v = full.iter().find(|(p, _)| p == path).map(|(_, v)| v);
-    let values = v.map(|v| [&v.text, &v.eol, &v.ident, &v.encoding]);
-    for (name, value) in names.iter().zip(values.into_iter().flatten()) {
+    let values = v.map(|v| [&v.text, &v.eol, &v.crlf, &v.ident, &v.encoding]);
+    let active = v.and_then(|v| {
+        if v.ident == Value::Set {
+            return Some(("ident", &v.ident));
+        }
+        crlf_attribute(v, crlf_native).or(match v.encoding {
+            Value::Set | Value::Text(_) => Some(("working-tree-encoding", &v.encoding)),
+            _ => None,
+        })
+    });
+    for (name, value) in active
+        .into_iter()
+        .chain(names.into_iter().zip(values.into_iter().flatten()))
+    {
         match value {
             Value::Unspecified | Value::Unset => {}
-            Value::Set => return (*name).to_owned(),
+            Value::Set => return name.to_owned(),
             Value::Text(t) => return format!("{name}={t}"),
         }
     }
