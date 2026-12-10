@@ -774,7 +774,7 @@ type Unsound = (Change, &'static str);
 fn each_unsound_checkout_gets_the_servers_answer_and_the_reason() {
     let r = Remote::new(&FILES);
     let served = "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n";
-    let cases: [Unsound; 10] = [
+    let cases: [Unsound; 12] = [
         (
             |r, c| {
                 r.s.git(c, &["update-index", "--assume-unchanged", "z.c"]);
@@ -804,6 +804,22 @@ fn each_unsound_checkout_gets_the_servers_answer_and_the_reason() {
             "git converts files (the attribute eol=crlf applies to .hidden.c)",
         ),
         (
+            // The legacy `crlf` is `text`: a clean clone holds CRLF here.
+            |r, c| {
+                r.s.git(c, &["config", "core.eol", "crlf"]);
+                r.s.write(c, &[(".git/info/attributes", "*.c crlf\n")]);
+            },
+            "git converts files (the attribute crlf applies to .hidden.c)",
+        ),
+        (
+            // `crlf=auto` is `text=auto`.
+            |r, c| {
+                r.s.git(c, &["config", "core.eol", "crlf"]);
+                r.s.write(c, &[(".git/info/attributes", "*.c crlf=auto\n")]);
+            },
+            "git converts files (the attribute crlf=auto applies to .hidden.c)",
+        ),
+        (
             |r, _| {
                 r.s.write(&r.s.path("config"), &[("git/attributes", "*.h eol=crlf\n")])
             },
@@ -812,7 +828,7 @@ fn each_unsound_checkout_gets_the_servers_answer_and_the_reason() {
         (
             |r, c| {
                 let file = r.s.path("attributes");
-                r.s.write(&file, &[("x", "*.h working-tree-encoding=UTF-16\n")]);
+                r.s.write(&file, &[("x", "*.h text working-tree-encoding=UTF-16\n")]);
                 let path = file.join("x").display().to_string();
                 r.s.git(c, &["config", "core.attributesFile", &path]);
             },
@@ -845,6 +861,7 @@ fn each_unsound_checkout_gets_the_servers_answer_and_the_reason() {
         for args in [
             &["config", "--unset", "core.sparseCheckout"][..],
             &["config", "--unset", "core.autocrlf"],
+            &["config", "--unset", "core.eol"],
             &["config", "--unset", "core.attributesFile"],
             &["config", "--remove-section", "filter.up"],
             &[
@@ -973,7 +990,7 @@ fn files_that_the_commit_converts_to_crlf_are_compared() {
         assert_eq!(stderr(&out), crate::remote::ignored(&why));
         assert_eq!(stdout(&out), "run.bat:2\n");
     };
-    let none = "text or eol or ident or working-tree-encoding";
+    let none = "text or eol or crlf or ident or working-tree-encoding";
     r.s.write(&r.s.path("config"), &[("git/attributes", "*.bat -text\n")]);
     lf("run.bat", "eol=crlf");
     std::fs::remove_file(r.s.path("config/git/attributes")).unwrap();
@@ -1002,6 +1019,80 @@ fn a_text_attribute_that_changes_nothing_is_compared() {
     r.s.write(&r.client, &[("a.c", "none\n"), ("b.c", "printk b\n")]);
     r.same("", &["printk"]);
     r.same("", &["-l", "printk"]);
+}
+
+#[test]
+fn line_ending_attributes_follow_git_precedence() {
+    // The last column: `attr.tree` reads `-text` as `text` unspecified, so
+    // it refuses these where git writes the blob.
+    let cases = [
+        ("text eol=lf", None, true),
+        ("text=auto eol=lf", None, true),
+        ("crlf eol=lf", None, true),
+        ("text=input crlf", None, true),
+        ("crlf=input", None, true),
+        ("text=other crlf", Some("crlf"), true),
+        ("text=other crlf=auto", Some("crlf=auto"), true),
+        ("-text crlf", None, false),
+        ("-text eol=crlf", None, false),
+        ("-crlf eol=crlf", None, false),
+    ];
+    for (attributes, converter, tree) in cases {
+        let attributes = format!("a.txt {attributes}\n");
+        let r = Remote::new(&[
+            (".gitattributes", &attributes),
+            ("a.txt", "printk a\n"),
+            ("b.txt", "other\n"),
+        ]);
+        let c = &r.client;
+        r.s.git(c, &["config", "core.eol", "crlf"]);
+        std::fs::remove_file(c.join("a.txt")).unwrap();
+        r.s.git(c, &["checkout", "--", "a.txt"]);
+        let bytes = if converter.is_some() {
+            &b"printk a\r\n"[..]
+        } else {
+            &b"printk a\n"[..]
+        };
+        assert_eq!(
+            std::fs::read(c.join("a.txt")).unwrap(),
+            bytes,
+            "{attributes}"
+        );
+        assert_eq!(r.s.git(c, &["status", "--porcelain"]), "", "{attributes}");
+        r.s.write(c, &[("b.txt", "printk b\n")]);
+        let args = ["-l", "printk"];
+        // The second run has a global attributes file, which makes the
+        // comparison of the answers with and without it count `eol=crlf`.
+        for (global, from_tree) in [(false, false), (true, false), (false, true)] {
+            if from_tree && !tree {
+                continue;
+            }
+            if global {
+                let file = r.s.path("global-attributes");
+                r.s.write(&file, &[("x", "*.png binary\n")]);
+                let path = file.join("x").display().to_string();
+                r.s.git(c, &["config", "core.attributesFile", &path]);
+            }
+            if from_tree {
+                r.s.git(c, &["config", "--unset", "core.attributesFile"]);
+                r.s.git(c, &["config", "attr.tree", "HEAD"]);
+            }
+            let out = r.search(c, &args);
+            let (warnings, expected) = match converter {
+                Some(attr) => (
+                    crate::remote::ignored(&format!(
+                        "git converts files (the attribute {attr} applies to a.txt)"
+                    )),
+                    "a.txt\n",
+                ),
+                None => (String::new(), "a.txt\nb.txt\n"),
+            };
+            let on = format!("{attributes} global={global} tree={from_tree}");
+            assert_eq!(r.warnings(&out), warnings, "{on}");
+            assert_eq!(stdout(&out), expected, "{on}");
+            assert!(out.status.success());
+        }
+    }
 }
 
 /// A checkout inside another directory or repository: rg and git stop at
@@ -1115,11 +1206,12 @@ fn a_clean_only_filter_ignores_local_changes() {
 #[test]
 fn an_attribute_of_the_tree_that_converts_ignores_local_changes() {
     let files = [
-        (".gitattributes", "*.c ident\n"),
+        (".gitattributes", "*.c text ident\n"),
         ("a.c", "printk a $Id$\n"),
         ("e.c", "printk e\n"),
     ];
     let r = Remote::new(&files);
+    r.s.git(&r.client, &["config", "core.autocrlf", "input"]);
     assert!(stdout(&r.oracle("", &["-l", "Id:"])).contains("a.c"));
     let out = r.search(&r.client, &["-l", "Id:"]);
     let why = "git converts files (the attribute ident applies to a.c)";
