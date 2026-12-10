@@ -171,6 +171,11 @@ positional is always the PATTERN, so `fmgrep -- -` searches for a hyphen.
   query, not of the process. Under `-c`, `--count-matches` and `-l`
   it counts every match, as rg does, and prints 0 bytes. With `--json` it
   prints nothing more.
+- Each warning and note is written to stderr with one write call, as one
+  line (more where a path holds a newline): it is never on stdout, and
+  never inside a line of output. Those known before the search print
+  before any output. With `2>&1`, later ones fall between output lines,
+  in no set order, as rg's do.
 - In colour, the matches of a file's first 1,000 matched lines are
   coloured, as rg colours them. Past those, lines print with their path
   and line number in colour, and their matches plain. `-o` colours every
