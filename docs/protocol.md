@@ -268,6 +268,12 @@ Counting semantics:
 | -32000 | the search failed | `` error: invalid regex pattern "(": regex parse error: ... `` |
 | -32001 | `format` or `commit` is not this server's | `this server serves commit 81b12d8... of index format 10` |
 
+A request that repeats `jsonrpc`, `id`, `method`, or `params` is refused
+(-32600). A `query` that repeats a parameter is refused (-32602). The
+server ignores unknown envelope fields and unused params. An
+`invalid params` message for params that do not fit ends with
+` at line L column C`.
+
 The `id` is echoed, or null when the request has none that can be read.
 Serving continues after any error.
 

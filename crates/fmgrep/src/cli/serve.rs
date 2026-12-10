@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 mod log;
 
@@ -175,6 +176,8 @@ struct Served<'m> {
     files: Checked<'m>,
     index_dir: &'m Path,
     root: PathBuf,
+    /// The `status` reply, encoded once at start.
+    status: Box<RawValue>,
     /// Whether each connection logs its requests.
     log: bool,
 }
@@ -290,20 +293,6 @@ impl Served<'_> {
             message,
         })
     }
-
-    fn status(&self) -> ServeStatus {
-        ServeStatus {
-            format: Some(self.manifest.format),
-            store_docs: self.manifest.store_docs,
-            files: self.manifest.num_docs,
-            num_bytes: self.manifest.num_bytes,
-            index_size_bytes: self.manifest.index_size_bytes,
-            load_us: self.docs.load_wall.as_micros() as u64,
-            root: self.root.display().to_string(),
-            commit: self.manifest.commit.clone(),
-            why_no_commit: self.manifest.why_no_commit.clone(),
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -346,6 +335,47 @@ fn failure(id: &Value, code: i64, message: String) -> String {
     .unwrap_or_default()
 }
 
+/// A request line, read without a tree of its params.
+#[derive(Deserialize)]
+struct Request<'a> {
+    #[serde(default)]
+    id: Value,
+    #[serde(default)]
+    jsonrpc: Value,
+    #[serde(default)]
+    method: Value,
+    #[serde(borrow, default)]
+    params: Option<&'a RawValue>,
+}
+
+/// Whether a request's params name `terms`.
+#[derive(Deserialize)]
+struct Terms {
+    terms: Option<serde::de::IgnoredAny>,
+}
+
+/// `line` as a request, or the response that refuses it.
+fn request(line: &str) -> Result<Request<'_>, String> {
+    let null = Value::Null;
+    let parse_error = |e| failure(&null, PARSE_ERROR, format!("parse error: {e}"));
+    let start = line.trim_start();
+    let what = if start.starts_with('{') {
+        match serde_json::from_str(line) {
+            Ok(req) => return Ok(req),
+            Err(e) if e.is_data() => format!("invalid request: {e}"),
+            Err(e) => return Err(parse_error(e)),
+        }
+    } else if start.starts_with('[') {
+        "batch requests are not supported".to_owned()
+    } else {
+        "request is not an object".to_owned()
+    };
+    // A data error, such as a duplicate field, can stop struct decoding
+    // before the malformed JSON later on the line.
+    serde_json::from_str::<serde::de::IgnoredAny>(line).map_err(parse_error)?;
+    Err(failure(&null, INVALID_REQUEST, what))
+}
+
 /// One request line to its response line, after any frames on `out`, and
 /// whether it asked to shut down.
 fn respond(
@@ -354,41 +384,30 @@ fn respond(
     line: &str,
     out: &mut dyn Write,
 ) -> (String, bool) {
-    let null = Value::Null;
-    let req: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => {
+    let req = match request(line) {
+        Ok(req) => req,
+        Err(refused) => return (refused, false),
+    };
+    if let Some(t) = tally.as_mut() {
+        t.set_request(req.method.as_str(), req.params);
+    }
+    let id = match &req.id {
+        id if id.is_string() || id.is_number() => id,
+        _ => {
+            let msg = "id must be a string or number (notifications are not supported)";
             return (
-                failure(&null, PARSE_ERROR, format!("parse error: {e}")),
+                failure(&Value::Null, INVALID_REQUEST, msg.to_owned()),
                 false,
             );
         }
     };
-    let Some(obj) = req.as_object() else {
-        let what = if req.is_array() {
-            "batch requests are not supported"
-        } else {
-            "request is not an object"
-        };
-        return (failure(&null, INVALID_REQUEST, what.to_owned()), false);
-    };
-    if let Some(t) = tally.as_mut() {
-        t.set_request(obj);
-    }
-    let id = match obj.get("id") {
-        Some(id) if id.is_string() || id.is_number() => id,
-        _ => {
-            let msg = "id must be a string or number (notifications are not supported)";
-            return (failure(&null, INVALID_REQUEST, msg.to_owned()), false);
-        }
-    };
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+    if req.jsonrpc.as_str() != Some("2.0") {
         return (
             failure(id, INVALID_REQUEST, "jsonrpc must be \"2.0\"".to_owned()),
             false,
         );
     }
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+    let Some(method) = req.method.as_str() else {
         return (
             failure(id, INVALID_REQUEST, "method must be a string".to_owned()),
             false,
@@ -401,9 +420,8 @@ fn respond(
             unreachable!()
         }
         "query" => {
-            let params = obj.get("params").cloned().unwrap_or(Value::Null);
-            let has_terms = params.get("terms").is_some();
-            let mut p = match serde_json::from_value::<QueryParams>(params) {
+            let params = req.params.map_or("null", RawValue::get);
+            let mut p = match serde_json::from_str::<QueryParams>(params) {
                 Ok(p) => p,
                 Err(e) => {
                     return (
@@ -424,7 +442,13 @@ fn respond(
                     "skip lists {} files; the limit is {MAX_SKIP}",
                     p.skip.len()
                 )),
-                None if !has_terms => Some("missing field `terms`".to_owned()),
+                None if params.starts_with('[')
+                    || (p.terms.is_empty()
+                        && serde_json::from_str::<Terms>(params)
+                            .is_ok_and(|t| t.terms.is_none())) =>
+                {
+                    Some("missing field `terms`".to_owned())
+                }
                 None => None,
                 Some(_) if !p.terms.is_empty() => Some(TERMS_REFUSAL.to_owned()),
                 Some(_) if p.regex => Some(REGEX_REFUSAL.to_owned()),
@@ -441,7 +465,7 @@ fn respond(
                 Err(e) => (failure(id, e.code, e.message), false),
             }
         }
-        "status" => (success(id, session.status()), false),
+        "status" => (success(id, &*session.status), false),
         "shutdown" => (
             success(id, serde_json::json!({ "status": "shutting down" })),
             true,
@@ -693,6 +717,19 @@ fn hold<'m>(req: &ServeRequest<'m>) -> Result<Served<'m>, String> {
     docs.measure_band(req.manifest, &mut sampled);
     super::print_diagnostics(sampled);
     docs.measure_locate(&index);
+    let status = ServeStatus {
+        format: Some(req.manifest.format),
+        store_docs: req.manifest.store_docs,
+        files: req.manifest.num_docs,
+        num_bytes: req.manifest.num_bytes,
+        index_size_bytes: req.manifest.index_size_bytes,
+        load_us: docs.load_wall.as_micros() as u64,
+        root: root.display().to_string(),
+        commit: req.manifest.commit.clone(),
+        why_no_commit: req.manifest.why_no_commit.clone(),
+    };
+    let status = serde_json::value::to_raw_value(&status)
+        .map_err(|e| format!("error: failed to encode the status reply: {e}"))?;
     Ok(Served {
         index,
         docs,
@@ -700,6 +737,7 @@ fn hold<'m>(req: &ServeRequest<'m>) -> Result<Served<'m>, String> {
         files,
         index_dir: req.index_dir,
         root,
+        status,
         log: req.log,
     })
 }
