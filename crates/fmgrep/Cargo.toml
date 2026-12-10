@@ -33,5 +33,6 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 [dev-dependencies]
 fmgrep-index = { path = "../fmgrep-index", version = "0.2.0", features = ["test-support"] }
 fmgrep-watchman = { path = "../fmgrep-watchman", version = "0.2.0", features = ["fake"] }
+libc = "0.2"
 tempfile = "3"
 rayon = "1"

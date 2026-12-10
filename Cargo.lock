@@ -361,6 +361,7 @@ dependencies = [
  "fmgrep-watchman",
  "grep-printer",
  "ignore",
+ "libc",
  "memchr",
  "rayon",
  "regex",
