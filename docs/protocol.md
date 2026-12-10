@@ -406,7 +406,8 @@ alone; use --ignore-local-changes to avoid this warning`. That is the
 case for assume-unchanged or skip-worktree entries, a sparse checkout, a
 filter, line-ending, `ident` or encoding conversion that applies to a
 tracked file (not one that the commit's own `.gitattributes` fixes as
-`eol=crlf`, nor `text` where it changes nothing), a submodule, an `.ignore`
+`eol=crlf`, nor `text` where it changes nothing; where a `.gitattributes` of the
+checkout differs from the commit's, the commit's attributes count), a submodule, an `.ignore`
 or `.rgignore` file above the checkout with a pattern that can match a file of it, and more
 than 10,000 differing paths or files to search (as when a changed ignore
 file governs a large directory). It is also the case for a checkout

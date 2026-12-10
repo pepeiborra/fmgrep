@@ -444,30 +444,25 @@ pub fn converts(
         }
     }
     let crlf_native = crlf_native(&get)?;
-    let hit = |v: &Values| v.ident == Value::Set || crlf_attribute(v, crlf_native).is_some();
     let found = match unfixed(
         &repo,
         listed,
         &full,
-        &hit,
+        crlf_native,
         attrs_differ,
         has_attrs,
         commit,
         &get,
     )? {
-        Some(path) => Some(path),
+        Some(found) => Some(found),
         // Any value of `working-tree-encoding`: every file but those where
         // it is unspecified.
-        None => full
-            .iter()
+        None => (full.iter())
             .find(|(_, v)| v.encoding != Value::Unspecified)
-            .map(|(path, _)| path.clone()),
+            .map(|(path, _)| (path.clone(), attribute(&full, path, crlf_native))),
     };
     match found {
-        Some(path) => converts(format!(
-            "the attribute {} applies to {path}",
-            attribute(&full, &path, crlf_native)
-        )),
+        Some((path, attr)) => converts(format!("the attribute {attr} applies to {path}")),
         None => Ok(()),
     }
 }
@@ -517,6 +512,90 @@ fn crlf_attribute(v: &Values, crlf_native: bool) -> Option<(&'static str, &Value
     }
 }
 
+/// The attribute by which git converts a file of attributes `v` on
+/// checkout, as an attributes file writes it (`ident`, `filter=up`,
+/// `eol=crlf`): `ident`, a filter whose driver `filters` configures, an
+/// encoding, or the line ending of [`crlf_attribute`]. None: the file is
+/// checked out as its blob.
+fn conversion(v: &Values, crlf_native: bool, filters: &[String]) -> Option<String> {
+    let (name, value) = if v.ident == Value::Set {
+        ("ident", &v.ident)
+    } else if filters.iter().any(|f| v.filter.is(f)) {
+        ("filter", &v.filter)
+    } else if let Some(line_ending) = crlf_attribute(v, crlf_native) {
+        line_ending
+    } else if !matches!(v.encoding, Value::Unspecified | Value::Unset) {
+        ("working-tree-encoding", &v.encoding)
+    } else {
+        return None;
+    };
+    Some(match value {
+        Value::Text(t) => format!("{name}={t}"),
+        _ => name.to_owned(),
+    })
+}
+
+/// What `git check-attr` says of each tracked file, for the attributes of
+/// [`Values`]: as git reads them here, or with `source` from that tree's
+/// `.gitattributes` files and `info/attributes` alone. None when git
+/// cannot say (`--source` needs git 2.40).
+fn check_attr(
+    repo: &vcs::Repo,
+    source: Option<&str>,
+) -> Result<Option<Vec<(String, Values)>>, String> {
+    let mut args = vec!["-c", "core.attributesFile=/dev/null", "check-attr"];
+    let env = [("GIT_ATTR_NOSYSTEM", "1")];
+    let env = match source {
+        Some(source) => {
+            args.extend(["--source", source]);
+            &env[..]
+        }
+        None => {
+            args.drain(..2);
+            &[]
+        }
+    };
+    args.extend(["-z", "--stdin", "text", "eol", "crlf", "ident", "filter"]);
+    args.push("working-tree-encoding");
+    let paths = tracked_list(repo)?;
+    let Ok(got) = vcs::git_with_input(repo.top(), &args, env, &paths) else {
+        return Ok(None);
+    };
+    // Unlike Git's path lists, check-attr can have empty fields (`eol=`).
+    let Some(all): Option<Vec<_>> = got
+        .split_inclusive(|&byte| byte == 0)
+        .map(|field| field.strip_suffix(b"\0"))
+        .collect()
+    else {
+        return Ok(None);
+    };
+    let (files, rest) = all.as_chunks::<18>();
+    if !rest.is_empty() || files.len() != vcs::records(&paths).count() {
+        return Ok(None);
+    }
+    let value = |raw: &[u8]| match raw {
+        b"set" => Value::Set,
+        // Git prints both `-text` and `text=unset` as `unset`. Keep the
+        // legacy fallback possible because the latter is an unrecognized
+        // text value.
+        b"unset" | b"unspecified" => Value::Unspecified,
+        v => Value::Text(String::from_utf8_lossy(v).into_owned()),
+    };
+    let values = |f: &[&[u8]; 18]| Values {
+        text: value(f[2]),
+        eol: value(f[5]),
+        crlf: value(f[8]),
+        ident: value(f[11]),
+        filter: value(f[14]),
+        encoding: value(f[17]),
+    };
+    Ok(Some(
+        (files.iter())
+            .map(|f| (String::from_utf8_lossy(f[0]).into_owned(), values(f)))
+            .collect(),
+    ))
+}
+
 /// The first of the tracked files `full` (the attributes of those that have
 /// any) that `hit` (those with `ident`, `eol=crlf`, or `text` where the
 /// platform converts) whose conversion is not one that the commit alone
@@ -533,83 +612,44 @@ fn unfixed(
     repo: &vcs::Repo,
     listed: &[u8],
     full: &[(String, Values)],
-    hit: &dyn Fn(&Values) -> bool,
+    crlf_native: bool,
     attrs_differ: bool,
     has_attrs: bool,
     commit: &str,
     get: &dyn Fn(&str) -> Result<String, String>,
-) -> Result<Option<String>, String> {
-    let top = repo.top();
+) -> Result<Option<(String, String)>, String> {
     let from_tree = std::env::var_os("GIT_ATTR_SOURCE").is_some() || get("attr.tree")? != "false";
     let moved = attrs_differ || from_tree;
+    let filters = &vcs::filter_names(listed);
+    let dot = || Some((".gitattributes".to_owned(), attribute(&[], "", crlf_native)));
+    // The first tracked file that `all` converts, and how.
+    let first = |all: &[(String, Values)]| {
+        (all.iter()).find_map(|(p, v)| Some((p.clone(), conversion(v, crlf_native, filters)?)))
+    };
     if from_tree {
         // Git reads the attributes of a tree, not of the work tree: it says
         // which tracked file that tree converts.
-        let names = vcs::filter_names(listed);
-        let args = [
-            "check-attr",
-            "-z",
-            "--stdin",
-            "text",
-            "eol",
-            "crlf",
-            "ident",
-            "filter",
-            "working-tree-encoding",
-        ];
-        let Ok(got) = vcs::git_with_input(top, &args, &[], &tracked_list(repo)?) else {
-            return Ok(Some(".gitattributes".into()));
-        };
-        let all: Vec<_> = vcs::records(&got).collect();
-        let (files, rest) = all.as_chunks::<18>();
-        if !rest.is_empty() {
-            return Ok(Some(".gitattributes".into()));
-        }
-        for fields in files {
-            let raw = |i: usize| fields[3 * i + 2];
-            let value = |i| match raw(i) {
-                b"set" => Value::Set,
-                // Git prints both `-text` and `text=unset` as `unset`.
-                // Keep the legacy fallback possible because the latter
-                // is an unrecognized text value.
-                b"unset" | b"unspecified" => Value::Unspecified,
-                v => Value::Text(String::from_utf8_lossy(v).into_owned()),
-            };
-            let v = Values {
-                text: value(0),
-                eol: value(1),
-                crlf: value(2),
-                ident: value(3),
-                ..Values::default()
-            };
-            if hit(&v)
-                || names.iter().any(|n| n.as_bytes() == raw(4))
-                || !matches!(raw(5), b"unspecified" | b"unset")
-            {
-                return Ok(Some(String::from_utf8_lossy(fields[0]).into_owned()));
-            }
+        match check_attr(repo, None)? {
+            Some(all) if first(&all).is_none() => {}
+            Some(all) => return Ok(first(&all)),
+            None => return Ok(dot()),
         }
     }
     let has_info = crate::served::has_pattern(&repo.path("info/attributes"));
+    let hit = |v: &Values| v.ident == Value::Set || crlf_attribute(v, crlf_native).is_some();
+    let named = |path: &str| Some((path.to_owned(), attribute(full, path, crlf_native)));
     let hits: Vec<&(String, Values)> = full.iter().filter(|(_, v)| hit(v)).collect();
     if hits.is_empty() {
         if moved {
             if has_info {
-                return Ok(Some(".gitattributes".into()));
+                return Ok(dot());
             }
-            let files = tracked_list(repo)?;
-            let off = ["-c", "core.attributesFile=/dev/null"];
-            let env = [("GIT_ATTR_NOSYSTEM", "1")];
-            let args = [
-                &off[..],
-                &["check-attr", "--source", commit, "-z", "--stdin", "eol"],
-            ]
-            .concat();
-            let got = vcs::git_with_input(top, &args, &env, &files);
-            let at: Vec<_> = got.iter().flat_map(|o| vcs::records(o)).collect();
-            let crlf = at.chunks(3).find(|c| c[2] == b"crlf");
-            let path = crlf.map_or(".gitattributes".into(), |c| String::from_utf8_lossy(c[0]));
-            return Ok((got.is_err() || crlf.is_some()).then(|| path.into_owned()));
+            // The bytes on disk are those that the commit's conversions
+            // wrote: git reads that tree's attributes files.
+            return Ok(match check_attr(repo, Some(commit))? {
+                Some(all) => first(&all),
+                None => dot(),
+            });
         }
         if !has_attrs {
             return Ok(None);
@@ -622,19 +662,16 @@ fn unfixed(
                 || v.crlf != Value::Unspecified
                 || v.ident != Value::Unspecified
             {
-                return Ok(Some(path.clone()));
+                return Ok(named(path));
             }
         }
     }
-    let fallback = || {
-        hits.first()
-            .map_or_else(|| ".gitattributes".to_owned(), |h| h.0.clone())
-    };
+    let fallback = || named(hits.first().map_or(".gitattributes", |h| h.0.as_str()));
     // The answers without the global and system files.
     let off = repo.attributes(listed, vcs::Files::Own)?;
     let same = same_answers(&hits, &off);
     if moved || has_info || !same {
-        return Ok(Some(fallback()));
+        return Ok(fallback());
     }
     let mut a: Vec<&str> = hits.iter().map(|(p, _)| p.as_str()).collect();
     let mut b: Vec<&str> = off
@@ -644,10 +681,11 @@ fn unfixed(
         .collect();
     a.sort_unstable();
     b.sort_unstable();
-    Ok((a != b).then(|| match (hits.is_empty(), b.first()) {
-        (true, Some(p)) => (*p).to_owned(),
+    Ok(match (a == b, hits.is_empty(), b.first()) {
+        (true, ..) => None,
+        (false, true, Some(p)) => named(p),
         _ => fallback(),
-    }))
+    })
 }
 
 /// The paths of the tracked files, each followed by a NUL.
@@ -680,19 +718,10 @@ fn attribute(full: &[(String, Values)], path: &str, crlf_native: bool) -> String
     let names = ["text", "eol", "crlf", "ident", "working-tree-encoding"];
     let v = full.iter().find(|(p, _)| p == path).map(|(_, v)| v);
     let values = v.map(|v| [&v.text, &v.eol, &v.crlf, &v.ident, &v.encoding]);
-    let active = v.and_then(|v| {
-        if v.ident == Value::Set {
-            return Some(("ident", &v.ident));
-        }
-        crlf_attribute(v, crlf_native).or(match v.encoding {
-            Value::Set | Value::Text(_) => Some(("working-tree-encoding", &v.encoding)),
-            _ => None,
-        })
-    });
-    for (name, value) in active
-        .into_iter()
-        .chain(names.into_iter().zip(values.into_iter().flatten()))
-    {
+    if let Some(active) = v.and_then(|v| conversion(v, crlf_native, &[])) {
+        return active;
+    }
+    for (name, value) in names.into_iter().zip(values.into_iter().flatten()) {
         match value {
             Value::Unspecified | Value::Unset => {}
             Value::Set => return name.to_owned(),

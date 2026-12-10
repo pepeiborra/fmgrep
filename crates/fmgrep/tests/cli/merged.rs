@@ -31,6 +31,9 @@ fn reset(r: &Remote) {
 
 type Change = fn(&Remote, &Path);
 
+/// An attributes file's text, the git settings of the clone, the attribute named.
+type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+
 /// Each kind of uncommitted change, alone, searched through the server and
 /// by a local index of the checkout: the same output.
 #[test]
@@ -1002,9 +1005,108 @@ fn files_that_the_commit_converts_to_crlf_are_compared() {
     std::fs::remove_file(r.client.join(".git/info/attributes")).unwrap();
     reset(&r);
     r.s.write(&r.client, &[(".gitattributes", "")]);
-    lf("run.bat", none);
+    lf("run.bat", "eol=crlf");
     r.s.commit(&r.client, "dropped");
-    lf("run.bat", none);
+    lf("run.bat", "eol=crlf");
+}
+
+/// A clone whose `.gitattributes` is deleted or edited after the checkout
+/// still holds the bytes that the commit's conversions wrote, and git status
+/// shows only the attributes file. Whichever conversion the commit made, the
+/// client names it and answers as served; a deleted `.gitattributes` that
+/// converted nothing is merged.
+#[test]
+fn an_attributes_file_that_differs_from_the_commit_keeps_its_conversions() {
+    let up = [
+        ("filter.up.smudge", "tr a-z A-Z"),
+        ("filter.up.clean", "tr A-Z a-z"),
+    ];
+    let eol = [("core.eol", "crlf")];
+    let cases: [Case; 5] = [
+        ("*.txt ident\n", &[], "ident"),
+        ("*.txt filter=up\n", &up, "filter=up"),
+        ("*.txt text\n", &eol, "text"),
+        ("*.txt crlf\n", &eol, "crlf"),
+        ("*.txt eol=crlf\n", &[], "eol=crlf"),
+    ];
+    for (attributes, config, attr) in cases {
+        let a = if attr == "ident" {
+            "printk a $Id$\n"
+        } else {
+            "printk a\n"
+        };
+        for deleted in [true, false] {
+            let files = [
+                (".gitattributes", attributes),
+                ("a.txt", a),
+                ("b.txt", "other\n"),
+            ];
+            let r = match attr {
+                // The served checkout holds what a clone holds: CRLF.
+                "eol=crlf" => Remote::built(&[], &files, |s, origin| {
+                    for name in ["a.txt", "b.txt"] {
+                        std::fs::remove_file(origin.join(name)).unwrap();
+                    }
+                    s.git(origin, &["checkout", "--", "a.txt", "b.txt"]);
+                }),
+                _ => Remote::new(&files),
+            };
+            let c = &r.client;
+            for (key, value) in config {
+                r.s.git(c, &["config", key, value]);
+            }
+            std::fs::remove_file(c.join("a.txt")).unwrap();
+            r.s.git(c, &["checkout", "--", "a.txt"]);
+            // Past git's racy window, a.txt is stat-clean whatever the attributes say.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            r.s.git(c, &["update-index", "-q", "--refresh"]);
+            match deleted {
+                true => std::fs::remove_file(c.join(".gitattributes")).unwrap(),
+                false => r.s.write(c, &[(".gitattributes", "# dropped\n")]),
+            }
+            r.s.write(c, &[("b.txt", "printk b\n")]);
+            let status = r.s.git(c, &["status", "--porcelain"]);
+            let want = if deleted { " D" } else { " M" };
+            assert_eq!(
+                status,
+                format!("{want} .gitattributes\n M b.txt\n"),
+                "{attr}"
+            );
+            let out = r.search(c, &["-l", "printk"]);
+            let why = format!("git converts files (the attribute {attr} applies to a.txt)");
+            assert_eq!(
+                stderr(&out),
+                crate::remote::ignored(&why),
+                "{attr} {deleted}"
+            );
+            assert_eq!(stdout(&out), "a.txt\n", "{attr} {deleted}");
+        }
+    }
+    // A deleted `.gitattributes` that converted nothing: merged.
+    let files = [
+        (".gitattributes", "*.txt eol=lf\n"),
+        ("a.txt", "printk a\n"),
+    ];
+    let r = Remote::new(&files);
+    std::fs::remove_file(r.client.join(".gitattributes")).unwrap();
+    r.s.write(&r.client, &[("b.txt", "printk b\n")]);
+    r.same("", &["-l", "printk"]);
+}
+
+#[test]
+fn an_empty_attribute_value_keeps_the_rest_of_the_source_answer() {
+    let r = Remote::new(&[
+        (".gitattributes", "a.txt eol=\nb.txt ident\n"),
+        ("a.txt", "printk a\n"),
+        ("b.txt", "printk b $Id$\n"),
+    ]);
+    std::fs::remove_file(r.client.join(".gitattributes")).unwrap();
+    let out = r.search(&r.client, &["-l", "Id:"]);
+    assert_eq!(
+        stderr(&out),
+        crate::remote::ignored("git converts files (the attribute ident applies to b.txt)")
+    );
+    assert_eq!(out.status.code(), Some(1));
 }
 
 /// `text` converts nothing on checkout where the platform's line ending is
