@@ -1082,6 +1082,27 @@ fn an_attributes_file_that_differs_from_the_commit_keeps_its_conversions() {
             assert_eq!(stdout(&out), "a.txt\n", "{attr} {deleted}");
         }
     }
+    // A `.gitattributes` that was staged, then deleted: git reads the index's.
+    let r = Remote::new(&[("a.txt", "printk a $Id$\n"), ("b.txt", "other\n")]);
+    let c = &r.client;
+    r.s.write(c, &[(".gitattributes", "*.txt ident\n")]);
+    r.s.git(c, &["add", ".gitattributes"]);
+    std::fs::remove_file(c.join("a.txt")).unwrap();
+    r.s.git(c, &["checkout", "--", "a.txt"]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    r.s.git(c, &["update-index", "-q", "--refresh"]);
+    std::fs::remove_file(c.join(".gitattributes")).unwrap();
+    assert_eq!(
+        r.s.git(c, &["status", "--porcelain"]),
+        "AD .gitattributes\n"
+    );
+    // The index holds the staged file; the clone's a.txt has `$Id: ...$`.
+    let out = r.search(c, &["-l", "printk"]);
+    let why = "git converts files (the attribute ident applies to a.txt)";
+    assert_eq!(stderr(&out), crate::remote::ignored(why));
+    assert_eq!(stdout(&out), "a.txt\n");
+    // One daemon at a time.
+    drop(r);
     // A deleted `.gitattributes` that converted nothing: merged.
     let files = [
         (".gitattributes", "*.txt eol=lf\n"),
@@ -1091,6 +1112,41 @@ fn an_attributes_file_that_differs_from_the_commit_keeps_its_conversions() {
     std::fs::remove_file(r.client.join(".gitattributes")).unwrap();
     r.s.write(&r.client, &[("b.txt", "printk b\n")]);
     r.same("", &["-l", "printk"]);
+}
+
+#[test]
+fn a_deleted_attributes_file_keeps_its_global_macro_conversion() {
+    let r = Remote::new(&[
+        (".gitattributes", "*.txt keyword\n"),
+        ("a.txt", "printk a $Id$\n"),
+    ]);
+    let c = &r.client;
+    r.s.write(
+        &r.s.path("config"),
+        &[("git/attributes", "[attr]keyword ident\n")],
+    );
+    std::fs::remove_file(c.join("a.txt")).unwrap();
+    r.s.git(c, &["checkout", "--", "a.txt"]);
+    assert!(
+        std::fs::read_to_string(c.join("a.txt"))
+            .unwrap()
+            .contains("$Id:")
+    );
+    std::fs::remove_file(c.join(".gitattributes")).unwrap();
+    assert_eq!(
+        r.s.git(c, &["status", "--porcelain"]),
+        " D .gitattributes\n"
+    );
+    assert_eq!(
+        r.s.git(c, &["check-attr", "ident", "--", "a.txt"]),
+        "a.txt: ident: set\n"
+    );
+    let out = r.search(c, &["-l", "Id:"]);
+    assert_eq!(
+        stderr(&out),
+        crate::remote::ignored("git converts files (the attribute ident applies to a.txt)")
+    );
+    assert_eq!(out.status.code(), Some(1));
 }
 
 #[test]
@@ -1105,6 +1161,65 @@ fn an_empty_attribute_value_keeps_the_rest_of_the_source_answer() {
     assert_eq!(
         stderr(&out),
         crate::remote::ignored("git converts files (the attribute ident applies to b.txt)")
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn an_unrelated_info_pattern_does_not_hide_the_conversion_name() {
+    let r = Remote::new(&[("a.txt", "printk café\n")]);
+    let c = &r.client;
+    r.s.write(
+        c,
+        &[
+            (".git/info/attributes", "*.md -text\n"),
+            (".gitattributes", "*.txt working-tree-encoding=ISO-8859-1\n"),
+        ],
+    );
+    r.s.git(c, &["add", ".gitattributes"]);
+    std::fs::remove_file(c.join("a.txt")).unwrap();
+    r.s.git(c, &["checkout", "--", "a.txt"]);
+    assert_eq!(std::fs::read(c.join("a.txt")).unwrap(), b"printk caf\xe9\n");
+    std::fs::remove_file(c.join(".gitattributes")).unwrap();
+    assert_eq!(
+        r.s.git(c, &["status", "--porcelain"]),
+        "AD .gitattributes\n"
+    );
+    let out = r.search(c, &["-l", "printk"]);
+    assert_eq!(stdout(&out), "a.txt\n");
+    assert_eq!(
+        stderr(&out),
+        crate::remote::ignored(
+            "git converts files (the attribute working-tree-encoding=ISO-8859-1 applies to a.txt)"
+        )
+    );
+}
+
+#[test]
+fn staging_an_attribute_removal_keeps_the_clients_head_conversion() {
+    let r = Remote::new(&[("a.txt", "printk a $Id$\n")]);
+    let c = &r.client;
+    r.s.write(c, &[(".gitattributes", "*.txt ident\n")]);
+    r.s.commit(c, "ident");
+    std::fs::remove_file(c.join("a.txt")).unwrap();
+    r.s.git(c, &["checkout", "--", "a.txt"]);
+    assert!(
+        std::fs::read_to_string(c.join("a.txt"))
+            .unwrap()
+            .contains("$Id:")
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    r.s.git(c, &["update-index", "-q", "--refresh"]);
+    r.s.write(c, &[(".gitattributes", "# dropped\n")]);
+    r.s.git(c, &["add", ".gitattributes"]);
+    assert_eq!(
+        r.s.git(c, &["status", "--porcelain"]),
+        "M  .gitattributes\n"
+    );
+    let out = r.search(c, &["-l", "Id:"]);
+    assert_eq!(
+        stderr(&out),
+        crate::remote::ignored("git converts files (the attribute ident applies to a.txt)")
     );
     assert_eq!(out.status.code(), Some(1));
 }
@@ -1407,6 +1522,140 @@ fn what_converts_no_tracked_file_merges_local_changes() {
         change(&r, &r.client);
         r.same("", &["-l", "printk"]);
     }
+}
+
+/// A `PATH` whose `git` refuses the subcommands or options `refused` (a
+/// `case` pattern): the git before 2.40, which has no `check-attr --source`.
+fn git_refusing(r: &Remote, refused: &str) -> String {
+    let path = std::env::var_os("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("git on PATH");
+    let bin = r.s.path("old-git");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in {refused}) echo 'unknown option' >&2; exit 129;; esac\ndone\nexec '{}' \"$@\"\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    let mut mode = std::fs::metadata(bin.join("git")).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+    std::fs::set_permissions(bin.join("git"), mode).unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+    path.unwrap().into_string().unwrap()
+}
+
+/// A git before 2.40 has no `check-attr --source`: the client reads the
+/// served commit's attributes through a temporary index, as 0.2.0 merged
+/// the changes where an attributes file only gains a rule that converts
+/// nothing. The real index is left as it was.
+#[test]
+fn a_git_without_check_attr_source_merges_local_changes() {
+    let r = Remote::new(&FILES);
+    let old = git_refusing(&r, "--source");
+    r.s.write(
+        &r.client,
+        &[(".gitattributes", "*.jpg binary\n"), ("dir/b.c", "none\n")],
+    );
+    let index = r.s.git(&r.client, &["ls-files", "-s"]);
+    let out = r.tried(|| {
+        let mut cmd = r.command(&r.addr, &r.client, &["-l", "printk"]);
+        cmd.env("PATH", &old).output().unwrap()
+    });
+    assert_eq!(r.warnings(&out), "");
+    let want = r.oracle("", &["-l", "printk"]);
+    assert_eq!(stdout(&out), stdout(&want));
+    assert_eq!(stdout(&out), "a.c\ndir/sub/c.h\ne.c\n");
+    assert_eq!(r.s.git(&r.client, &["ls-files", "-s"]), index);
+}
+
+/// The temporary index that a git before 2.40 reads the commit through must
+/// not take the lock of the real one: with `.git/index.lock` held (a `git
+/// add` at the time), the client still merges, and its own run leaves the
+/// lock as it was.
+#[cfg(unix)]
+#[test]
+fn reading_the_commit_through_a_temporary_index_leaves_the_index_lock_alone() {
+    let r = Remote::new(&FILES);
+    let old = git_refusing(&r, "--source");
+    r.s.write(
+        &r.client,
+        &[(".gitattributes", "*.jpg binary\n"), ("dir/b.c", "none\n")],
+    );
+    let lock = r.client.join(".git/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    let out = r.tried(|| {
+        let mut cmd = r.command(&r.addr, &r.client, &["-l", "printk"]);
+        cmd.env("PATH", &old).output().unwrap()
+    });
+    assert!(!stderr(&out).contains("ignored"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "a.c\ndir/sub/c.h\ne.c\n");
+    assert!(lock.exists());
+}
+
+/// A git that has neither `check-attr --source` nor a temporary index to
+/// read the tree through cannot compare an attributes file that differs
+/// from the commit's, and the warning says why.
+#[test]
+fn a_git_that_cannot_read_the_commits_attributes_gives_that_reason() {
+    let r = Remote::new(&FILES);
+    let old = git_refusing(&r, "--source|read-tree");
+    r.s.write(
+        &r.client,
+        &[(".gitattributes", "*.png binary\n"), ("a.c", "none\n")],
+    );
+    let out = r.tried(|| {
+        let mut cmd = r.command(&r.addr, &r.client, &["-l", "printk"]);
+        cmd.env("PATH", &old).output().unwrap()
+    });
+    let why = format!(
+        "`git check-attr --source` (git 2.40) failed on {} (git failed: unknown option)",
+        &r.commit[..7]
+    );
+    assert_eq!(stderr(&out), crate::remote::ignored(&why));
+}
+
+/// `info/attributes` can hide the conversion that the commit made
+/// (`-ident` over its `ident`), and no `.gitattributes` is left to say so:
+/// the client refuses, as only that file can tell.
+#[test]
+fn an_info_attribute_over_a_deleted_attributes_file_is_refused() {
+    let files = [
+        (".gitattributes", "*.txt ident\n"),
+        ("a.txt", "printk a\n"),
+        ("b.c", "printk b\n"),
+    ];
+    let r = Remote::new(&files);
+    r.s.write(&r.client, &[(".git/info/attributes", "*.txt -ident\n")]);
+    std::fs::remove_file(r.client.join(".gitattributes")).unwrap();
+    r.s.write(&r.client, &[("b.c", "printk b again\n")]);
+    let out = r.search(&r.client, &["-l", "printk"]);
+    let why = "git converts files (the attribute text or eol or crlf or ident or \
+               working-tree-encoding applies to .gitattributes)";
+    assert_eq!(stderr(&out), crate::remote::ignored(why));
+}
+
+/// Under `attr.tree`, a `git` that cannot run `check-attr` gives the
+/// server's answer and the reason that git converts files, not an error
+/// that stops the search.
+#[cfg(unix)]
+#[test]
+fn a_check_attr_that_fails_under_attr_tree_gives_the_servers_answer() {
+    let r = Remote::new(&FILES);
+    r.s.git(&r.client, &["config", "attr.tree", "HEAD"]);
+    let old = git_refusing(&r, "check-attr");
+    r.s.write(&r.client, &[("a.c", "none\n")]);
+    let out = r.tried(|| {
+        let mut cmd = r.command(&r.addr, &r.client, &["-l", "printk"]);
+        cmd.env("PATH", &old).output().unwrap()
+    });
+    let why = "git converts files (the attribute text or eol or crlf or ident or \
+               working-tree-encoding applies to .gitattributes)";
+    assert_eq!(stderr(&out), crate::remote::ignored(why));
 }
 
 /// A KNOWN LIMIT. Where git normalizes line endings when it compares
