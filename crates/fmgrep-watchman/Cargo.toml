@@ -1,6 +1,7 @@
 [package]
 name = "fmgrep-watchman"
 description = "A small synchronous watchman client: tokens, clocks and what changed since"
+readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

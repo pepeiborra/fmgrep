@@ -44,7 +44,8 @@ or, from a checkout, `cargo install --path crates/fmgrep`. It needs Rust
 ## Usage
 
 Index a tree once, then search from anywhere below it, and
-the nearest `.fmgrep` index is used. Add `.fmgrep` to `.gitignore`.
+the nearest `.fmgrep` index is used. Add the index `.fmgrep` to `.gitignore`
+(a `.fmgrep` file that names a server is committed instead, see below).
 
 ```console
 $ fmgrep index .
