@@ -16,6 +16,7 @@
 
 ### Changed
 
+- A search through a server from outside a checkout of the served commit warns when the client's global git excludes file is not empty: `warning: the global excludes file PATH is not applied to the server's answer; the server applied its own when it indexed`; from a checkout of it the client applies its own file. `--ignore-local-changes` silences it. 0.2.0 did not say so.
 - `fmgrep index` warns when git's global excludes file hides files from the tree, with how many: `warning: the global excludes file PATH hides 2 entries from the index, such as out/` (a folder is one entry). 0.2.0 left them out without a word.
 
 - A search from a git checkout asks git less. It finds the repository, HEAD, git's settings, the index and the attributes by reading their files, and keeps git for `status`, `diff-tree` and what must read git objects. Git processes of the first search of a checkout, without watchman, in a repository that converts nothing (counted with a `git` shim on `PATH`):

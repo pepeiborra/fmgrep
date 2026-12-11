@@ -883,6 +883,25 @@ fn answer(
             _ => {}
         }
     }
+    // From a checkout of the served commit, the client applies its own
+    // global excludes file to the server's answer; elsewhere it does not.
+    // A files-layout server that serves no commit reads the tree it serves,
+    // so from inside that tree the search is the one rg makes: no warning.
+    let reads_here = status.commit.is_none()
+        && !status.store_docs
+        && std::fs::canonicalize(&status.root).is_ok_and(|t| cwd.starts_with(t));
+    if matches!(plan, checkout::Plan::Plain | checkout::Plan::Degraded(_))
+        && !reads_here
+        && let Some(g) = checkout::global_excludes()
+        && std::fs::metadata(&g).is_ok_and(|m| m.is_file())
+        && !ignore::gitignore::Gitignore::new(&g).0.is_empty()
+    {
+        held.entries.push(Diagnostic::Warning(format!(
+            "the global excludes file {} is not applied to the server's answer; the server \
+             applied its own when it indexed",
+            g.display()
+        )));
+    }
     match plan {
         // The checkout holds the served commit: PATHs and the cwd are
         // resolved here, against its top, and its changes searched here.

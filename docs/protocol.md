@@ -454,7 +454,8 @@ Known limits of this first version:
   excludes file is one: git roots it at the checkout's top, rg at the
   directory it runs in.
 - The client applies its own global excludes file to the server's answer only
-  from a checkout of the served commit.
+  from a checkout of the served commit; elsewhere it warns when the file is
+  not empty.
 - When the server moves to a new commit during a search, the search
   stops and asks to be run again.
 - A pinned query carries the commit's id, not its VCS: the server

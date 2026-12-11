@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::git::Sandbox;
+use crate::remote::{GLOBAL_UNUSED, Remote, is_unused_warning, stderr, stdout};
 
 /// A repository of `files` in the sandbox, with `global` as git's global excludes file
 /// (none when `None`). `fmgrep index` is run in it: the build's stderr.
@@ -142,4 +143,86 @@ fn a_symlink_is_not_counted_as_hidden() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("global excludes file"), "{err}");
+}
+
+/// A search through a server from outside a checkout of the served commit says
+/// once that the client's global excludes file is not applied, when the file is
+/// not empty, and not under `--ignore-local-changes`; the answer is the same.
+/// From a checkout of the served commit the client applies its file, and says
+/// nothing.
+#[test]
+fn a_search_from_elsewhere_says_the_global_excludes_file_is_not_applied() {
+    let r = Remote::new(&crate::remote::FILES);
+    let elsewhere = r.s.path("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let said = |cwd: &Path, args: &[&str]| -> (Vec<String>, String) {
+        let out = r.search(cwd, args);
+        let lines = stderr(&out).lines().map(str::to_owned).collect::<Vec<_>>();
+        (
+            lines.into_iter().filter(|l| is_unused_warning(l)).collect(),
+            stdout(&out),
+        )
+    };
+    let (none, answer) = said(&elsewhere, &["-l", "printk"]);
+    assert_eq!(none, Vec::<String>::new(), "no file");
+    assert_eq!(answer, "a.c\ndir/b.c\ndir/sub/c.h\ne.c\n");
+    let file = r.s.path("config/git/ignore");
+    for (rules, warns) in [
+        ("", false),
+        ("# my global ignores\n\n", false),
+        ("\n\n", false),
+        ("/a.c\n", true),
+    ] {
+        r.s.write(&r.s.path("config"), &[("git/ignore", rules)]);
+        let (lines, same) = said(&elsewhere, &["-l", "printk"]);
+        let want: Vec<String> = warns
+            .then(|| {
+                format!(
+                    "{GLOBAL_UNUSED}{} is not applied to the server's answer; the server \
+                     applied its own when it indexed",
+                    file.display()
+                )
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(lines, want, "{rules:?}");
+        assert_eq!(same, answer, "{rules:?}");
+    }
+    // From a checkout of the served commit the client's file applies.
+    let (lines, got) = said(&r.client, &["-l", "printk"]);
+    assert_eq!(lines, Vec::<String>::new(), "from a checkout");
+    assert_eq!(got, "dir/b.c\ndir/sub/c.h\ne.c\n");
+    let (silent, _) = said(&elsewhere, &["--ignore-local-changes", "-l", "printk"]);
+    assert_eq!(silent, Vec::<String>::new(), "--ignore-local-changes");
+}
+
+/// A files-layout server that serves no commit reads the tree it serves, as rg
+/// run there does: a search from inside that tree says nothing about the
+/// global excludes file.
+#[test]
+fn a_files_layout_server_searched_from_its_own_tree_says_nothing_about_the_global_file() {
+    let s = Sandbox::new();
+    let tree = s.repo("tree", &[("a.c", "printk a\n"), ("src/b.c", "printk b\n")]);
+    s.write(&s.path("config"), &[("git/ignore", ".DS_Store\n")]);
+    let idx = s.path("idx");
+    let built = s.run(&tree, &["index", ".", "--output", idx.to_str().unwrap()]);
+    assert!(built.status.success());
+    let (_server, addr) = s.serve(&idx, &["--no-watch"]);
+    for (cwd, want) in [
+        (tree.clone(), "a.c\nsrc/b.c\n"),
+        (tree.join("src"), "b.c\n"),
+    ] {
+        let out = s
+            .fmgrep(&cwd)
+            .args(["--server", &addr, "-l", "printk"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(
+            !stderr(&out).contains("global excludes file"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), want, "from {}", cwd.display());
+    }
 }

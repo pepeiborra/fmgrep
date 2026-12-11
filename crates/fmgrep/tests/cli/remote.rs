@@ -36,6 +36,16 @@ pub const ASKED_GIT: &str = "warning: watchman cannot say what changed (";
 /// The start of the warning of a search that asks git for a new baseline.
 pub const ASKED_AGAIN: &str = "warning: asked git what differs from the served commit ";
 
+/// The start of the warning of a search through a server whose client has a
+/// global excludes file that is not empty.
+pub const GLOBAL_UNUSED: &str = "warning: the global excludes file ";
+
+/// Whether `line` is that warning, and not the one `fmgrep index` prints, which
+/// starts the same way.
+pub fn is_unused_warning(line: &str) -> bool {
+    line.starts_with(GLOBAL_UNUSED) && line.contains("is not applied to the server's answer")
+}
+
 /// What a search says when its calls to watchman took longer than its
 /// budget: `watchman did not answer within ...`, or `watchman
 /// get-sockname did not answer within ...`.
@@ -257,8 +267,9 @@ impl Remote {
         };
         let n = text.lines().filter(|l| l.starts_with(asked)).count();
         assert!(n <= 1, "{text}");
+        // The sandbox's global excludes file is empty unless a test writes it.
         text.lines()
-            .filter(|l| !l.starts_with(asked))
+            .filter(|l| !l.starts_with(asked) && !is_unused_warning(l))
             .map(|l| format!("{l}\n"))
             .collect()
     }
