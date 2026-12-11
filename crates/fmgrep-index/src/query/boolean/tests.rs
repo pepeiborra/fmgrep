@@ -616,6 +616,161 @@ fn decide_records_the_edge_or_sample_that_decided() {
 }
 
 #[test]
+fn decide_prices_the_floor_with_the_documents_bytes() {
+    use demote::Read;
+    // 238 documents read in 4 µs each cost 952 µs, under locating's 1200
+    // µs: with no bytes that is a sample. At 117 KB each, the floor is
+    // 21.5 µs a document and settles it without one.
+    let e = Expr::And(vec![t("a"), t("b")]);
+    let counts = || vec![span_count(0..240, 100), span_count(0..240, 1200)];
+    let exact: Vec<(usize, u64)> = (0..238).map(|d| (d, 5)).collect();
+    let run = |len: u64| {
+        let (_, mut plan) = arranged(&e, counts());
+        let a = answer(exact.clone(), 100);
+        let stage1 = [Some(&a), None];
+        let mut walks = unwalked(2);
+        walks.doc_ends = EndTable::from_lengths(vec![len; 240]).unwrap();
+        let mut samples = 0;
+        demote::decide(
+            &mut plan,
+            band(4.0, 27.0),
+            &stage1,
+            &walks.of(),
+            &mut |_| {
+                samples += 1;
+                Ok(sample(40.0, 0.0))
+            },
+        );
+        let read = match plan.why[1] {
+            demote::Why::Cost { read, .. } => read,
+            ref other => panic!("{other:?}"),
+        };
+        (read, samples)
+    };
+    assert_eq!(run(117_000), (Read::Floor, 0));
+    assert_eq!(run(0), (Read::Sampled(16), 1));
+}
+
+#[test]
+fn decide_caps_the_floor_at_the_ceiling() {
+    use demote::Read;
+    // 238 documents of 300 KB: the floor with bytes is 49 µs a document, so
+    // 11662 µs to read them, over locating's 10000 µs; the ceiling's 27 µs
+    // is 6426 µs, under it. The ceiling still demotes, with no sample.
+    let e = Expr::And(vec![t("a"), t("b")]);
+    let (_, mut plan) = arranged(
+        &e,
+        vec![span_count(0..240, 100), span_count(0..240, 10_000)],
+    );
+    let a = answer((0..238).map(|d| (d, 5)).collect(), 100);
+    let stage1 = [Some(&a), None];
+    let mut walks = unwalked(2);
+    walks.doc_ends = EndTable::from_lengths(vec![300_000; 240]).unwrap();
+    let mut samples = 0;
+    demote::decide(
+        &mut plan,
+        band(4.0, 27.0),
+        &stage1,
+        &walks.of(),
+        &mut |_| {
+            samples += 1;
+            Ok(sample(40.0, 0.0))
+        },
+    );
+    assert!(
+        matches!(
+            plan.why[1],
+            demote::Why::Cost {
+                read: Read::Ceiling,
+                ..
+            }
+        ),
+        "{:?}",
+        plan.why[1]
+    );
+    assert_eq!((plan.demoted[1], samples), (true, 0));
+}
+
+/// A floor that the ceiling caps is named as the ceiling when the candidate
+/// stays located: locating (5 ms) is under reading at the ceiling (6.4 ms).
+#[test]
+fn a_capped_floor_that_keeps_a_candidate_located_is_named_the_ceiling() {
+    use demote::Read;
+    let e = Expr::And(vec![t("a"), t("b")]);
+    let (_, mut plan) = arranged(&e, vec![span_count(0..240, 100), span_count(0..240, 5_000)]);
+    let a = answer((0..238).map(|d| (d, 5)).collect(), 100);
+    let stage1 = [Some(&a), None];
+    let mut walks = unwalked(2);
+    walks.doc_ends = EndTable::from_lengths(vec![300_000; 240]).unwrap();
+    let mut samples = 0;
+    demote::decide(
+        &mut plan,
+        band(4.0, 27.0),
+        &stage1,
+        &walks.of(),
+        &mut |_| {
+            samples += 1;
+            Ok(sample(40.0, 0.0))
+        },
+    );
+    assert!(
+        matches!(
+            plan.why[1],
+            demote::Why::Cost {
+                read: Read::Ceiling,
+                ..
+            }
+        ),
+        "{:?}",
+        plan.why[1]
+    );
+    assert_eq!((plan.demoted[1], samples), (false, 0));
+}
+
+#[test]
+fn the_literal_floor_counts_large_documents_in_a_mixed_group() {
+    use demote::{Read, Why};
+    let e = Expr::And(vec![t("1"), t("2"), t("folded")]);
+    let counts = [17, 34, 18].map(|n| span_count(0..17, n)).to_vec();
+    let (_, mut plan) = arranged_with(&e, counts, &[2]);
+    let a = answer((0..17).map(|d| (d, 1)).collect(), 60);
+    let stage1 = [Some(&a), None, None];
+    let mut lengths = [1000; 17];
+    lengths[16] = 1_000_000;
+    let mut walks = unwalked(3);
+    walks.leaves[2] = true;
+    walks.doc_ends = EndTable::from_lengths(lengths).unwrap();
+
+    // The literal costs 120 µs to locate and 220.4 µs to read at the floor.
+    // The folded candidate skips sampling because its large document alone
+    // costs more than locating its rows.
+    let mut samples = 0;
+    demote::decide(
+        &mut plan,
+        band(4.0, 27.0),
+        &stage1,
+        &walks.of(),
+        &mut |_| {
+            samples += 1;
+            Ok(sample(40.0, 0.0))
+        },
+    );
+    assert!(
+        matches!(
+            plan.why[1],
+            Why::Cost {
+                read: Read::Floor,
+                ..
+            }
+        ),
+        "{:?}",
+        plan.why[1]
+    );
+    assert_eq!(samples, 0);
+    assert_eq!(plan.demoted, [false; 3]);
+}
+
+#[test]
 fn a_folded_leaf_is_counted_and_the_plan_names_it() {
     use crate::tests::support::{index_it, request, stage_corpus};
     let files: [(&str, &[u8]); 3] = [
@@ -1033,7 +1188,7 @@ fn the_plan_states_each_decision_and_its_numbers() {
             false,
             true,
             false,
-            "located: locate est 82.0 ms <= read 10000 docs of leaf 1 x 9.80 µs = 98.0 ms at the band floor",
+            "located: locate est 82.0 ms <= read 10000 docs of leaf 1 x 9.80 µs = 98.0 ms at the band floor with its bytes at 0.15 ns",
         ),
         (
             cost(1, Read::Sampled(1)),
