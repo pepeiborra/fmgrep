@@ -92,6 +92,20 @@ because the next one could poison it for every tool. Remove the watches
 no other tool uses (`watchman watch-list`, `watchman watch-del`), or raise
 the limit.
 
+## A large burst of files on macOS
+
+On macOS, a build that writes many thousands of files at once (about 16,000
+in one measurement) can overflow the queue of FSEvents, the system's change
+feed. The events are dropped, and macOS tells watchman only afterwards. A
+search made within about a second of the end of such a burst can miss an
+edit made at the end of the burst: it prints the served commit's version of
+that file, with no warning. Watchman then crawls the tree again, and later
+searches are right, so wait a second after a big build. To have every search
+check the files itself, set `WATCHMAN_SOCK` as in the next section. 0.2.0
+asked git instead after a burst of more than 10,000 paths, but the ignore
+rules of this release hide build output in ignored directories from the
+search, so a burst there no longer sends it to git.
+
 ## Keeping fmgrep away from watchman
 
 Set `WATCHMAN_SOCK` to a path where no daemon listens. Then fmgrep
