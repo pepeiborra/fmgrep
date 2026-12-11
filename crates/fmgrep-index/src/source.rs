@@ -1016,7 +1016,7 @@ impl Files {
         snap
     }
 
-    /// Doc `doc`'s current text: `buf` (its recorded length) filled while
+    /// Doc `doc`'s current text: `buf()` (its recorded `len`) filled while
     /// the stamp holds and the doc is not UTF-16, else
     /// [`crate::binary::text`] of the whole file, and the doc turns stale
     /// unless it is the indexed UTF-16 text. A file that is ignored, cannot
@@ -1025,7 +1025,8 @@ impl Files {
         &self,
         doc: usize,
         rel: &str,
-        mut buf: Vec<u8>,
+        len: usize,
+        buf: impl FnOnce() -> Vec<u8>,
         left_out: &mut Vec<Diagnostic>,
     ) -> Option<Vec<u8>> {
         use std::io::Read as _;
@@ -1050,8 +1051,9 @@ impl Files {
             Ok(m) => m,
             Err(e) => return failed(e, left_out),
         };
-        let holds = known.stamps.holds(doc, &meta, buf.len() as u64);
+        let holds = known.stamps.holds(doc, &meta, len as u64);
         if holds && known.stamps.utf16(doc).is_none() {
+            let mut buf = buf();
             return match file.read_exact(&mut buf) {
                 Ok(()) => Some(buf),
                 Err(e) => failed(e, left_out),
@@ -1074,7 +1076,7 @@ impl Files {
         }
         match crate::binary::text(whole) {
             Ok(text) => {
-                if holds && text.bytes.len() != buf.len() {
+                if holds && text.bytes.len() != len {
                     stale();
                 }
                 Some(text.bytes)
@@ -1282,12 +1284,8 @@ mod tests {
         std::fs::write(fix.path.join(&fix.paths()[1]), b"zz grew").unwrap();
         std::fs::write(fix.path.join(&fix.paths()[2]), b"a\0binary").unwrap();
         let read = |id: usize| {
-            files.read(
-                id,
-                &fix.paths()[id],
-                vec![0; fix.lens.length(id).unwrap() as usize],
-                &mut Vec::new(),
-            )
+            let len = fix.lens.length(id).unwrap() as usize;
+            files.read(id, &fix.paths()[id], len, || vec![0; len], &mut Vec::new())
         };
         assert_eq!(read(0).as_deref(), Some(&b"printk"[..]));
         assert_eq!(read(1).as_deref(), Some(&b"zz grew"[..]));
@@ -1366,7 +1364,7 @@ mod tests {
         assert_eq!(files.kinds(), [FRESH, IGNORED, IGNORED]);
         assert_eq!(stale_gone(&files), (vec![], vec![1, 2]));
         assert_eq!(
-            files.read(1, &fix.paths()[1], vec![0; 2], &mut Vec::new()),
+            files.read(1, &fix.paths()[1], 2, || vec![0; 2], &mut Vec::new()),
             None
         );
         assert!(!files.warned(1) && !files.warned(2));
