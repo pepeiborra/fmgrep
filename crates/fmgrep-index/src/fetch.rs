@@ -54,10 +54,65 @@ fn pread_exact(file: &std::fs::File, mut buf: &mut [u8], mut off: u64) -> std::i
     Ok(())
 }
 
-/// A zeroed `len`-byte buffer, recycled from `pool` when one is big enough:
-/// no previous doc's bytes stay observable.
-fn fetch_buffer(pool: &mut Vec<Vec<u8>>, pool_bytes: &mut u64, len: usize) -> Vec<u8> {
-    if let Some(i) = pool.iter().rposition(|b| b.capacity() >= len) {
+/// Buffers of at least this many bytes are kept between queries (the inline
+/// limit of small fetches: smaller ones are cheap to allocate).
+const SPARE_MIN: usize = pool::INLINE_BYTES;
+
+/// Ceiling on the bytes of buffers kept between queries.
+const SPARE_BYTES: usize = 128 << 20;
+
+/// Large read buffers kept between the queries of a server. A fresh buffer of
+/// tens of MB is mapped by the allocator and faulted in page by page on every
+/// query (glibc does so for any size over 32 MiB); a kept one is not.
+#[derive(Default)]
+struct Spare(Mutex<Vec<Vec<u8>>>);
+
+impl Spare {
+    /// The smallest kept buffer of at least `len` bytes and at most twice
+    /// that, for a `len` of `SPARE_MIN` or more: the best fit, so concurrent
+    /// reads do not swap buffers. A much larger one is left for a read of its
+    /// own size: a small read that took it would force the big document to
+    /// allocate fresh, and would resize the buffer over the difference.
+    fn take(&self, len: usize) -> Option<Vec<u8>> {
+        if len < SPARE_MIN {
+            return None;
+        }
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let i = (0..kept.len())
+            .filter(|&i| (len..=len.saturating_mul(2)).contains(&kept[i].capacity()))
+            .min_by_key(|&i| kept[i].capacity())?;
+        Some(kept.swap_remove(i))
+    }
+
+    /// Keeps `buf` if it is large and fits the ceiling, dropping the smallest
+    /// kept buffers to make room.
+    fn keep(&self, buf: Vec<u8>) {
+        if buf.capacity() < SPARE_MIN || buf.capacity() > SPARE_BYTES {
+            return;
+        }
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.push(buf);
+        kept.sort_unstable_by_key(Vec::capacity);
+        let mut total: usize = kept.iter().map(Vec::capacity).sum();
+        while total > SPARE_BYTES {
+            total -= kept.remove(0).capacity();
+        }
+    }
+}
+
+/// A `len`-byte buffer, recycled from `spare` or `pool` when one is big
+/// enough. A pooled one is zeroed; a spare one only past its old length, since
+/// every read that returns it fills all `len` bytes.
+fn fetch_buffer(
+    spare: &Spare,
+    pool: &mut Vec<Vec<u8>>,
+    pool_bytes: &mut u64,
+    len: usize,
+) -> Vec<u8> {
+    if let Some(mut buf) = spare.take(len) {
+        buf.resize(len, 0);
+        buf
+    } else if let Some(i) = pool.iter().rposition(|b| b.capacity() >= len) {
         let mut buf = pool.swap_remove(i);
         *pool_bytes -= buf.capacity() as u64;
         buf.clear();
@@ -99,6 +154,8 @@ pub struct DocStore {
     cache: HashMap<usize, Vec<u8>>,
     cached_bytes: u64,
     max_cached_bytes: u64,
+    /// Large buffers kept across queries, shared by `share`.
+    spare: Arc<Spare>,
     /// Stale bytes pinned this query, outside `cached_bytes`.
     stale_bytes: u64,
     /// As of `epoch`: [`Self::stale`], [`Self::changed`], and every added
@@ -265,7 +322,10 @@ impl DocStore {
     /// The same documents for another query at once: what is known of the
     /// tree is shared, the cache and the skip list are the new store's own.
     pub fn share(&self) -> Self {
-        Self::of(self.source.clone(), self.lens.clone())
+        Self {
+            spare: self.spare.clone(),
+            ..Self::of(self.source.clone(), self.lens.clone())
+        }
     }
 
     fn of(source: Source, lens: EndTable) -> Self {
@@ -275,6 +335,7 @@ impl DocStore {
             cache: HashMap::new(),
             cached_bytes: 0,
             max_cached_bytes: MAX_CACHED_BYTES,
+            spare: Arc::default(),
             stale_bytes: 0,
             unscreened: Vec::new(),
             changed: Vec::new(),
@@ -637,30 +698,40 @@ impl DocStore {
 }
 
 impl Source {
-    /// Doc `doc_idx`'s `len` bytes at `lo`, into a pooled buffer; `None`
+    /// Doc `doc_idx`'s `len` bytes at `lo`, into a spare or pooled buffer; `None`
     /// for an excluded file.
+    #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
         worker: &mut FetchWorker,
+        spare: &Spare,
         files: &FileTable,
         doc_idx: usize,
         lo: u64,
         len: usize,
         left_out: &mut Vec<Diagnostic>,
     ) -> Result<Option<Vec<u8>>, String> {
-        let mut buf = fetch_buffer(&mut worker.pool, &mut worker.pool_bytes, len);
+        let FetchWorker {
+            file,
+            pool,
+            pool_bytes,
+        } = worker;
+        // Taken only for a read of `len` bytes: a UTF-16 or stale file is read
+        // whole and leaves the spare buffers to the others.
+        let mut buffer = || fetch_buffer(spare, pool, pool_bytes, len);
         match self {
             Source::Shard { path, .. } => {
                 let err = |e| format!("error: cannot read {}: {e}", path.display());
-                let file = match &mut worker.file {
+                let file = match file {
                     Some(file) => file,
-                    None => worker.file.insert(std::fs::File::open(path).map_err(err)?),
+                    None => file.insert(std::fs::File::open(path).map_err(err)?),
                 };
+                let mut buf = buffer();
                 pread_exact(file, &mut buf, lo).map_err(err)?;
                 Ok(Some(buf))
             }
             Source::Files(f) => match files.path(doc_idx)? {
-                Some(rel) => Ok(f.read(doc_idx, rel, buf, left_out)),
+                Some(rel) => Ok(f.read(doc_idx, rel, len, buffer, left_out)),
                 None => Ok(f.read_added(doc_idx, left_out)),
             },
         }
@@ -704,6 +775,8 @@ fn store_or_pool(
         docs.cached_bytes += bytes.len() as u64;
         docs.cache.insert(doc_idx, bytes);
         debug_assert!(docs.cache.len() <= docs.lens.len() + docs.added.len());
+    } else if bytes.capacity() >= SPARE_MIN {
+        docs.spare.keep(bytes);
     } else if !workers.is_empty() {
         let w = *cursor % workers.len();
         *cursor += 1;
@@ -852,7 +925,9 @@ pub fn fetch_stream_parallel<T: Send>(
                 .iter()
                 .map(|&(doc_idx, lo, len)| {
                     let mut left = Vec::new();
-                    let got = docs.source.read(w, files, doc_idx, lo, len, &mut left)?;
+                    let got =
+                        docs.source
+                            .read(w, &docs.spare, files, doc_idx, lo, len, &mut left)?;
                     let got = got.map(|bytes| {
                         let v = map(doc_idx, &bytes);
                         (bytes, v)
@@ -868,9 +943,15 @@ pub fn fetch_stream_parallel<T: Send>(
                         let w = &workers[rayon::current_thread_index().unwrap_or(0) % slots];
                         let mut w = w.lock().unwrap_or_else(PoisonError::into_inner);
                         let mut left = Vec::new();
-                        let got = docs
-                            .source
-                            .read(&mut w, files, doc_idx, lo, len, &mut left)?;
+                        let got = docs.source.read(
+                            &mut w,
+                            &docs.spare,
+                            files,
+                            doc_idx,
+                            lo,
+                            len,
+                            &mut left,
+                        )?;
                         drop(w);
                         let got = got.map(|bytes| {
                             let v = map(doc_idx, &bytes);

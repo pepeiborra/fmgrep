@@ -418,7 +418,8 @@ fn pread_exact_reads_at_offsets_without_moving_cursor() {
 fn fetch_buffer_recycles_capacity_and_zeroes() {
     let mut pool = Vec::new();
     let mut pool_bytes = 0u64;
-    let b1 = fetch_buffer(&mut pool, &mut pool_bytes, 10);
+    let spare = Spare::default();
+    let b1 = fetch_buffer(&spare, &mut pool, &mut pool_bytes, 10);
     assert_eq!((b1.len(), b1.capacity()), (10, 10));
     assert_eq!(pool_bytes, 0);
     // A dirty returned buffer is reused for a smaller request and
@@ -427,7 +428,7 @@ fn fetch_buffer_recycles_capacity_and_zeroes() {
     dirty.copy_from_slice(&[0xABu8; 10]);
     pool_bytes += dirty.capacity() as u64;
     pool.push(dirty);
-    let b2 = fetch_buffer(&mut pool, &mut pool_bytes, 8);
+    let b2 = fetch_buffer(&spare, &mut pool, &mut pool_bytes, 8);
     assert_eq!(b2.len(), 8);
     assert!(b2.capacity() >= 10, "must reuse pooled capacity");
     assert_eq!(b2, vec![0u8; 8], "reused buf must be zeroed");
@@ -435,9 +436,166 @@ fn fetch_buffer_recycles_capacity_and_zeroes() {
     assert_eq!(pool_bytes, 0, "pop must release the byte accounting");
     // An oversized request allocates fresh rather than over-growing.
     assert_eq!(
-        fetch_buffer(&mut pool, &mut pool_bytes, 10_000).len(),
+        fetch_buffer(&spare, &mut pool, &mut pool_bytes, 10_000).len(),
         10_000
     );
+}
+
+#[test]
+fn files_without_a_fixed_length_read_leave_the_spare_available() {
+    let tmp = tempfile::tempdir().unwrap();
+    let big = vec![b'a'; 2 * SPARE_MIN];
+    let decoded = "b".repeat(2 * SPARE_MIN);
+    let wide = crate::binary::utf16le(&decoded);
+    let fix = stage_files(tmp.path(), &[&big, &big, &wide]);
+    let mut store = loaded(&fix);
+    std::fs::write(fix.path.join(&fix.paths()[0]), b"updated").unwrap();
+    std::fs::remove_file(fix.path.join(&fix.paths()[1])).unwrap();
+    store.spare.keep(Vec::with_capacity(8 * SPARE_MIN));
+    for (doc, expected) in [
+        (0, Some(&b"updated"[..])),
+        (1, None),
+        (2, Some(decoded.as_bytes())),
+    ] {
+        let got = bytes_of(&mut store, &fix, &[doc]).unwrap();
+        assert_eq!(got.first().map(Vec::as_slice), expected);
+        assert_eq!(
+            store.spare.0.lock().unwrap().last().map(Vec::capacity),
+            Some(8 * SPARE_MIN),
+            "doc {doc} left it"
+        );
+    }
+}
+
+#[test]
+fn a_spare_buffer_is_zeroed_only_past_its_old_length() {
+    let spare = Spare::default();
+    let mut previous = Vec::with_capacity(SPARE_MIN + 2);
+    previous.resize(SPARE_MIN, b'a');
+    spare.keep(previous);
+    let buf = fetch_buffer(&spare, &mut Vec::new(), &mut 0, SPARE_MIN + 2);
+    assert_eq!(buf.capacity(), SPARE_MIN + 2, "the spare one");
+    assert_eq!((buf[0], &buf[SPARE_MIN..]), (b'a', &[0u8, 0][..]));
+}
+
+#[test]
+fn spare_keeps_large_buffers_best_fit_under_its_cap() {
+    let spare = Spare::default();
+    let sized = |n: usize| Vec::<u8>::with_capacity(n);
+    spare.keep(sized(SPARE_MIN - 1));
+    assert!(
+        spare.take(SPARE_MIN).is_none(),
+        "a small buffer is not kept"
+    );
+    spare.keep(sized(3 * SPARE_MIN));
+    spare.keep(sized(2 * SPARE_MIN));
+    assert!(
+        spare.take(SPARE_MIN - 1).is_none(),
+        "a small read never takes one"
+    );
+    assert_eq!(spare.take(SPARE_MIN).unwrap().capacity(), 2 * SPARE_MIN);
+    assert!(spare.take(4 * SPARE_MIN).is_none(), "too small to fit");
+    assert!(spare.take(SPARE_MIN).is_none(), "3x is too large a fit");
+    assert_eq!(spare.take(2 * SPARE_MIN).unwrap().capacity(), 3 * SPARE_MIN);
+    assert!(spare.take(2 * SPARE_MIN).is_none());
+    // Past the cap the smallest go; one over the cap is not kept.
+    let big = SPARE_BYTES / 2 + SPARE_MIN;
+    spare.keep(sized(SPARE_MIN));
+    spare.keep(sized(big));
+    spare.keep(sized(big));
+    assert_eq!(spare.take(big).unwrap().capacity(), big);
+    assert!(spare.take(big).is_none(), "the cap dropped the rest");
+    spare.keep(sized(SPARE_BYTES + 1));
+    assert!(spare.take(SPARE_MIN).is_none());
+}
+
+/// A buffer over the ceiling is not kept, and does not flush the kept ones.
+#[test]
+fn an_oversized_buffer_leaves_the_kept_ones() {
+    let spare = Spare::default();
+    spare.keep(Vec::with_capacity(2 * SPARE_MIN));
+    spare.keep(Vec::with_capacity(SPARE_BYTES + 1));
+    assert_eq!(spare.take(SPARE_MIN).unwrap().capacity(), 2 * SPARE_MIN);
+}
+
+/// The smallest fit goes first, whatever the order they were kept in.
+#[test]
+fn the_spare_hands_out_the_best_fit_first() {
+    let spare = Spare::default();
+    for n in [2, 3, 4] {
+        spare.keep(Vec::with_capacity(n * SPARE_MIN));
+    }
+    assert_eq!(spare.take(2 * SPARE_MIN).unwrap().capacity(), 2 * SPARE_MIN);
+    assert_eq!(spare.take(2 * SPARE_MIN).unwrap().capacity(), 3 * SPARE_MIN);
+}
+
+/// A smaller large read does not take the buffer of a much bigger document,
+/// which would allocate fresh on every query; a read of its own size does.
+#[test]
+fn a_smaller_large_read_leaves_the_big_buffer_for_the_big_document() {
+    let spare = Spare::default();
+    spare.keep(Vec::with_capacity(70 * SPARE_MIN));
+    let small = fetch_buffer(&spare, &mut Vec::new(), &mut 0, 2 * SPARE_MIN);
+    assert_eq!(
+        small.capacity(),
+        2 * SPARE_MIN,
+        "a fresh buffer of its size"
+    );
+    // A document of exactly SPARE_MIN bytes is no exception.
+    let one = fetch_buffer(&spare, &mut Vec::new(), &mut 0, SPARE_MIN);
+    assert_eq!(one.capacity(), SPARE_MIN);
+    let big = fetch_buffer(&spare, &mut Vec::new(), &mut 0, 70 * SPARE_MIN);
+    assert_eq!(big.capacity(), 70 * SPARE_MIN, "the kept buffer");
+}
+
+#[test]
+fn a_large_document_reuses_the_buffer_of_an_earlier_query() {
+    for store_docs in SOURCES {
+        let tmp = tempfile::tempdir().unwrap();
+        let (big, bigger) = (vec![b'a'; 2 << 20], vec![b'b'; 3 << 20]);
+        let docs: [&[u8]; 4] = [b"printk", &big, b"zz", &bigger];
+        let fix = stage(tmp.path(), &docs, store_docs);
+        let run = |store: &mut DocStore, ids: &[usize]| {
+            let mut seen = Vec::new();
+            fetch_stream_parallel(
+                store,
+                &fix.files,
+                ids,
+                4,
+                &|_, _| (),
+                &mut |doc, raw, ()| {
+                    seen.push((doc, raw.as_ptr(), raw.to_vec()));
+                    Ok(())
+                },
+                &mut Vec::new(),
+            )
+            .unwrap();
+            seen
+        };
+        let mut first = reader(&fix);
+        let small = run(&mut first, &[0, 2]);
+        assert!(
+            first.spare.0.lock().unwrap().is_empty(),
+            "small documents keep nothing"
+        );
+        assert_eq!(small.len(), 2);
+        let one = run(&mut first, &[1, 3]);
+        assert_eq!(first.spare.0.lock().unwrap().len(), 2);
+        let mut second = first.share();
+        let two = run(&mut second, &[1, 3]);
+        for (a, b) in one.iter().zip(&two) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.2, b.2, "the same bytes");
+        }
+        let ptrs = |v: &[(usize, *const u8, Vec<u8>)]| {
+            let mut p: Vec<_> = v.iter().map(|x| x.1 as usize).collect();
+            p.sort_unstable();
+            p
+        };
+        assert_eq!(ptrs(&one), ptrs(&two), "the second query reads in place");
+        assert_eq!(two[0].2, big);
+        assert_eq!(two[1].2, bigger);
+    }
 }
 
 /// `n` docs of distinct non-empty payloads, staged as one shard.
