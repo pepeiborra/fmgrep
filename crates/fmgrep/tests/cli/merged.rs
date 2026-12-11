@@ -350,6 +350,101 @@ fn a_partial_clone_answers_and_fetches_nothing() {
         "the log holds the client's git runs"
     );
     assert!(!log.contains(r#""fetch""#), "{log}");
+    // No `.gitattributes` differs: the check of the served commit's blobs runs
+    // no `ls-tree`.
+    assert!(!log.contains(r#""ls-tree""#), "{log}");
+}
+
+/// A partial clone of a later commit lacks the `.gitattributes` blob of the
+/// served commit, which says `eol=crlf`: git reads a missing file as no
+/// attributes, so the client falls back (as it does in a full clone) and
+/// fetches nothing.
+#[test]
+fn a_partial_clone_without_the_served_attributes_falls_back() {
+    for (dir, edit, shared) in [
+        ("", false, false),
+        ("", true, false),
+        ("sub/", false, false),
+        ("sub/", false, true),
+    ] {
+        let attrs = format!("{dir}.gitattributes");
+        let a_txt = format!("{dir}a.txt");
+        let files = [
+            (attrs.as_str(), "*.txt eol=crlf\n"),
+            (a_txt.as_str(), "printk a\n"),
+        ];
+        let mut r = Remote::built(&[], &files, |s, origin| {
+            for p in ["a.txt", "sub/a.txt"] {
+                if origin.join(p).exists() {
+                    std::fs::remove_file(origin.join(p)).unwrap();
+                    s.git(origin, &["checkout", "--", p]);
+                }
+            }
+        });
+        let blob = r.s.git(&r.origin, &["rev-parse", &format!("HEAD:{attrs}")]);
+        r.s.git(&r.origin, &["config", "uploadpack.allowFilter", "true"]);
+        if edit {
+            r.s.write(&r.origin, &[(attrs.as_str(), "*.txt eol=lf\n")]);
+        } else {
+            std::fs::remove_file(r.origin.join(&attrs)).unwrap();
+        }
+        r.s.write(&r.origin, &[(a_txt.as_str(), "printk a\n")]);
+        r.s.commit(&r.origin, "later");
+        let url = format!("file://{}", r.origin.display());
+        r.s.git(
+            r.s.tmp.path(),
+            &["clone", "-q", "--filter=blob:none", &url, "partial"],
+        );
+        r.client = std::fs::canonicalize(r.s.path("partial")).unwrap();
+        let list = ["rev-list", "--objects", "--missing=print", "--all"];
+        let missing = r.s.git(&r.client, &list);
+        assert!(
+            missing.contains(&format!("?{}", blob.trim_end())),
+            "{missing}"
+        );
+        assert_eq!(std::fs::read(r.client.join(&a_txt)).unwrap(), b"printk a\n");
+        if shared {
+            // A checkout with no promisor settings of its own.
+            let clone = ["clone", "-q", "--shared", "partial", "shared"];
+            r.s.git(r.s.tmp.path(), &clone);
+            r.client = std::fs::canonicalize(r.s.path("shared")).unwrap();
+        }
+        let out = r.search(&r.client, &["-l", r"\r"]);
+        assert_eq!(stdout(&out), format!("{a_txt}\n"), "{dir} {edit} {shared}");
+        let why = "cannot read the attributes of the served commit";
+        let err = stderr(&out);
+        assert!(err.contains(why), "{dir} {edit} {shared}: {err}");
+        // It names the file and the way to fetch it.
+        assert!(
+            err.contains(&format!("{attrs} is not in this clone")),
+            "{err}"
+        );
+        assert!(err.contains(&format!(":{attrs}`")), "{err}");
+        if !shared {
+            assert_eq!(r.s.git(&r.client, &list), missing);
+        }
+    }
+}
+
+/// A partial clone at the served commit holds its `.gitattributes` blob: with
+/// that file deleted, the check finds the blob and the search merges.
+#[test]
+fn a_partial_clone_that_holds_the_served_attributes_merges() {
+    let files = [
+        (".gitattributes", "*.txt eol=lf\n"),
+        ("a.txt", "printk a\n"),
+    ];
+    let mut r = Remote::built(&[], &files, |_, _| {});
+    r.s.git(&r.origin, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", r.origin.display());
+    let clone = ["clone", "-q", "--filter=blob:none", &url, "partial"];
+    r.s.git(r.s.tmp.path(), &clone);
+    r.client = std::fs::canonicalize(r.s.path("partial")).unwrap();
+    std::fs::remove_file(r.client.join(".gitattributes")).unwrap();
+    r.s.write(&r.client, &[("b.txt", "printk b\n")]);
+    let out = r.search(&r.client, &["-l", "printk"]);
+    assert!(!stderr(&out).contains("ignored"), "{}", stderr(&out));
+    assert!(stdout(&out).contains("b.txt"), "{}", stdout(&out));
 }
 
 /// An ignore file that differs from the served commit: the client searches
@@ -1952,4 +2047,246 @@ fn a_link_in_a_served_repository_is_searched_as_its_target() {
     assert_eq!(stdout(&out), "lnk\n", "{}", stderr(&out));
     assert_eq!(stderr(&out), "");
     assert_eq!(out.status.code(), Some(0));
+}
+
+/// A macro of the global attributes file, used from `info/attributes`, can
+/// undo the commit's `eol=crlf`: a file checked out again holds LF, git
+/// status is clean, and neither the commit's, the index's nor HEAD's
+/// attributes tell. While a `.gitattributes` differs, the client answers as
+/// served and says so.
+#[test]
+fn a_global_macro_used_in_info_attributes_falls_back_while_attributes_differ() {
+    let files = [
+        (".gitattributes", "*.txt eol=crlf\n"),
+        ("a.txt", "printk a\n"),
+        ("b.txt", "other\n"),
+    ];
+    let r = Remote::built(&[], &files, |s, origin| {
+        for name in ["a.txt", "b.txt"] {
+            std::fs::remove_file(origin.join(name)).unwrap();
+            s.git(origin, &["checkout", "--", name]);
+        }
+    });
+    if !r.s.has_check_attr_source() {
+        return;
+    }
+    r.s.write(
+        &r.s.path("config"),
+        &[("git/attributes", "[attr]lfonly eol=lf\n")],
+    );
+    r.s.write(&r.client, &[(".git/info/attributes", "*.txt lfonly\n")]);
+    std::fs::remove_file(r.client.join("a.txt")).unwrap();
+    r.s.git(&r.client, &["checkout", "--", "a.txt"]);
+    assert_eq!(
+        std::fs::read(r.client.join("a.txt")).unwrap(),
+        b"printk a\n"
+    );
+    r.s.write(
+        &r.client,
+        &[(".gitattributes", "*.txt eol=crlf\n*.png binary\n")],
+    );
+    let out = r.search(&r.client, &["-l", r"printk a\r"]);
+    let why = "git converts files (the attribute text or eol or crlf or ident or \
+               working-tree-encoding applies to .gitattributes)";
+    assert_eq!(stderr(&out), crate::remote::ignored(why));
+    assert_eq!(stdout(&out), "a.txt\n");
+}
+
+/// A blank before `[attr]` in the commit's `.gitattributes` still defines the
+/// macro, as for git: used from `info/attributes` it can stand for
+/// `eol=crlf`, and the client answers as served.
+#[test]
+fn a_macro_defined_after_a_blank_and_used_in_info_attributes_falls_back() {
+    let files = [
+        (".gitattributes", " [attr]win text eol=crlf\n"),
+        ("a.c", "printk a\n"),
+        ("b.c", "other\n"),
+    ];
+    let r = Remote::built(&[], &files, |s, origin| {
+        std::fs::remove_file(origin.join("a.c")).unwrap();
+        s.git(origin, &["checkout", "--", "a.c"]);
+    });
+    if !r.s.has_check_attr_source() {
+        return;
+    }
+    r.s.write(&r.client, &[(".git/info/attributes", "*.c win\n")]);
+    std::fs::remove_file(r.client.join("a.c")).unwrap();
+    r.s.git(&r.client, &["checkout", "--", "a.c"]);
+    assert_eq!(
+        std::fs::read(r.client.join("a.c")).unwrap(),
+        b"printk a\r\n"
+    );
+    r.s.write(&r.client, &[("b.c", "printk b\n")]);
+    let out = r.search(&r.client, &["-l", r"printk a\r"]);
+    assert!(
+        stderr(&out).contains("local changes are ignored"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+/// A rule in `info/attributes` that converts nothing, beside a tracked
+/// `.gitattributes` that no one edited, is no reason to fall back: the
+/// local edit merges.
+#[test]
+fn an_info_rule_that_converts_nothing_beside_an_unedited_attributes_file_merges() {
+    let files = [
+        (".gitattributes", "*.png binary\n"),
+        ("a.txt", "printk a\n"),
+        ("b.txt", "other\n"),
+    ];
+    let r = Remote::new(&files);
+    r.s.write(&r.client, &[(".git/info/attributes", "*.c diff=cpp\n")]);
+    r.s.write(&r.client, &[("b.txt", "printk b\n")]);
+    let out = r.search(&r.client, &["-l", "printk"]);
+    assert_eq!(r.warnings(&out), "");
+    assert_eq!(stdout(&out), "a.txt\nb.txt\n");
+}
+
+/// A clone whose `.gitattributes` differs from the served commit's in a way
+/// that converts nothing, and a new file. `config` sets up the command.
+fn attributes_differ_without_a_conversion(
+    run: impl Fn(&Remote) -> std::process::Output,
+) -> (Remote, std::process::Output) {
+    let files = [
+        (".gitattributes", "*.c diff=cpp\n"),
+        ("a.c", "printk a\n"),
+        ("b.c", "other\n"),
+    ];
+    let r = Remote::new(&files);
+    r.s.write(
+        &r.client,
+        &[
+            (".gitattributes", "*.c diff=cpp\n*.h diff=cpp\n"),
+            ("z.c", "printk z\n"),
+        ],
+    );
+    let out = run(&r);
+    (r, out)
+}
+
+/// `ls-tree` runs under git's own pathspec variables: `GIT_ICASE_PATHSPECS`
+/// or `GIT_GLOB_PATHSPECS` in the environment made it fail, and the search
+/// fell back to the served answer for no reason.
+#[test]
+fn a_pathspec_variable_in_the_environment_does_not_make_the_client_fall_back() {
+    for var in ["GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS"] {
+        let (_, out) = attributes_differ_without_a_conversion(|r| {
+            r.tried(|| {
+                (r.command(&r.addr, &r.client, &["-l", "printk"]))
+                    .env(var, "1")
+                    .output()
+                    .expect("spawn fmgrep")
+            })
+        });
+        assert!(!stderr(&out).contains("ignored"), "{var}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "a.c\nz.c\n", "{var}");
+    }
+}
+
+/// A `git` in a directory of the sandbox that runs `check` (a shell test on
+/// its arguments) before the real one: it fails with `message`.
+fn git_that_refuses(r: &Remote, check: &str, message: &str) -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("git on PATH");
+    let bin = r.s.path("refusing-git");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        "#!/bin/sh\n{check} && {{ echo '{message}' >&2; exit 129; }}\nexec {} \"$@\"\n",
+        real.display()
+    );
+    std::fs::write(bin.join("git"), script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap()
+}
+
+/// `ls-tree --format` is git 2.36: before it the check failed and the client
+/// fell back. `-l` is older.
+#[cfg(unix)]
+#[test]
+fn a_git_without_ls_tree_format_does_not_make_the_client_fall_back() {
+    let (_, out) = attributes_differ_without_a_conversion(|r| {
+        let path = git_that_refuses(
+            r,
+            "case \"$*\" in *--format*) true;; *) false;; esac",
+            "error: unknown option format",
+        );
+        r.tried(|| {
+            (r.command(&r.addr, &r.client, &["-l", "printk"]))
+                .env("PATH", &path)
+                .output()
+                .expect("spawn fmgrep")
+        })
+    });
+    assert!(!stderr(&out).contains("ignored"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "a.c\nz.c\n");
+}
+
+/// Thousands of differing `.gitattributes` files make a long argument list
+/// for `ls-tree`; past the system's limit it fails with E2BIG. The paths go
+/// in chunks, so that no run gets more than a thousand.
+#[cfg(unix)]
+#[test]
+fn many_differing_attributes_files_do_not_make_the_client_fall_back() {
+    const DIRS: usize = 2500;
+    let mut names = Vec::new();
+    for i in 0..DIRS {
+        names.push(format!("d{i:04}/.gitattributes"));
+    }
+    let mut files: Vec<(&str, &str)> = names
+        .iter()
+        .map(|n| (n.as_str(), "*.c diff=cpp\n"))
+        .collect();
+    files.push(("a.c", "printk a\n"));
+    let r = Remote::new(&files);
+    let edits: Vec<(&str, &str)> = names
+        .iter()
+        .map(|n| (n.as_str(), "*.c diff=cpp\n*.h diff=cpp\n"))
+        .collect();
+    r.s.write(&r.client, &edits);
+    r.s.write(&r.client, &[("z.c", "printk z\n")]);
+    // A git that, like the system's, refuses a long argument list.
+    let path = git_that_refuses(
+        &r,
+        "[ $# -gt 1100 ]",
+        "fatal: cannot run git (Argument list too long)",
+    );
+    let out = r.tried(|| {
+        (r.command(&r.addr, &r.client, &["-l", "printk"]))
+            .env("PATH", &path)
+            .output()
+            .expect("spawn fmgrep")
+    });
+    assert!(!stderr(&out).contains("ignored"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "a.c\nz.c\n");
+}
+
+/// The served commit converts `*.txt` through a filter; the client's HEAD, a
+/// later commit, dropped that and rewrote `a.txt`. That file differs from the
+/// commit, so it is searched from the client's disk and the commit's
+/// conversion of it is no reason to fall back: `b.c`, edited, is found too.
+#[test]
+fn a_file_of_the_skip_list_is_not_refused_for_the_served_commits_conversion() {
+    let files = [
+        (".gitattributes", "*.txt filter=up\n"),
+        ("a.txt", "printk a\n"),
+        ("b.c", "printk b\n"),
+    ];
+    let mut r = Remote::built(&[], &files, |_, _| {});
+    r.s.git(&r.origin, &["rm", "-q", ".gitattributes"]);
+    r.s.write(&r.origin, &[("a.txt", "printk a again\n")]);
+    r.s.commit(&r.origin, "later");
+    let url = format!("file://{}", r.origin.display());
+    r.s.git(r.s.tmp.path(), &["clone", "-q", &url, "later"]);
+    r.client = std::fs::canonicalize(r.s.path("later")).unwrap();
+    r.s.git(&r.client, &["config", "filter.up.smudge", "cat"]);
+    r.s.git(&r.client, &["config", "filter.up.clean", "cat"]);
+    r.s.write(&r.client, &[("b.c", "printk b again\n")]);
+    let out = r.search(&r.client, &["-l", "printk"]);
+    assert!(!stderr(&out).contains("ignored"), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "a.txt\nb.c\n");
 }

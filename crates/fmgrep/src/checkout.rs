@@ -174,14 +174,7 @@ pub fn changes(
         Some(_) => {}
     }
     let (digest, attrs_as_tracked, has_attrs) = tracked_info(top)?;
-    let attributes = (skip.iter()).any(|p| p.rsplit('/').next() == Some(".gitattributes"));
-    converts(
-        top,
-        held.listed,
-        attributes || !attrs_as_tracked,
-        has_attrs,
-        commit,
-    )?;
+    converts(top, held.listed, &skip, attrs_as_tracked, has_attrs, commit)?;
     // An ignore file that differs can change which files of its directory
     // an index holds: the whole directory is searched here. So is a path
     // that is a directory now, as a tracked file replaced by one: git
@@ -386,12 +379,14 @@ pub fn tracked_info(top: &Path) -> Result<(String, bool, bool), String> {
 /// what cannot be told that way. Two conversions pass: one that changes nothing (`text`
 /// where the checkout form of a text file is its blob), and `eol=crlf`
 /// when only the commit's `.gitattributes` files set it, so that every
-/// clone writes the same bytes. `attrs_differ`: some `.gitattributes` file
-/// is not as the served `commit` has it.
+/// clone writes the same bytes. `skip`: the paths that differ from the
+/// served `commit`; `attrs_as_tracked`: every `.gitattributes` on disk is
+/// tracked, and every tracked one is on disk.
 pub fn converts(
     top: &Path,
     held: Option<&[u8]>,
-    attrs_differ: bool,
+    skip: &[String],
+    attrs_as_tracked: bool,
     has_attrs: bool,
     commit: &str,
 ) -> Result<(), String> {
@@ -444,12 +439,16 @@ pub fn converts(
         }
     }
     let crlf_native = crlf_native(&get)?;
+    let attrs: Vec<&str> = (skip.iter().map(String::as_str))
+        .filter(|p| p.rsplit('/').next() == Some(".gitattributes"))
+        .collect();
     let found = match unfixed(
         &repo,
         listed,
         &full,
+        skip,
         crlf_native,
-        attrs_differ,
+        (!attrs.is_empty() || !attrs_as_tracked).then_some(&attrs[..]),
         has_attrs,
         commit,
         &get,
@@ -630,11 +629,13 @@ fn check_attr(
 /// any) whose conversion is not one that the commit alone fixes:
 /// `eol=crlf` alone (no `ident`, `crlf` or unset `text`) when no
 /// `.gitattributes` differs from the commit's, `attr.tree` and
-/// `GIT_ATTR_SOURCE` are unset, `info/attributes` holds no pattern, and the
-/// global and system files change no answer. Where a `.gitattributes` differs,
+/// `GIT_ATTR_SOURCE` are unset, `info/attributes` converts nothing (where a
+/// `.gitattributes` differs, it holds no pattern), and the global and system
+/// files change no answer. Where a `.gitattributes` differs,
 /// the bytes on disk may have been written with the attributes of `commit`,
 /// the index, or the client's HEAD before an attributes change was staged.
-/// `git check-attr` reads each source. With
+/// `git check-attr` reads each source, and `ls-tree` checks that the
+/// commit's differing `.gitattributes` blobs are present. With
 /// `attr.tree` or `GIT_ATTR_SOURCE` set, one more run reads that source.
 /// Otherwise the attributes come from the files of the work tree.
 #[allow(clippy::too_many_arguments)]
@@ -642,19 +643,25 @@ fn unfixed(
     repo: &vcs::Repo,
     listed: &[u8],
     full: &[(String, Values)],
+    skip: &[String],
     crlf_native: bool,
-    attrs_differ: bool,
+    attrs: Option<&[&str]>,
     has_attrs: bool,
     commit: &str,
     get: &dyn Fn(&str) -> Result<String, String>,
 ) -> Result<Option<(String, String)>, String> {
     let from_tree = std::env::var_os("GIT_ATTR_SOURCE").is_some() || get("attr.tree")? != "false";
-    let moved = attrs_differ || from_tree;
+    let moved = attrs.is_some() || from_tree;
     let filters = &vcs::filter_names(listed);
     let dot = || Some((".gitattributes".to_owned(), attribute(&[], "", crlf_native)));
-    // The first tracked file that `all` converts, and how.
+    // The first tracked file that `all` converts, and how: not one on the
+    // skip list, which is read from the client's disk, whatever the bytes of
+    // the commit's checkout were.
+    let skipped: std::collections::HashSet<&str> = skip.iter().map(String::as_str).collect();
     let first = |all: &[(String, Values)]| {
-        (all.iter()).find_map(|(p, v)| Some((p.clone(), conversion(v, crlf_native, filters)?)))
+        (all.iter())
+            .filter(|(p, _)| !skipped.contains(p.as_str()))
+            .find_map(|(p, v)| Some((p.clone(), conversion(v, crlf_native, filters)?)))
     };
     if from_tree {
         // Git reads the attributes of a tree, not of the work tree: it says
@@ -665,7 +672,22 @@ fn unfixed(
             None => return Ok(dot()),
         }
     }
-    let has_info = crate::served::has_pattern(&repo.path("info/attributes"));
+    // Where a `.gitattributes` differs, any pattern in info/attributes may
+    // stand for a conversion, by a macro of a file that no scan here follows.
+    // Else the top `.gitattributes` is the commit's, on disk, and a macro of
+    // a global or system file is caught by comparing the answers without them.
+    let info = repo.path("info/attributes");
+    let has_info = match moved {
+        true => crate::served::has_pattern(&info),
+        false => {
+            let top = || {
+                std::fs::read(repo.top().join(".gitattributes"))
+                    .into_iter()
+                    .collect()
+            };
+            crate::served::converts(&info, top)
+        }
+    };
     let hit = |v: &Values| v.ident == Value::Set || crlf_attribute(v, crlf_native).is_some();
     let named = |path: &str| Some((path.to_owned(), attribute(full, path, crlf_native)));
     let hits: Vec<&(String, Values)> = full.iter().filter(|(_, v)| hit(v)).collect();
@@ -688,7 +710,53 @@ fn unfixed(
                 }
             }
             // info/attributes can hide a tree's original conversion.
-            return Ok(if has_info { dot() } else { None });
+            if has_info {
+                return Ok(dot());
+            }
+            // Git reads an attributes file that a partial clone lacks as
+            // empty; `ls-tree -l` prints `BAD` for its size, and fetches
+            // nothing. `-l -z`, not `--format`, which git before 2.36 lacks;
+            // paths in chunks, so that the argument list stays short; and
+            // the pathspec variables of the environment overridden, so that
+            // none of them clashes with the literal one.
+            let env = [
+                ("GIT_LITERAL_PATHSPECS", "1"),
+                ("GIT_GLOB_PATHSPECS", "0"),
+                ("GIT_NOGLOB_PATHSPECS", "0"),
+                ("GIT_ICASE_PATHSPECS", "0"),
+                ("GIT_NO_LAZY_FETCH", "1"),
+            ];
+            for chunk in attrs
+                .filter(|a| !a.is_empty())
+                .unwrap_or_default()
+                .chunks(1000)
+            {
+                let mut args = vec!["ls-tree", "-l", "-z", commit, "--"];
+                args.extend(chunk);
+                let cannot = |why: &str| {
+                    format!(
+                        "cannot read the attributes of the served commit {} ({why})",
+                        short(commit)
+                    )
+                };
+                let out = vcs::git_with_input(repo.top(), &args, &env, b"")
+                    .map_err(|why| cannot(&why))?;
+                for record in vcs::records(&out) {
+                    // `<mode> <type> <oid> <size>\t<path>`: the size of a blob that
+                    // the clone lacks is `BAD`.
+                    let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+                        continue;
+                    };
+                    if record[..tab].ends_with(b" BAD") {
+                        let path = String::from_utf8_lossy(&record[tab + 1..]).into_owned();
+                        return Err(cannot(&format!(
+                            "{path} is not in this clone; `git cat-file blob {}:{path}` fetches it once",
+                            short(commit)
+                        )));
+                    }
+                }
+            }
+            return Ok(None);
         }
         if !has_attrs {
             return Ok(None);

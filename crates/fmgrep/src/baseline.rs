@@ -359,9 +359,7 @@ fn since(
         if digest != rec.entries {
             let held = listed.insert(settings(top));
             let held = Some(&held[..]).filter(|l| !l.is_empty());
-            let differs = !attrs_as_tracked
-                || (skip.iter()).any(|p| p.rsplit('/').next() == Some(".gitattributes"));
-            converts(top, held, differs, has_attrs, commit).map_err(|_| asked())?;
+            converts(top, held, &skip, attrs_as_tracked, has_attrs, commit).map_err(|_| asked())?;
             rec.entries = digest;
         }
     }

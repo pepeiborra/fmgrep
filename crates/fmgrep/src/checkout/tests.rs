@@ -341,5 +341,5 @@ fn attr_tree_ignores_non_converting_attributes() {
     crate::vcs::git(&top, &args).unwrap();
     let head = crate::vcs::line(crate::vcs::git(&top, &["rev-parse", "HEAD"]).unwrap()).unwrap();
     crate::vcs::git(&top, &["config", "attr.tree", "HEAD"]).unwrap();
-    assert_eq!(super::converts(&top, None, false, true, &head), Ok(()));
+    assert_eq!(super::converts(&top, None, &[], true, true, &head), Ok(()));
 }
