@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 mod commit;
 mod git;
+mod globalwarn;
 mod merged;
 mod paths;
 mod pinned;
