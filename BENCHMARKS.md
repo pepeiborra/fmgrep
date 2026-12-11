@@ -56,8 +56,8 @@ listed under the run's results, not failures.
   build`, with the probes and the 200 ms pauses between them: 0.4 s
   between the last three). fmgrep's and tgrep's `ready` start after
   their index is built, so elgrep's `ready` minus its `index build` is
-  the number to compare with theirs: on aosp 34.00 s, against 971 ms for
-  fmgrep and 36.04 s for tgrep. Then one
+  the number to compare with theirs: on aosp 31.58 s, against 1.43 s for
+  fmgrep and 34.32 s for tgrep. Then one
   `eg -n --no-heading` process per query reads the index itself, after the
   daemon vouches that the tree has not changed. Every query runs with
   `--debug`, which names any query eg scanned without the index; a note
@@ -86,7 +86,8 @@ with no server runs `fmgrep status DIR` instead, as above.
 Before the rows, `scripts/bench.sh` has watchman watch the checkout and
 waits until watchman has crawled it
 ([File monitor](docs/benchmark.md#file-monitor)); fmgrep runs with its
-defaults. The elgrep row alone runs without that watch.
+defaults. The elgrep row runs without that watch, and on aosp so does the
+tgrep row before it.
 Latency is spawn to exit, process start-up and printing included. `p50` is
 the lower median over the literal, the regex, the intersection or the
 `-i` queries, beside their mean; `all` is over every query.
@@ -100,8 +101,8 @@ average at the row's start and end (the harness marks 4 or more with
 | corpus | commit | files | text | queries (literal / regex / intersection / -i) |
 |---|---|--:|--:|--:|
 | linux | `5878583` | 95926 | 1.53 GB | 121 (92 / 13 / 8 / 8) |
-| chromium | `e2c5a77` | 460698 | 2.84 GB | 54 (30 / 8 / 8 / 8) |
-| aosp | `android-17.0.0_r1` | 1253798 | 17.37 GB | 54 (30 / 8 / 8 / 8) |
+| chromium | `e2c5a77` | 460962 | 2.84 GB | 54 (30 / 8 / 8 / 8) |
+| aosp | `android-17.0.0_r1` | 1255240 | 17.39 GB | 54 (30 / 8 / 8 / 8) |
 
 aosp is the Android Open Source Project's platform source at release tag
 `android-17.0.0_r1`, assembled by the repo tool from the platform
@@ -133,13 +134,13 @@ hold both.
 
 AWS i4i.4xlarge spot instance (16 vCPUs, Intel Xeon Platinum 8375C at 2.90
 GHz, 123 GiB, local NVMe formatted ext4), Ubuntu 24.04, kernel 7.0 with its
-default inotify limits. fmgrep 0.1.0 (release build of the tip of the open
-pull requests, up to the one this commit is in, with the command line of
+default inotify limits. fmgrep 0.3.0 (release build of `cfba771`, the 0.3.0
+release candidate before its last review fixes, with the command line of
 rg: one PATTERN, a regex by default, `-F` for a literal, `-e` for several),
 ripgrep 15.2.0, tgrep 1.0.8, elgrep 1.0.0, watchman v2026.11.09.00 (the
 prebuilt release). Every row of
 the three tables comes from one run of `scripts/bench.sh` per tree, all on
-one instance, measured 2026-11-22 (UTC), searching the checkout in place.
+one instance, measured 2026-12-11 (UTC), searching the checkout in place.
 The page cache was dropped before each tree and the tree read once.
 [scripts/ec2-bench.sh](scripts/ec2-bench.sh) runs the benchmark on such
 an instance.
@@ -150,50 +151,47 @@ an instance.
 
 | row | index build | index size | ready | literal p50 | literal mean | regex p50 | regex mean | intersection p50 | intersection mean | -i p50 | -i mean | all p50 | all mean | query footprint | query RSS | index peak RSS | load1 |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| rg | - | - | - | 112 ms | 113 ms | 115 ms | 117 ms | 119 ms | 229 ms | 131 ms | 183 ms | 113 ms | 126 ms | 10.11 MB | 15.61 MB | - | 12.83->12.57! |
-| fmgrep | 17.93 s | 1.11 GB | 99.8 ms | 4.07 ms | 5.11 ms | 7.98 ms | 14.0 ms | 6.67 ms | 10.2 ms | 18.5 ms | 19.2 ms | 4.90 ms | 7.34 ms | 174.24 MB | 1.25 GB | 6.54 GB | 12.57->12.47! |
-| fmgrep `--store-docs` | 27.09 s | 2.64 GB | 9.72 ms | 4.84 ms | 5.51 ms | 8.50 ms | 13.2 ms | 6.96 ms | 10.7 ms | 13.6 ms | 14.3 ms | 5.47 ms | 7.26 ms | 186.20 MB | 1.26 GB | 6.08 GB | 12.47->11.98! |
-| fmgrep, no server | 17.39 s | 1.11 GB | - | 13.0 ms | 13.8 ms | 17.9 ms | 25.1 ms | 17.3 ms | 20.6 ms | 27.8 ms | 30.7 ms | 13.1 ms | 16.6 ms | 187.70 MB | 1.03 GB | 7.61 GB | 11.98->13.90! |
-| tgrep | 14.41 s | 1.02 GB | 1.85 s | 21.1 ms | 28.0 ms | 41.2 ms | 64.8 ms | 136 ms | 617 ms | 147 ms | 501 ms | 26.2 ms | 102 ms | 2.21 GB | 2.27 GB | 296.66 MB | 13.90->9.61! |
-| elgrep | 27.80 s | 1.39 GB | 28.23 s | 9.80 ms | 10.7 ms | 23.7 ms | 22.6 ms | 38.6 ms | 1.23 s | 53.4 ms | 922 ms | 10.8 ms | 153 ms | 10.45 MB | 389.22 MB | 7.22 GB | 9.61->8.09! |
+| rg | - | - | - | 113 ms | 114 ms | 115 ms | 117 ms | 120 ms | 225 ms | 132 ms | 181 ms | 113 ms | 126 ms | 9.96 MB | 15.47 MB | - | 1.48->2.93 |
+| fmgrep | 21.04 s | 1.11 GB | 94.6 ms | 4.15 ms | 5.16 ms | 8.67 ms | 14.5 ms | 6.93 ms | 10.6 ms | 16.6 ms | 19.1 ms | 4.87 ms | 7.44 ms | 204.84 MB | 1.29 GB | 6.97 GB | 2.93->6.30! |
+| fmgrep `--store-docs` | 26.53 s | 2.64 GB | 5.66 ms | 3.71 ms | 4.42 ms | 6.51 ms | 10.4 ms | 6.02 ms | 9.34 ms | 12.3 ms | 13.3 ms | 4.38 ms | 5.98 ms | 224.88 MB | 1.32 GB | 5.30 GB | 6.30->7.97! |
+| fmgrep, no server | 21.58 s | 1.11 GB | - | 8.72 ms | 9.80 ms | 13.0 ms | 20.0 ms | 12.0 ms | 15.4 ms | 22.6 ms | 25.7 ms | 8.76 ms | 12.3 ms | 186.02 MB | 1.01 GB | 6.44 GB | 7.97->9.97! |
+| tgrep | 14.11 s | 1.02 GB | 1.83 s | 20.3 ms | 28.5 ms | 39.8 ms | 57.1 ms | 128 ms | 602 ms | 148 ms | 493 ms | 25.8 ms | 100 ms | 2.21 GB | 2.28 GB | 309.39 MB | 9.97->7.45! |
+| elgrep | 27.56 s | 1.39 GB | 27.98 s | 9.77 ms | 10.8 ms | 22.6 ms | 22.5 ms | 37.5 ms | 1.22 s | 53.4 ms | 916 ms | 10.9 ms | 152 ms | 10.14 MB | 395.76 MB | 6.83 GB | 7.45->7.43! |
 
 tgrep printed the same lines as rg on all 121 queries.
 
 elgrep answered 7 of the 121 queries by scanning: its index refuses a
 pattern that selects over 30% of the files.
 
-elgrep differed from rg on 6 intersections, missing lines in files that
-hold both sides: `-i static AND devm_platform_ioremap_resource` (26339
-lines missed in 748 files), `static AND devm_platform_ioremap_resource`
-(17520 in 438), `int AND kmem_cache_create` (3250 in 38), `return AND
-kvzalloc` (1004 in 13), `include AND alloc_pages_node` (299 in 15) and
-`MARGINING AND PERFCOUNTER` (197 in 1).
+elgrep differed from rg on 2 intersections, missing lines in files that
+hold both sides: `static AND devm_platform_ioremap_resource` (85 lines
+missed in 4 files) and `MARGINING AND PERFCOUNTER` (197 in 1).
 Which intersections it misses, and how much, changes from run to run.
 
 ### chromium
 
 | row | index build | index size | ready | literal p50 | literal mean | regex p50 | regex mean | intersection p50 | intersection mean | -i p50 | -i mean | all p50 | all mean | query footprint | query RSS | index peak RSS | load1 |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| rg | - | - | - | 494 ms | 509 ms | 490 ms | 508 ms | 480 ms | 510 ms | 509 ms | 524 ms | 498 ms | 511 ms | 99.10 MB | 104.58 MB | - | 8.23->8.33! |
-| fmgrep | 38.04 s | 2.22 GB | 103 ms | 24.6 ms | 49.8 ms | 30.0 ms | 62.9 ms | 4.45 ms | 4.91 ms | 9.95 ms | 15.2 ms | 12.1 ms | 40.0 ms | 106.64 MB | 2.32 GB | 8.66 GB | 8.33->10.94! |
-| fmgrep `--store-docs` | 44.20 s | 5.06 GB | 20.7 ms | 18.4 ms | 32.6 ms | 19.1 ms | 40.3 ms | 5.29 ms | 5.50 ms | 8.64 ms | 11.0 ms | 9.74 ms | 26.5 ms | 147.33 MB | 2.36 GB | 7.26 GB | 10.94->11.94! |
-| fmgrep, no server | 43.09 s | 2.22 GB | - | 50.8 ms | 79.7 ms | 55.6 ms | 91.5 ms | 28.6 ms | 28.8 ms | 35.0 ms | 39.6 ms | 37.7 ms | 68.0 ms | 112.55 MB | 2.19 GB | 8.96 GB | 11.94->11.02! |
-| tgrep | 39.29 s | 2.77 GB | 12.02 s | 191 ms | 436 ms | 510 ms | 859 ms | 161 ms | 401 ms | 143 ms | 585 ms | 206 ms | 515 ms | 6.53 GB | 6.55 GB | 1.06 GB | 11.02->4.03! |
-| elgrep | 61.02 s | 3.23 GB | 61.46 s | 47.5 ms | 88.7 ms | 54.9 ms | 134 ms | 188 ms | 1.37 s | 77.1 ms | 882 ms | 58.2 ms | 403 ms | 67.52 MB | 608.77 MB | 16.07 GB | 4.03->6.91! |
+| rg | - | - | - | 487 ms | 501 ms | 491 ms | 503 ms | 478 ms | 500 ms | 513 ms | 521 ms | 494 ms | 504 ms | 90.58 MB | 96.09 MB | - | 4.29->7.56! |
+| fmgrep | 38.76 s | 2.22 GB | 95.7 ms | 25.8 ms | 51.2 ms | 31.0 ms | 65.5 ms | 4.23 ms | 4.74 ms | 9.82 ms | 15.2 ms | 12.7 ms | 41.1 ms | 219.70 MB | 2.44 GB | 9.42 GB | 7.56->11.00! |
+| fmgrep `--store-docs` | 39.28 s | 5.06 GB | 15.2 ms | 17.8 ms | 33.6 ms | 19.5 ms | 41.2 ms | 3.98 ms | 4.37 ms | 8.91 ms | 11.0 ms | 10.3 ms | 27.0 ms | 230.38 MB | 2.45 GB | 8.63 GB | 11.00->12.78! |
+| fmgrep, no server | 37.23 s | 2.22 GB | - | 30.3 ms | 60.2 ms | 37.6 ms | 74.2 ms | 8.73 ms | 9.27 ms | 12.7 ms | 20.0 ms | 18.5 ms | 48.8 ms | 146.53 MB | 2.19 GB | 8.30 GB | 12.78->12.42! |
+| tgrep | 38.83 s | 2.77 GB | 11.67 s | 186 ms | 427 ms | 505 ms | 853 ms | 157 ms | 392 ms | 140 ms | 572 ms | 198 ms | 507 ms | 6.54 GB | 6.56 GB | 1.05 GB | 12.42->4.63! |
+| elgrep | 59.88 s | 3.23 GB | 60.32 s | 48.4 ms | 90.0 ms | 53.5 ms | 135 ms | 189 ms | 1.34 s | 77.2 ms | 851 ms | 55.6 ms | 394 ms | 67.55 MB | 607.75 MB | 15.80 GB | 4.63->6.51! |
 
 tgrep printed the same lines as rg on all 54 queries.
 
 elgrep answered 1 of the 54 queries by scanning: its index refuses a
 pattern that selects over 30% of the files. It differed from rg on 8
-intersections, missing 2 to 416 lines each: `std::unique_ptr AND
-blink::LocalFrame` (416 lines in 39 files), `DCHECK AND net::URLRequest`
-(311 in 20), `-i DCHECK AND net::URLRequest` (278 in 17), `TODO AND
-blink::LocalFrame` (248 in 35), `std::vector AND net::URLRequest` (246
-in 29), `-i std::vector AND net::URLRequest` (246 in 29),
+intersections, missing 2 to 1212 lines each: `std::vector AND
+net::URLRequest` (1212 lines in 83 files), `-i std::vector AND
+net::URLRequest` (1212 in 83), `-i DCHECK AND net::URLRequest` (966 in
+61), `std::unique_ptr AND blink::LocalFrame` (551 in 61), `DCHECK AND
+net::URLRequest` (326 in 23), `TODO AND blink::LocalFrame` (291 in 47),
 `CurrencyExtendedData AND UnitsDisplayNames` (2 in 1) and `-i
 CurrencyExtendedData AND UnitsDisplayNames` (2 in 1).
 
-elgrep's index build, 61.02 s, ran without watchman's watch of the tree.
+elgrep's index build, 59.88 s, ran without watchman's watch of the tree.
 With the watch, a cookie file that watchman wrote into `.git` during the
 build made eg-indexd build a second time before it answered, about 9 s
 more.
@@ -202,30 +200,32 @@ more.
 
 | row | index build | index size | ready | literal p50 | literal mean | regex p50 | regex mean | intersection p50 | intersection mean | -i p50 | -i mean | all p50 | all mean | query footprint | query RSS | index peak RSS | load1 |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| rg | - | - | - | 1.52 s | 1.52 s | 1.53 s | 1.56 s | 1.48 s | 1.48 s | 1.62 s | 1.60 s | 1.52 s | 1.53 s | 336.97 MB | 342.59 MB | - | 6.99->10.93! |
-| fmgrep | 191.37 s | 12.00 GB | 971 ms | 10.8 ms | 33.2 ms | 13.1 ms | 31.1 ms | 14.9 ms | 15.1 ms | 12.6 ms | 31.5 ms | 11.9 ms | 30.0 ms | 736.41 MB | 10.48 GB | 11.30 GB | 10.93->13.36! |
-| fmgrep `--store-docs` | 195.02 s | 29.38 GB | 54.9 ms | 8.90 ms | 28.4 ms | 10.7 ms | 31.9 ms | 15.3 ms | 15.8 ms | 14.5 ms | 28.5 ms | 10.7 ms | 27.1 ms | 705.04 MB | 10.60 GB | 10.36 GB | 13.36->12.67! |
-| fmgrep, no server | 200.07 s | 12.00 GB | - | 94.5 ms | 121 ms | 98.4 ms | 120 ms | 102 ms | 103 ms | 103 ms | 118 ms | 96.7 ms | 118 ms | 677.50 MB | 8.47 GB | 10.95 GB | 12.67->12.44! |
-| tgrep | 164.73 s | 9.87 GB | 36.04 s | 143 ms | 241 ms | 520 ms | 739 ms | 519 ms | 664 ms | 535 ms | 671 ms | 293 ms | 441 ms | 28.13 GB | 28.19 GB | 2.62 GB | 12.44->1.96! |
-| elgrep | 299.62 s | 12.23 GB | 333.62 s | 40.8 ms | 45.6 ms | 53.8 ms | 65.2 ms | 157 ms | 303 ms | 303 ms | 368 ms | 53.8 ms | 134 ms | 113.71 MB | 1.00 GB | 57.74 GB | 1.96->6.86! |
+| rg | - | - | - | 1.54 s | 1.54 s | 1.57 s | 1.59 s | 1.47 s | 1.47 s | 1.62 s | 1.62 s | 1.54 s | 1.55 s | 288.61 MB | 294.11 MB | - | 5.87->10.44! |
+| fmgrep | 186.77 s | 12.02 GB | 1.43 s | 10.0 ms | 32.1 ms | 13.8 ms | 33.7 ms | 13.7 ms | 14.3 ms | 13.4 ms | 31.7 ms | 11.9 ms | 29.6 ms | 692.01 MB | 10.50 GB | 11.04 GB | 10.44->12.42! |
+| fmgrep `--store-docs` | 190.11 s | 29.41 GB | 37.6 ms | 8.18 ms | 26.8 ms | 9.07 ms | 30.3 ms | 13.2 ms | 13.6 ms | 11.8 ms | 26.2 ms | 9.32 ms | 25.3 ms | 682.66 MB | 10.55 GB | 10.68 GB | 12.42->12.26! |
+| fmgrep, no server | 191.58 s | 12.02 GB | - | 18.6 ms | 43.2 ms | 21.6 ms | 43.7 ms | 29.0 ms | 27.2 ms | 23.0 ms | 42.5 ms | 21.6 ms | 40.8 ms | 639.79 MB | 7.26 GB | 10.71 GB | 12.26->12.47! |
+| tgrep | 161.61 s | 9.87 GB | 34.32 s | 165 ms | 251 ms | 455 ms | 729 ms | 542 ms | 676 ms | 512 ms | 678 ms | 291 ms | 448 ms | 28.11 GB | 28.17 GB | 2.64 GB | 12.47->2.46! |
+| elgrep | 298.12 s | 12.23 GB | 329.70 s | 40.8 ms | 45.6 ms | 53.6 ms | 64.1 ms | 157 ms | 298 ms | 305 ms | 369 ms | 53.6 ms | 134 ms | 113.72 MB | 1007.63 MB | 57.70 GB | 2.46->9.12! |
 
 tgrep printed the same lines as rg on all 54 queries.
 
-elgrep's row ran without watchman's watch of the tree. The aosp root
+elgrep's row ran without watchman's watch of the tree, and so did the tgrep
+row before it: the run removed the watch when the tgrep row started, and
+tgrep serves with `--no-watch`. The aosp root
 holds no `.git` directory, so watchman writes its cookie files
 (`.watchman-cookie-*`) into the root, about once a minute; eg-indexd
 counts each as a change. With the watch, every build of the tree (about
 5 min) raced some, and the row's first query, which waits for a build
 that raced none, still waited after 10 min.
 
-After its first build (299.62 s), eg-indexd scanned its 12 probe searches
-over 31.39 s: it then drops the watches of the directories its walk skipped (about
-37,000: `.repo` and each project's `.git`), their events overflow the
-kernel's inotify queue (16,384 events by default), and it counts every
-path as changed until its next build. eg gives "the corpus changed since
+After its first build (298.12 s), eg-indexd scanned its 11 probe searches
+over 28.95 s: it then drops the watches of the directories its walk
+skipped (about 37,000: `.repo` and each project's `.git`), their events
+overflow the kernel's inotify queue (16,384 events by default), and it
+counts every path as changed until its next build. eg gives "the corpus changed since
 the index was published" as its reason, but nothing in the tree
 changed: the queue overflowed. The row waited for that before it
-timed a query (`ready` 333.62 s); a user would see those scans, about
+timed a query (`ready` 329.70 s); a user would see those scans, about
 2.6 s each. No timed query scanned.
 
 elgrep differed from rg on 1 query, missing lines in a file that holds
