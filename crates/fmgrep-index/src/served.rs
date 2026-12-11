@@ -88,13 +88,14 @@ pub fn early(folder: &Path) -> Before {
 
 /// The served commit of the index just built from `folder` into `output`:
 /// HEAD, unchanged since [`before`], when git status sees every tracked
-/// file, no folder the walk listed changed since, every indexed file in
-/// `files` (ascending) is a regular file of HEAD whose text is the stored
-/// one, every file of HEAD that the walk left out as binary or too large
-/// is one the index would leave out as HEAD has it, no entry is a
-/// submodule, every ignore file the walk read is one of HEAD, as HEAD has
-/// it, and no ignore file from outside the checkout changes whether the
-/// walk skips a file of HEAD's tree. Else why not.
+/// file, the regular files of HEAD that HEAD's own rules keep are exactly
+/// the indexed files plus the skipped ones, every indexed file in `files`
+/// (ascending) is a regular file of HEAD whose text is the stored one, every
+/// file of HEAD that the walk left out as binary or too large is one the index
+/// would leave out as HEAD has it, no entry is a submodule, every ignore file
+/// the walk read is one of HEAD, as HEAD has it, and no ignore file from
+/// outside the checkout changes whether the walk skips a file of HEAD's tree.
+/// Else why not.
 pub fn after(
     before: Before,
     folder: &Path,
@@ -109,28 +110,27 @@ pub fn after(
     if clean_head(&folder)? != head {
         return Err("HEAD moved during the build".to_owned());
     }
-    // After git status: a file moved away from the walk and put back
-    // before git status ran is missing from the index, and git status
-    // shows no change, but its folder's time changed.
-    for (rel, stamp) in &walk.dirs {
-        if crate::walk::stamp(&folder.join(rel)) != *stamp {
-            let rel = if rel.is_empty() { "." } else { rel };
-            return Err(format!("the folder {rel} changed during the build"));
-        }
-    }
     hides_none(&folder)?;
     // HEAD's tree, not git's index, which can change after git status.
     let listed = git(&folder, &["ls-tree", "-r", "-z", &head])?;
+    // What a walk of a clone of HEAD indexes is fixed by HEAD alone, so the
+    // walk here must have indexed those files and no other, whatever
+    // changed in this checkout while it ran.
+    let (_kept, mut rules) = head_rules(&folder, &listed, walk, output)?;
     let mut oids = Vec::with_capacity(files.len());
     let (mut left_out, mut left_oids) = (Vec::new(), Vec::new());
     let mut want = files.iter().peekable();
     let mut skips = walk.skipped.iter().peekable();
     let mut attrs = Vec::new();
+    let mut regular = Vec::new();
     for entry in entries(&listed) {
         let entry = entry?;
         no_submodule(&entry)?;
         if entry.path.rsplit(|&b| b == b'/').next() == Some(b".gitattributes") {
             attrs.push(entry.oid);
+        }
+        if let Some(file) = want.next_if(|f| f.as_bytes() < entry.path) {
+            return Err(format!("{file} is not tracked by git"));
         }
         // A skipped file that git does not track is in no checkout.
         while skips.next_if(|f| f.as_bytes() < entry.path).is_some() {}
@@ -139,30 +139,55 @@ pub fn after(
             left_oids.push(entry.oid);
             continue;
         }
-        let Some(file) = want.peek() else {
-            continue;
-        };
-        if file.as_bytes() != entry.path {
-            continue;
-        }
+        let indexed = want.next_if(|f| f.as_bytes() == entry.path);
         if !matches!(entry.mode, "100644" | "100755") {
-            return Err(format!("{file} is not a regular file of HEAD"));
+            match indexed {
+                Some(file) => return Err(format!("{file} is not a regular file of HEAD")),
+                None => continue,
+            }
         }
-        oids.push(entry.oid);
-        want.next();
+        if indexed.is_some() {
+            oids.push(entry.oid);
+        }
+        regular.push((entry.path, indexed.is_some()));
     }
     if let Some(file) = want.next() {
         return Err(format!("{file} is not tracked by git"));
     }
-    ignores_are_tracked(&folder, &listed, walk)?;
-    // Whether an attributes file of HEAD can say `eol=crlf`.
-    let mut crlf = false;
-    fmgrep_vcs::blobs(&folder, &attrs, |_, blob| {
-        crlf |= blob.windows(8).any(|w| w == b"eol=crlf");
-        Ok(())
-    })?;
-    same_text(&folder, output, &oids, files, lens, &head, crlf)?;
-    left_out_too(&folder, &left_oids, &left_out)?;
+    // The rules run beside the reads of the blobs, which wait on git.
+    let complete = |(path, indexed): (&[u8], bool)| {
+        let ignored = rules.matched(os_path(path), false).is_ignore();
+        let shown = || String::from_utf8_lossy(path).into_owned();
+        match (indexed, ignored, std::str::from_utf8(path).is_ok()) {
+            (true, true, _) => Err(format!(
+                "{} is indexed, though HEAD's rules leave it out",
+                shown()
+            )),
+            // The walk cannot read a file whose path is not UTF-8.
+            (false, false, false) => Err(format!("{} of HEAD is not UTF-8", shown())),
+            (false, false, true) => Err(format!("{} of HEAD is missing from the index", shown())),
+            _ => Ok(()),
+        }
+    };
+    let (complete, same) = std::thread::scope(|s| {
+        let complete = s.spawn(|| regular.into_iter().try_for_each(complete));
+        let same = (|| {
+            // Whether an attributes file of HEAD can say `eol=crlf`.
+            let mut crlf = false;
+            fmgrep_vcs::blobs(&folder, &attrs, |_, blob| {
+                crlf |= blob.windows(8).any(|w| w == b"eol=crlf");
+                Ok(())
+            })?;
+            same_text(&folder, output, &oids, files, lens, &head, crlf)?;
+            left_out_too(&folder, &left_oids, &left_out)
+        })();
+        let complete = complete
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e));
+        (complete, same)
+    });
+    complete?;
+    same?;
     Ok(Commit {
         vcs: "git".to_owned(),
         id: head,
@@ -190,50 +215,177 @@ fn hides_none(folder: &Path) -> Result<(), String> {
     }
 }
 
-/// Whether every ignore input of the walk is one that a checkout of HEAD
-/// has too: each ignore file below the top is a file of HEAD (`listed` is
-/// `git ls-tree -r -z HEAD`) with its blob's bytes, unchanged since the
-/// walk read it, and those outside the tree (the ancestors', the global
-/// excludes file and the checkout's `info/exclude`, wherever git keeps it)
-/// change no tracked file's verdict, see [`outside_hides`].
-fn ignores_are_tracked(folder: &Path, listed: &[u8], walk: &WalkNotes) -> Result<(), String> {
-    let mut tracked = std::collections::HashMap::new();
+/// A path of HEAD's tree as the rules see it: its bytes where paths are bytes.
+fn os_path(path: &[u8]) -> &Path {
+    #[cfg(unix)]
+    return Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path));
+    #[cfg(not(unix))]
+    return Path::new(std::str::from_utf8(path).unwrap_or_default());
+}
+
+/// A path of HEAD's tree as the walk names it; the walk cannot read a file
+/// whose path is not UTF-8.
+fn utf8(path: &[u8]) -> Result<&str, String> {
+    std::str::from_utf8(path)
+        .map_err(|_| format!("{} of HEAD is not UTF-8", String::from_utf8_lossy(path)))
+}
+
+/// The walk's rules in a clone of HEAD, once every ignore input of this
+/// walk is one that such a clone has too: each ignore file the walk read
+/// below the top is a file of HEAD (`listed` is `git ls-tree -r -z HEAD`)
+/// with its blob's bytes, unchanged since the walk read it, and those
+/// outside the tree (the ancestors', the global excludes file and the
+/// checkout's `info/exclude`, wherever git keeps it) change no tracked
+/// file's verdict, see [`outside_hides`]. The rules are HEAD's own ignore
+/// files, their blobs written at their paths in a new folder that holds
+/// nothing else, read with no rule from outside it; they hold while the
+/// folder lives, made in `scratch` (the index's own folder, on the
+/// checkout's volume when the index is there, and writable whatever
+/// `TMPDIR` is).
+///
+/// What HEAD holds that such a folder cannot (a symlink or a name that is not
+/// UTF-8 as an ignore file, a `.jj` symlink, an ignore file that a filter
+/// changes on checkout) refuses only where the walk enters the folder that
+/// holds it: a walk never reads an ignore file in a folder it does not enter.
+fn head_rules(
+    folder: &Path,
+    listed: &[u8],
+    walk: &WalkNotes,
+    scratch: &Path,
+) -> Result<(tempfile::TempDir, ignore::IncrementalIgnore), String> {
+    let mut head = std::collections::BTreeMap::new();
+    // A folder that holds a `.jj` counts as the top of a repository to the
+    // walk, whatever HEAD holds below it.
+    let mut jj = std::collections::BTreeSet::new();
+    // What HEAD holds that the scratch folder cannot, by path.
+    let mut odd: Vec<(&[u8], String)> = Vec::new();
     for entry in entries(listed) {
         let entry = entry?;
-        tracked.insert(entry.path, entry.oid);
+        let mut end = 0;
+        for part in entry.path.split(|&b| b == b'/') {
+            end += part.len();
+            if part == b".jj" {
+                if end == entry.path.len() && entry.mode == "120000" {
+                    odd.push((
+                        entry.path,
+                        format!(
+                            "the repository marker {} is a symlink in HEAD",
+                            String::from_utf8_lossy(entry.path)
+                        ),
+                    ));
+                }
+                jj.insert(&entry.path[..end]);
+            }
+            end += 1;
+        }
+        let name = entry.path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        if !crate::walk::IGNORE_FILES
+            .iter()
+            .any(|n| n.as_bytes() == name)
+        {
+            continue;
+        }
+        let path = match utf8(entry.path) {
+            Ok(path) => path,
+            Err(why) => {
+                odd.push((entry.path, why));
+                continue;
+            }
+        };
+        // A clone reads the file a link points to, which HEAD may not hold.
+        if entry.mode == "120000" {
+            odd.push((
+                entry.path,
+                format!("the ignore file {path} is a symlink in HEAD"),
+            ));
+            head.insert(path, (entry.oid, None, true));
+            continue;
+        }
+        head.insert(path, (entry.oid, None, false));
     }
     let mut outside = vec![(exclude_file(folder)?, false)];
-    let (mut read, mut oids) = (Vec::new(), Vec::new());
     for (rel, stamp) in &walk.ignores {
         match (!is_outside(rel), stamp) {
-            (true, Some(stamp)) => {
-                let Some(&oid) = tracked.get(rel.as_bytes()) else {
-                    return Err(format!("the ignore file {rel} is not tracked by git"));
-                };
-                read.push((rel, *stamp));
-                oids.push(oid);
-            }
+            (true, Some(stamp)) => match head.get_mut(rel.as_str()) {
+                // The walk read a link: it is in a folder the walk entered.
+                Some((_, _, true)) => {
+                    return Err(format!("the ignore file {rel} is a symlink in HEAD"));
+                }
+                Some((_, read, _)) => *read = Some(*stamp),
+                None => return Err(format!("the ignore file {rel} is not tracked by git")),
+            },
             (true, None) => {}
             (false, _) => outside.push((folder.join(rel), rel.starts_with("../"))),
         }
     }
     outside_hides(folder, listed, &outside)?;
-    // A filter can change an ignore file on checkout while git status
-    // shows no change.
+    let failed = |e: std::io::Error| format!("cannot write HEAD's ignore files ({e})");
+    let tmp = tempfile::Builder::new()
+        .prefix(".head-rules")
+        .tempdir_in(scratch)
+        .map_err(failed)?;
+    std::fs::create_dir(tmp.path().join(".git")).map_err(failed)?;
+    for path in jj {
+        std::fs::create_dir_all(tmp.path().join(os_path(path))).map_err(failed)?;
+    }
+    let rows: Vec<_> = head.into_iter().filter(|(_, (_, _, link))| !link).collect();
+    let oids: Vec<_> = rows.iter().map(|(_, (oid, _, _))| *oid).collect();
+    let mut differ = Vec::new();
     fmgrep_vcs::blobs(folder, &oids, |i, blob| {
-        let (rel, stamp) = read[i];
+        let (rel, (_, read, _)) = rows[i];
+        // A filter can change an ignore file on checkout while git status
+        // shows no change, whether or not the walk read it.
         let path = folder.join(rel);
         let now = std::fs::read(&path).ok();
-        if crate::walk::stamp(&path) != Some(stamp) {
+        if read.is_some_and(|stamp| crate::walk::stamp(&path) != Some(stamp)) {
             return Err(format!("the ignore file {rel} changed during the build"));
         }
-        match now == Some(blob) {
-            true => Ok(()),
-            false => Err(format!(
-                "the ignore file {rel} differs from its blob in HEAD"
-            )),
+        if now.as_ref() != Some(&blob) {
+            let why = format!("the ignore file {rel} differs from its blob in HEAD");
+            // One the walk read is in a folder it entered.
+            if read.is_some() {
+                return Err(why);
+            }
+            differ.push((rel.as_bytes(), why));
         }
-    })
+        let failed = |e: std::io::Error| {
+            format!(
+                "cannot write HEAD's ignore file {rel} into {} ({e})",
+                tmp.path().display()
+            )
+        };
+        let path = tmp.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap_or(tmp.path())).map_err(failed)?;
+        // Not over another: two paths that differ only in case are one here.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(failed)?;
+        std::io::Write::write_all(&mut file, &blob).map_err(failed)
+    })?;
+    let mut rules = crate::walk::own_rules(tmp.path());
+    // A folder the walk enters: neither it nor a folder above it is ignored
+    // or hidden.
+    for (path, why) in odd.into_iter().chain(differ) {
+        let mut entered = true;
+        let mut end = 0;
+        for part in path.split(|&b| b == b'/') {
+            end += part.len();
+            if end == path.len() {
+                break;
+            }
+            if rules.matched(os_path(&path[..end]), true).is_ignore() {
+                entered = false;
+                break;
+            }
+            end += 1;
+        }
+        if entered {
+            return Err(why);
+        }
+    }
+    Ok((tmp, rules))
 }
 
 /// `.git/info/exclude`, as the walk lists it.
