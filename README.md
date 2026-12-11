@@ -3,13 +3,13 @@
 fmgrep is grep over a persistent index with efficient support for AND/OR expressions.
 
 Both `grep` and `rg` scan every file of the file tree on every search. With the files in the page cache, that takes `rg` a
-median 498 ms on the Chromium repo: not too bad for one search, but a lot for a coding agent that
+median 494 ms on the Chromium repo: not too bad for one search, but a lot for a coding agent that
 runs hundreds. `fmgrep` indexes the tree once, allowing it to resolve queries much faster, while following the same format and conventions as `rg`.
 
-An `fmgrep` server answers a query in the Chromium repo in a median 12.1 ms, 41X faster than `rg`,
-17X faster than [tgrep](https://github.com/microsoft/tgrep), and 4.8X faster than
-[elgrep](https://github.com/eliosai/sngram). With no server, the median query takes 38 ms. The index
-takes 38 s to build and is 0.78X the size of the repo (medians over all queries; method and every
+An `fmgrep` server answers a query in the Chromium repo in a median 12.7 ms, 39X faster than `rg`,
+16X faster than [tgrep](https://github.com/microsoft/tgrep), and 4.4X faster than
+[elgrep](https://github.com/eliosai/sngram). With no server, the median query takes 18.5 ms. The index
+takes 39 s to build and is 0.78X the size of the repo (medians over all queries; method and every
 row in [BENCHMARKS.md](BENCHMARKS.md)).
 
 ## Status
@@ -133,12 +133,12 @@ longer scanned; this reduces latency and enables remote servers without a checko
 
 | fmgrep / rg | linux | chromium | aosp |
 |---|--:|--:|--:|
-| index size | 1.11 GB / - | 2.22 GB / - | 12.00 GB / - |
-| files scanned per literal (mean) | 798 / all 95926 | 14219 / all 460698 | 1239 / all 1253798 |
-| literal p50 | 4.07 / 112 ms | 24.6 / 494 ms | 10.8 / 1520 ms |
-| regex p50 | 7.98 / 115 ms | 30.0 / 490 ms | 13.1 / 1530 ms |
+| index size | 1.11 GB / - | 2.22 GB / - | 12.02 GB / - |
+| files scanned per literal (mean) | 798 / all 95926 | 14219 / all 460962 | 1239 / all 1255240 |
+| literal p50 | 4.15 / 113 ms | 25.8 / 487 ms | 10.0 / 1540 ms |
+| regex p50 | 8.67 / 115 ms | 31.0 / 491 ms | 13.8 / 1570 ms |
 
-aosp is Android's platform source: 17.4 GB of text in 1.25 M files from
+aosp is Android's platform source: 17.4 GB of text in 1.26 M files from
 about a thousand repositories. Method and full tables in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## How it works
