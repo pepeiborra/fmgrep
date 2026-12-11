@@ -66,6 +66,10 @@ commit also applies the client's.
 An anchored rule such as `/out/` is rooted where `fmgrep index` ran,
 while `rg` roots it where it runs. Put build output in the project's
 `.gitignore`, which every checkout shares, instead of in the global file.
+When the global file hides something from the tree, `fmgrep index` says
+so, with the count: `warning: the global excludes file PATH hides 2 entries
+from the index, such as out/`. A folder is one entry, whatever it holds.
+A global file that holds a `!` rule gets no count.
 
 ### A PATTERN is a regex
 

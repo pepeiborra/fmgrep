@@ -432,12 +432,40 @@ fn list(root: &Path, exclude: Option<&Path>) -> Result<(Vec<(String, u64)>, Walk
     }));
     let mut walk = builder(root);
     let (seen, base) = (Arc::clone(&notes), root.to_path_buf());
+    // The walk reads git's global excludes file itself, so it cannot say who hid a
+    // path. Without a `!` rule, apply the file here instead, rooted as the walk roots
+    // it, and count what it hides that the walk's own rules also hide.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let (global, _) = ignore::gitignore::GitignoreBuilder::new(&cwd).build_global();
+    let count = !global.is_empty() && global.num_whitelists() == 0;
+    if count {
+        walk.git_global(false);
+    }
+    // One matcher of the walk's own rules per thread at a time: a hit that the
+    // global file makes takes one from the pool, or builds it, and puts it back.
+    let full = Mutex::new(Vec::new());
+    let hidden = Arc::new(Mutex::new(Hidden::default()));
+    let hid = Arc::clone(&hidden);
     walk.filter_entry(move |entry| {
-        if !is_dir(entry) {
-            return true;
-        }
-        if is_excluded(entry.path(), exclude.as_deref()) {
+        let d = is_dir(entry);
+        if d && is_excluded(entry.path(), exclude.as_deref()) {
             return false;
+        }
+        // Only what the walk would index counts: no symlink.
+        let indexed = d || entry.file_type().is_some_and(|t| t.is_file());
+        if count && indexed && global.matched(entry.path(), d).is_ignore() {
+            // The raw path, not its lossy name: `?` matches one byte of a
+            // name that is not UTF-8.
+            let rel = entry.path().strip_prefix(&base).unwrap_or(entry.path());
+            if walk_hides(&full, &base, rel, d) {
+                hid.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .record(rel, d);
+                return false;
+            }
+        }
+        if !d {
+            return true;
         }
         let dir = entry.metadata().ok().map(|m| Stamp::of(&m));
         let rel = relative_path(&base, entry.path());
@@ -494,6 +522,19 @@ fn list(root: &Path, exclude: Option<&Path>) -> Result<(Vec<(String, u64)>, Walk
     if let Some(e) = failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
         return Err(e);
     }
+    let hidden = std::mem::take(&mut *hidden.lock().unwrap_or_else(PoisonError::into_inner));
+    if let Some((rel, dir)) = &hidden.least
+        && let Some(path) = ignore::gitignore::gitconfig_excludes_path()
+    {
+        let n = hidden.n;
+        crate::eprintln_whole!(
+            "warning: the global excludes file {} hides {n} {} from the index, such as {}{}",
+            path.display(),
+            if n == 1 { "entry" } else { "entries" },
+            printable(&rel.to_string_lossy()),
+            if *dir { "/" } else { "" }
+        );
+    }
     let mut rels = files.into_inner().unwrap_or_else(PoisonError::into_inner);
     rels.sort();
     let mut notes = std::mem::take(&mut *notes.lock().unwrap_or_else(PoisonError::into_inner));
@@ -502,6 +543,99 @@ fn list(root: &Path, exclude: Option<&Path>) -> Result<(Vec<(String, u64)>, Walk
     ignores.sort_by(|a, b| a.0.cmp(&b.0));
     notes.ignores = ignores;
     Ok((rels, notes))
+}
+
+/// Whether the walk's own rules hide `rel`, a path under the root, taking a
+/// matcher from `pool` or building one from `base`.
+fn walk_hides(
+    pool: &Mutex<Vec<ignore::IncrementalIgnore>>,
+    base: &Path,
+    rel: &Path,
+    dir: bool,
+) -> bool {
+    let spare = pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
+    let mut matcher = spare.unwrap_or_else(|| rules(base));
+    let hides = matcher.matched(rel, dir).is_ignore();
+    pool.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(matcher);
+    hides
+}
+
+/// What the global excludes file hid from a walk: how many entries, and the
+/// least of them by name, a folder after a file of the same name.
+#[derive(Default)]
+struct Hidden {
+    n: usize,
+    least: Option<(std::ffi::OsString, bool)>,
+}
+
+impl Hidden {
+    fn record(&mut self, rel: &Path, dir: bool) {
+        self.n += 1;
+        let new = (rel.as_os_str(), dir);
+        if self
+            .least
+            .as_ref()
+            .is_none_or(|(least, d)| new < (least.as_os_str(), *d))
+        {
+            self.least = Some((rel.as_os_str().to_owned(), dir));
+        }
+    }
+}
+
+/// `name` with each control character escaped, so a name cannot start a line
+/// of its own in a warning.
+fn printable(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The walk's count of what the global excludes file hides.
+#[cfg(test)]
+mod hidden_tests {
+    use super::*;
+
+    /// A rule of the walk matches the raw bytes of a name: `?` stands for one
+    /// byte that is not UTF-8, which its lossy name does not match.
+    #[cfg(unix)]
+    #[test]
+    fn walk_hides_matches_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::write(dir.join(".ignore"), "a?b.tmp\na[!x]c.tmp\n").unwrap();
+        let pool = Mutex::new(Vec::new());
+        for raw in [&b"a\xffb.tmp"[..], b"a\xffc.tmp"] {
+            let name = Path::new(std::ffi::OsStr::from_bytes(raw));
+            assert!(walk_hides(&pool, &dir, name, false), "{raw:?}");
+        }
+        assert!(!walk_hides(&pool, &dir, Path::new("a-b.txt"), false));
+        assert_eq!(pool.lock().unwrap().len(), 1, "one matcher is pooled");
+    }
+
+    #[test]
+    fn hidden_counts_every_entry_and_keeps_the_least() {
+        let mut hidden = Hidden::default();
+        for (rel, dir) in [("b/x.o", false), ("a", true), ("a", false), ("c.o", false)] {
+            hidden.record(Path::new(rel), dir);
+        }
+        assert_eq!(hidden.n, 4);
+        assert_eq!(hidden.least, Some(("a".into(), false)));
+    }
+
+    #[test]
+    fn printable_escapes_control_characters_only() {
+        assert_eq!(printable("a\nwarning: x\t.tmp"), "a\\nwarning: x\\t.tmp");
+        assert_eq!(printable("dir/\u{e9}.tmp"), "dir/\u{e9}.tmp");
+    }
 }
 
 /// What a walk of some directories found.
