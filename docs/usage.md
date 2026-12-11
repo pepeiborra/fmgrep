@@ -53,6 +53,20 @@ together, in PATH order. A `--store-docs` index kept outside its tree
 commit; with no commit recorded, only `-g` filters paths. `-c`, `-l` and the JSON events count each copy, and so does the JSON
 summary's `searches`.
 
+### The global excludes file
+
+Git has a per-user ignore file, `core.excludesFile` or else
+`$XDG_CONFIG_HOME/git/ignore`. `fmgrep index` applies it when it
+indexes, and a search of a live index applies it again when it changes.
+A `--store-docs` index keeps no file the rules hid, and a rule added later
+is not seen until you remove `.fmgrep` and run `fmgrep index` again. A
+server applies its own file; a search from a checkout of the served
+commit also applies the client's.
+
+An anchored rule such as `/out/` is rooted where `fmgrep index` ran,
+while `rg` roots it where it runs. Put build output in the project's
+`.gitignore`, which every checkout shares, instead of in the global file.
+
 ### A PATTERN is a regex
 
 The PATTERN is a regex, as in rg. The syntax is that of rg's default engine,

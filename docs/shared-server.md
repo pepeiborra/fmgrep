@@ -170,6 +170,10 @@ runs no git or watchman and prints no warning.
 - Files that git ignores but rg searches (a `!` rule in `.ignore`, or
   an anchored rule such as `/out/` in the global excludes file, when
   searching from a subdirectory or from above the checkout) are not seen.
+- From a checkout of the served commit, the client applies its own global
+  excludes file to the server's answer; from anywhere else the answer follows
+  the server's. Put build output in the project's `.gitignore`
+  ([usage](usage.md#the-global-excludes-file)).
 - When the server moves to a new commit during a search, the search
   stops and asks to be run again.
 - The client and the server must be the same fmgrep version.
