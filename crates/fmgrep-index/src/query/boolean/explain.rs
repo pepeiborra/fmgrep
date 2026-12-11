@@ -3,6 +3,7 @@
 use std::fmt;
 use std::ops::Range;
 
+use super::super::read::BYTE_NS;
 use super::demote::{FALLBACK_RATIO, LARGE_BYTE_NS, Plan, Read, Why};
 use super::{Hits, Leaf, Probe, Tri};
 use crate::expr::Expr;
@@ -227,7 +228,7 @@ impl fmt::Display for Reason {
                     )?;
                 }
                 match read {
-                    Read::Floor => f.write_str(" at the band floor"),
+                    Read::Floor => write!(f, " at the band floor with its bytes at {BYTE_NS} ns"),
                     Read::Ceiling => f.write_str(" at the band ceiling"),
                     Read::Sampled(n) => {
                         write!(f, ", the read cost sampled over {n} doc{}", plural(n))

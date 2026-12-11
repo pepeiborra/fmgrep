@@ -367,10 +367,11 @@ pub struct Sample {
 }
 
 /// Demote a candidate when its locate estimate exceeds reading the
-/// reference's documents in [`Group::within`]: the band floor keeps it, the
-/// ceiling demotes it, in between one read sample of [`SAMPLE_DOCS`] decides
-/// (a failed one counts as the ceiling). `read_us` reads the given
-/// documents.
+/// reference's documents in [`Group::within`]: for a candidate that is not
+/// walked, the band floor (plus the documents' mean bytes at [`BYTE_NS`],
+/// capped at the ceiling) keeps it, the ceiling demotes it, in between one
+/// read sample of [`SAMPLE_DOCS`] decides (a failed one counts as the
+/// ceiling). `read_us` reads the given documents.
 ///
 /// A literal candidate's locate is the reference's probe time scaled by
 /// their occurrences: its work, with what walking rows back in parallel
@@ -425,6 +426,13 @@ pub fn decide(
             .map(|&d| size(d) * LARGE_BYTE_NS / 1000.0)
             .sum();
         let ids = spread(&usual, SAMPLE_DOCS);
+        // The floor prices the documents' bytes too, as reading instead of
+        // locating does: the band is measured on a spread of mostly small
+        // files.
+        let bytes: f64 = docs.iter().map(|&d| size(d)).sum();
+        // Capped at the ceiling: a floor above it must still demote at it.
+        let floor_us =
+            (band.min_us + bytes * BYTE_NS / 1000.0 / docs.len().max(1) as f64).min(band.max_us);
         for &i in &g.candidates {
             let walk = walked.leaves[i];
             let occ_i = occurrences(&plan.counts[i], &g.within);
@@ -459,8 +467,16 @@ pub fn decide(
                     };
                     (false, band.max_us, 0.0, read)
                 }
-                None => match (walk || cost(band.min_us, 0.0), ceiling) {
-                    (false, _) => (false, band.min_us, 0.0, Read::Floor),
+                None => match (walk || cost(floor_us, 0.0), ceiling) {
+                    // A floor that the cap holds at the ceiling is the ceiling.
+                    (false, _) => {
+                        let read = if floor_us >= band.max_us {
+                            Read::Ceiling
+                        } else {
+                            Read::Floor
+                        };
+                        (false, floor_us, 0.0, read)
+                    }
                     (true, true) => (true, band.max_us, 0.0, Read::Ceiling),
                     (true, false) => {
                         let (us, held, read, of) =
