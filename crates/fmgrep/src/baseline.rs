@@ -128,7 +128,7 @@ pub fn skip_list(
             moves,
             entries,
             settings: digest(&listed),
-            prune: collect_prune(top, &token, Some(&exclude)),
+            prune: collect_prune(top, &token, Some(&exclude), &skip),
         };
         if let Err(line) = remember(top, &of, token, skip.clone(), inputs, true) {
             left_out.push(Diagnostic::Unsaved(line));
@@ -398,7 +398,7 @@ fn since(
     }
     if ignore_changed {
         let exclude = git.get(INFO_EXCLUDE).map(String::as_str);
-        rec.prune = collect_prune(top, token, exclude);
+        rec.prune = collect_prune(top, token, exclude, &skip);
     }
     skip.sort_unstable();
     skip.dedup();
@@ -411,13 +411,78 @@ fn since(
 /// Where `info/exclude` lies among [`git_inputs`]'s paths (`Inputs::git`).
 const INFO_EXCLUDE: usize = 5;
 
+/// The ignore rules of the checkout as watchman terms, or none. None as well
+/// when an ignore file that ripgrep reads is neither tracked nor on `skip`, in
+/// a directory that holds a tracked file, holds a `!` rule: git status never
+/// lists a git-ignored one (a personal `.ignore`), so a rule of it that hides
+/// tracked files has no skip entry for them, and a term would keep their edits
+/// and deletions out of the answer. Without a `!` rule, the terms leave out the
+/// rules of such files and keep the rest.
 fn collect_prune(
     top: &Path,
     token: &crate::source::Token,
     exclude: Option<&str>,
+    skip: &[String],
 ) -> Option<Vec<String>> {
-    let global = ignore::gitignore::gitconfig_excludes_path();
+    let global = crate::checkout::global_excludes();
     let names = crate::source::ignore_files(top, token)?;
+    let covered = |name: &String| {
+        skip.iter()
+            .any(|s| s == "/" || s == name || (s.ends_with('/') && name.starts_with(s.as_str())))
+    };
+    // Each such file, by its directory: only a directory that holds a
+    // tracked file has one that git status would not list.
+    let mut loose: std::collections::HashMap<&[u8], &[u8]> = names
+        .iter()
+        .filter(|n| !covered(n))
+        .map(|n| {
+            (
+                n.as_bytes(),
+                n.rsplit_once('/').map_or("", |(d, _)| d).as_bytes(),
+            )
+        })
+        .collect();
+    if !loose.is_empty() {
+        let dirs: std::collections::HashSet<&[u8]> = loose.values().copied().collect();
+        let mut held = std::collections::HashSet::new();
+        vcs::Repo::discover(top)?
+            .tracked(|entry| {
+                loose.remove(entry.path);
+                let mut p = entry.path;
+                while let Some(i) = p.iter().rposition(|&b| b == b'/') {
+                    p = &p[..i];
+                    if let Some(&d) = dirs.get(p) {
+                        held.insert(d);
+                    }
+                }
+                if let Some(&d) = dirs.get(&b""[..]) {
+                    held.insert(d);
+                }
+                Ok(())
+            })
+            .ok()?;
+        // Those that hide tracked files have no skip entry for them: their own
+        // rules make no term, so edits under them are still seen. A `!` rule
+        // of one may bring back what another prunes: no terms then.
+        let unlisted: Vec<&String> = names
+            .iter()
+            .filter(|n| loose.get(n.as_bytes()).is_some_and(|d| held.contains(d)))
+            .collect();
+        if !unlisted.is_empty() {
+            for name in &unlisted {
+                let (rules, err) = ignore::gitignore::Gitignore::new(top.join(name));
+                if err.is_some() || rules.num_whitelists() > 0 {
+                    return None;
+                }
+            }
+            let kept: Vec<String> = names
+                .iter()
+                .filter(|n| !unlisted.contains(n))
+                .cloned()
+                .collect();
+            return crate::walk::prune_terms(top, &kept, exclude, global.as_deref());
+        }
+    }
     crate::walk::prune_terms(top, &names, exclude, global.as_deref())
 }
 
@@ -591,7 +656,7 @@ fn inputs(top: &Path, git: &[String]) -> Vec<PathBuf> {
     if let Some(xdg) = xdg {
         paths.extend(["git/config", "git/ignore", "git/attributes"].map(|f| xdg.join(f)));
     }
-    paths.extend(ignore::gitignore::gitconfig_excludes_path());
+    paths.extend(crate::checkout::global_excludes());
     // Not their `.gitignore`: git and rg stop at the top of a repository.
     for dir in top.ancestors().skip(1) {
         paths.extend([".ignore", ".rgignore"].map(|f| dir.join(f)));

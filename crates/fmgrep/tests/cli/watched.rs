@@ -1370,6 +1370,101 @@ fn an_ignored_folder_of_a_nested_repository_is_searched() {
     assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
 }
 
+/// A rule of an ignore file that git ignores (a personal `.ignore`) hides
+/// tracked files from ripgrep, but git status lists no skip entry for them:
+/// their edits and deletions are still seen, with no git run.
+#[test]
+fn a_rule_of_an_ignore_file_that_git_does_not_list_hides_tracked_files() {
+    let r = Remote::new(&with(&[
+        (".gitignore", "/.ignore\n"),
+        ("src/x.c", "printk src\n"),
+        ("src/y.c", "printk y\n"),
+    ]));
+    if r.daemon.is_none() {
+        return;
+    }
+    let (log, path) = logging_git(&r);
+    r.s.write(&r.client, &[(".ignore", "src/\n")]);
+    // Git lists no `.ignore`: the files of src/ are answered as served, until edited.
+    let (_, runs) = logged(&r, &log, &path, &["-l", "printk"]);
+    assert!(!runs.is_empty(), "git is asked once");
+    // Its own rule makes no term; the `.gitignore`'s rule does.
+    assert_eq!(kept_terms(&r), Some(vec![".ignore/**".to_owned()]));
+    r.s.write(&r.client, &[("src/x.c", "none\n")]);
+    std::fs::remove_file(r.client.join("src/y.c")).unwrap();
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+}
+
+/// A git-ignored `.ignore` that hides no tracked file leaves the terms of the
+/// other ignore files in place, and the search still sees what its rule hides.
+#[test]
+fn a_git_ignored_ignore_file_leaves_the_terms_of_the_others() {
+    let r = Remote::new(&with(&[(".gitignore", "/.ignore\nout/\n")]));
+    if r.daemon.is_none() {
+        return;
+    }
+    let (log, path) = logging_git(&r);
+    r.s.write(&r.client, &[(".ignore", "*.log\n")]);
+    assert!(!agrees(&r, &log, &path).is_empty(), "git is asked once");
+    assert!(kept_terms(&r).is_some_and(|t| t.contains(&"**/out/**".to_owned())));
+    assert!(kept_terms(&r).is_some_and(|t| !t.iter().any(|x| x.contains("log"))));
+    r.s.write(&r.client, &[("e.log", "printk\n")]);
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+}
+
+/// A UTF-8 byte order mark before the `!` of a git-ignored `.ignore` is a
+/// negation all the same: pruning is off.
+#[test]
+fn a_negation_after_a_byte_order_mark_turns_pruning_off() {
+    let r = Remote::new(&with(&[
+        (".gitignore", "/out/*\n/.ignore\n"),
+        ("out/keep/deep/k.c", "none\n"),
+    ]));
+    if r.daemon.is_none() {
+        return;
+    }
+    let (log, path) = logging_git(&r);
+    r.s.write(&r.client, &[(".ignore", "\u{feff}!out/keep/\n")]);
+    assert!(!agrees(&r, &log, &path).is_empty(), "git is asked once");
+    assert_eq!(kept_terms(&r), None, "a negation turns pruning off");
+    r.s.write(&r.client, &[("out/keep/deep/k.c", "printk edited\n")]);
+    assert_eq!(agrees(&r, &log, &path), Vec::<String>::new());
+}
+
+/// An ignore file in an ignored folder hides no tracked file: pruning stays.
+#[test]
+fn an_ignore_file_of_an_ignored_folder_keeps_the_terms() {
+    let r = Remote::new(&with(&[(".gitignore", "out/\n")]));
+    if r.daemon.is_none() {
+        return;
+    }
+    let (log, path) = logging_git(&r);
+    r.s.write(
+        &r.client,
+        &[("out/.gitignore", "*\n"), ("venv/.gitignore", "*\n")],
+    );
+    assert!(!agrees(&r, &log, &path).is_empty(), "git is asked once");
+    assert!(kept_terms(&r).is_some_and(|t| t.contains(&"**/out/**".to_owned())));
+}
+
+/// An untracked ignore file that git status lists, beside a tracked file, is
+/// on the skip list: pruning stays.
+#[test]
+fn an_untracked_ignore_file_beside_a_tracked_file_keeps_the_terms() {
+    let r = Remote::new(&with(&[
+        (".gitignore", "out/\n"),
+        ("src/x.c", "printk src\n"),
+    ]));
+    if r.daemon.is_none() {
+        return;
+    }
+    let (log, path) = logging_git(&r);
+    r.s.write(&r.client, &[("src/.ignore", "*.zz\n")]);
+    assert!(!agrees(&r, &log, &path).is_empty(), "git is asked once");
+    let terms = ["**/out/**", "src/**/*.zz/**"].map(str::to_owned).to_vec();
+    assert_eq!(kept_terms(&r), Some(terms), "its own rule makes a term");
+}
+
 /// A `!` line in an ignore file that git ignores disables pruning so edits to
 /// re-included files remain seen.
 #[test]

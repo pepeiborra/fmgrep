@@ -29,6 +29,13 @@ pub enum Plan {
     Ignored,
 }
 
+/// The global excludes file's path, read from git's config once per process.
+pub fn global_excludes() -> Option<PathBuf> {
+    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(ignore::gitignore::gitconfig_excludes_path)
+        .clone()
+}
+
 /// The top of the work tree that holds `dir`, as git finds it.
 pub fn top(dir: &Path) -> Option<PathBuf> {
     vcs::Repo::discover(dir).map(|r| r.top().to_path_buf())
@@ -866,7 +873,7 @@ fn excluded(top: &Path, held: Option<&str>) -> Result<Vec<String>, String> {
         Some(exclude) => PathBuf::from(exclude),
         None => vcs::git_path(top, "info/exclude")?,
     };
-    let global = ignore::gitignore::gitconfig_excludes_path();
+    let global = global_excludes();
     // The last file passed wins; `info/exclude` wins in the walk.
     let from: Vec<String> = (global.into_iter())
         .chain([top.join(exclude)])

@@ -48,7 +48,8 @@
 # (FMGREP_SERVER) against rg in the clone; the stale pass edits the clone.
 # The client asks git, or the private watchman daemon as --serve finds one,
 # and its lines that say so are not counted as warnings. git config, HOME
-# and the global excludes are the work directory's, never the user's.
+# and the global excludes are the work directory's, never the user's (with
+# --serve too: a server search warns about a global excludes file).
 #
 # Needs rg and builds release, so it is not part of scripts/check.sh. Ends with
 # `pass N / fail M` (plus the served count); exits 1 if any case
@@ -120,8 +121,9 @@ stop_daemon() {
 trap 'stop_server; stop_daemon; rm -rf "$WORK"' EXIT
 # Records of the server's tokens stay in the work directory.
 export XDG_CACHE_HOME="$WORK/cache"
-if [[ "$REMOTE" == true ]]; then
-    # git and rg read only the work directory's config and excludes.
+if [[ "$REMOTE" == true || "$SERVE" == true ]]; then
+    # git and rg read only the work directory's config and excludes, and a
+    # search through a server does not warn about the user's global excludes.
     mkdir -p "$WORK/home"
     : > "$WORK/gitconfig"
     export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config"
