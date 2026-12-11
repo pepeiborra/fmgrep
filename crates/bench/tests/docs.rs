@@ -184,3 +184,35 @@ fn relative_links_resolve() {
     }
     assert!(broken.is_empty(), "broken links: {broken:?}");
 }
+
+/// What `cargo package --list` ships of each published crate: its LICENSE,
+/// the root's text (MIT asks that the notice go with copies), and a README
+/// that exists.
+#[test]
+fn every_published_crate_ships_its_license_and_a_readme() {
+    let root = repo();
+    let license = read(&root.join("LICENSE"));
+    let mut crates: Vec<_> = std::fs::read_dir(root.join("crates"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.join("Cargo.toml").is_file())
+        .collect();
+    crates.sort();
+    let mut published = 0;
+    for dir in crates {
+        let manifest = read(&dir.join("Cargo.toml"));
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        if manifest.lines().any(|l| l.trim() == "publish = false") {
+            continue;
+        }
+        published += 1;
+        assert_eq!(read(&dir.join("LICENSE")), license, "{name}: LICENSE");
+        let readme = manifest
+            .lines()
+            .find_map(|l| l.strip_prefix("readme = \""))
+            .and_then(|l| l.strip_suffix('"'))
+            .unwrap_or("README.md");
+        assert!(dir.join(readme).is_file(), "{name}: README {readme}");
+    }
+    assert!(published >= 7, "{published} crates are published");
+}
