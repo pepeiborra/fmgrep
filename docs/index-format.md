@@ -664,17 +664,34 @@ replace refs and no fetch) and records HEAD only when all of these hold:
    `git rev-parse --show-toplevel` does);
 2. `git status --porcelain=v2 --untracked-files=no
    --ignore-submodules=none` shows no change, before the walk and after
-   the build, with the same HEAD, and then no folder that the walk listed
-   has changed since it listed it: a file moved away from the walk and
-   put back is missing from the index, though git status shows no change;
+   the build, with the same HEAD. Nothing else about the checkout's folders
+   is compared: a watchman cookie, an untracked file or an empty folder made
+   after the walk does not matter, because item 4 compares the index with
+   HEAD's tree alone;
 3. no entry of the index (`git ls-files -v` lists the same) is skip-worktree or assume-unchanged:
    git status does not see such a file, and a sparse checkout leaves it
    out of the tree, so the index would lack it;
 4. every indexed file is a regular file (mode 100644 or 100755) of
    HEAD's tree, `git ls-tree -r HEAD`, and no entry is a submodule (mode
-   160000);
+   160000). The walk indexed exactly the regular files of HEAD that HEAD's
+   own rules keep: the hidden-file rule and the ignore files of the tree,
+   their blobs written into a scratch folder (with a folder for each `.jj`
+   path of HEAD, which the walk treats as a repository top) and read as the
+   walk reads them, apart from files left out as binary or too large (item 6).
+   A symlink used as an ignore file or a `.jj` marker in a folder the walk
+   enters prevents recording a commit because its target can differ between
+   checkouts; in a hidden or ignored folder, which the walk never enters, it
+   does not. A file the rules
+   keep and the index lacks (moved away from the walk and
+   put back, hidden by an untracked ignore file or a nested `.git` made
+   meanwhile) or an indexed file they ignore (a tracked file added by
+   force) records no commit. The scratch folder is made in the index's own
+   folder: an index on a volume whose case rules differ from the checkout's
+   records no commit for a checkout holding two ignore files whose paths differ
+   only in case;
 5. every ignore file that the walk read below the top is a file of that
-   tree, with its blob's bytes, unchanged since the walk read it, and
+   tree, every ignore file of that tree in a folder the walk enters holds its
+   blob's bytes (those the walk read are unchanged since it read them), and
    those outside the tree change the walk's verdict on no file of that
    tree. Those are the `.ignore` and `.rgignore` files of the ancestors
    (a `.gitignore` above the checkout is no rule for it: rg and git stop

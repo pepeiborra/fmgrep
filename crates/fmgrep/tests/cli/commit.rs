@@ -921,8 +921,90 @@ fn a_required_commit_fails_after_the_build() {
         away = s.path("away.c").display()
     );
     let path = wrapped_git(&s, &body);
-    let why = "the folder dir changed during the build";
+    let why = "dir/b.c of HEAD is missing from the index";
     assert_eq!(required(&s, &repo, "moved", Some(&path), false), why);
+
+    // An ignore file edited before the walk read it, and restored with the
+    // same size and time before the second git status ran.
+    let repo = s.repo(
+        "restored",
+        &[&FILES[..], &[("dir/.ignore", "*.x\n")]].concat(),
+    );
+    let (reference, ignore) = (s.path("reference"), "\"$2/dir/.ignore\"");
+    let body = format!(
+        "if [ \"$3\" = status ]; then\n\
+           [ -e '{seen}' ] && printf '*.x\\n' > {ignore} && touch -r '{reference}' {ignore} && exec \"$real\" \"$@\"\n\
+           \"$real\" \"$@\"; code=$?; touch '{seen}'; cp -p {ignore} '{reference}'\n\
+           printf 'b.c\\n' > {ignore} && touch -r '{reference}' {ignore}; exit $code\n\
+         fi\n",
+        seen = s.path("seen").display(),
+        reference = reference.display()
+    );
+    let path = wrapped_git(&s, &body);
+    let why = "dir/b.c of HEAD is missing from the index";
+    assert_eq!(required(&s, &repo, "restored", Some(&path), false), why);
+
+    // A tracked file that the root .gitignore ignores, added by force.
+    let forced = |name: &str| {
+        let repo = s.repo(name, &[&FILES[..], &[(".gitignore", "*.log\n")]].concat());
+        s.write(&repo, &[("dir/a.log", "printk log\n")]);
+        s.git(&repo, &["add", "-f", "dir/a.log"]);
+        s.commit(&repo, "log");
+        repo
+    };
+
+    // An untracked .git folder made after the first git status ends the
+    // reach of the root .gitignore in its folder: the walk indexes dir/a.log.
+    let repo = forced("nested");
+    let body = format!(
+        "if [ \"$3\" = status ]; then\n\
+           [ -e '{seen}' ] && rmdir \"$2/dir/.git\" && exec \"$real\" \"$@\"\n\
+           \"$real\" \"$@\"; code=$?; touch '{seen}'; mkdir \"$2/dir/.git\"; exit $code\n\
+         fi\n",
+        seen = s.path("seen").display()
+    );
+    let path = wrapped_git(&s, &body);
+    let why = "dir/a.log is indexed, though HEAD's rules leave it out";
+    assert_eq!(required(&s, &repo, "nested", Some(&path), false), why);
+
+    // A tracked .gitignore away during the walk lets it index dir/a.log.
+    let repo = forced("gitignore");
+    let body = format!(
+        "if [ \"$3\" = status ]; then\n\
+           [ -e '{seen}' ] && mv '{away}' \"$2/.gitignore\" && exec \"$real\" \"$@\"\n\
+           \"$real\" \"$@\"; code=$?; touch '{seen}'; mv \"$2/.gitignore\" '{away}'; exit $code\n\
+         fi\n",
+        seen = s.path("seen").display(),
+        away = s.path("away.gitignore").display()
+    );
+    let path = wrapped_git(&s, &body);
+    let why = "dir/a.log is indexed, though HEAD's rules leave it out";
+    assert_eq!(required(&s, &repo, "gitignore", Some(&path), false), why);
+
+    // A tracked .jj away during the walk: a folder that holds one is the
+    // top of a repository to the walk, so the root .gitignore stops there
+    // and it indexes sub/x.log.
+    for (name, jj) in [("jj", "sub/.jj"), ("jjdir", "sub/.jj/repo/x")] {
+        let extra = [
+            (".gitignore", "*.log\n"),
+            (jj, "jj\n"),
+            ("sub/x.log", "printk x\n"),
+        ];
+        let repo = s.repo(name, &[&FILES[..], &extra].concat());
+        s.git(&repo, &["add", "-f", "sub/x.log"]);
+        s.commit(&repo, "jj");
+        let away = s.path(&format!("away-{name}")).display().to_string();
+        let body = format!(
+            "if [ \"$3\" = status ]; then\n\
+               [ -e '{seen}' ] && mv '{away}' \"$2/sub/.jj\" && exec \"$real\" \"$@\"\n\
+               \"$real\" \"$@\"; code=$?; touch '{seen}'; mv \"$2/sub/.jj\" '{away}'; exit $code\n\
+             fi\n",
+            seen = s.path(&format!("seen-{name}")).display()
+        );
+        let path = wrapped_git(&s, &body);
+        let why = "sub/x.log of HEAD is missing from the index";
+        assert_eq!(required(&s, &repo, name, Some(&path), false), why);
+    }
 
     // The second git status commits first.
     let repo = s.repo("head", &FILES);
@@ -1069,7 +1151,7 @@ fn a_file_staged_after_git_status_records_no_commit() {
 
 /// A file moved away from the walk and put back before the second git
 /// status is missing from the index, though git status shows no change:
-/// its folder changed during the build.
+/// HEAD has a file the index lacks.
 #[test]
 fn a_file_moved_away_from_the_walk_records_no_commit() {
     let s = Sandbox::new();
@@ -1086,9 +1168,309 @@ fn a_file_moved_away_from_the_walk_records_no_commit() {
     );
     let stderr = index_with(&s, &repo, &wrapped_git(&s, &body));
     assert_eq!(s.git(&repo, &["status", "--porcelain"]), "");
-    let want = "note: the index records no served commit (the folder dir changed during the build)";
+    let want =
+        "note: the index records no served commit (dir/b.c of HEAD is missing from the index)";
     assert_eq!(note(&stderr), want);
     unrecorded(&s.path("idx"), &stderr, "");
+}
+
+/// A cookie in the root of a linked worktree or a checkout with a symlink
+/// to its git directory changes the root's stamp, and so do an untracked
+/// file or folder made after the walk: the index still holds HEAD exactly.
+#[test]
+fn a_cookie_file_in_the_root_records_the_commit() {
+    for linked in [true, false] {
+        let s = Sandbox::new();
+        let repo = s.repo("repo", &FILES);
+        let (repo, finish_sync) = if linked {
+            s.git(&repo, &["worktree", "add", "--detach", "../worktree"]);
+            let worktree = s.path("worktree");
+            assert!(worktree.join(".git").is_file());
+            (worktree, "rm \"$cookie\" || exit 1")
+        } else {
+            let gitdir = s.path("gitdir");
+            std::fs::rename(repo.join(".git"), &gitdir).unwrap();
+            std::os::unix::fs::symlink(gitdir, repo.join(".git")).unwrap();
+            (repo, "")
+        };
+        // Simulate a completed sync in the worktree and a sync still in
+        // progress in the symlink checkout. Force a distinct stamp on
+        // filesystems with coarse timestamps.
+        let cookie = ".watchman-cookie-host-1-0";
+        let body = format!(
+            "if [ \"$3\" = status ]; then\n\
+               if [ -e '{seen}' ]; then\n\
+                 cookie=\"$2/{cookie}\"\n\
+                 touch \"$cookie\" || exit 1\n\
+                 {finish_sync}\n\
+                 touch -t 200001010000 \"$2\" || exit 1\n\
+               fi\n\
+               touch '{seen}' || exit 1\n\
+             fi\n",
+            seen = s.path("seen").display()
+        );
+        let path = wrapped_git(&s, &body);
+        let flags: &[&str] = if linked { &[] } else { &[REQUIRE] };
+        let (code, stderr) = build(&s, &repo, "idx", flags, Some(&path));
+        assert_eq!(code, Some(0), "{stderr}");
+        let head = s.head(&repo);
+        assert_eq!(
+            note(&stderr),
+            format!("note: the index holds commit {head}")
+        );
+        assert_eq!(commit_of(&s.path("idx")), Some(head));
+        assert_eq!(repo.join(cookie).is_file(), !linked);
+    }
+
+    // An untracked file and an empty folder made after the walk.
+    let s = Sandbox::new();
+    let repo = s.repo("added", &FILES);
+    let body = format!(
+        "if [ \"$3\" = status ]; then\n\
+           [ -e '{seen}' ] && printf 'x\\n' > \"$2/new.c\" && mkdir \"$2/dir/new\"\n\
+           touch '{seen}'\n\
+         fi\n",
+        seen = s.path("seen").display()
+    );
+    let stderr = index_with(&s, &repo, &wrapped_git(&s, &body));
+    let head = s.head(&repo);
+    assert_eq!(
+        note(&stderr),
+        format!("note: the index holds commit {head}")
+    );
+    assert_eq!(commit_of(&s.path("idx")), Some(head));
+}
+
+/// A file away for the walk, back for the second git status and away again
+/// before the commit is recorded is missing from the index: no commit.
+#[test]
+fn a_file_back_only_for_git_status_records_no_commit() {
+    let s = Sandbox::new();
+    let repo = s.repo("repo", &FILES);
+    let body = format!(
+        "if [ \"$3\" = status ]; then\n\
+           [ -e '{seen}' ] && mv '{away}' \"$2/dir/b.c\"\n\
+           \"$real\" \"$@\"; code=$?; touch '{seen}'; mv \"$2/dir/b.c\" '{away}'; exit $code\n\
+         fi\n",
+        seen = s.path("seen").display(),
+        away = s.path("away.c").display()
+    );
+    let stderr = index_with(&s, &repo, &wrapped_git(&s, &body));
+    let want =
+        "note: the index records no served commit (dir/b.c of HEAD is missing from the index)";
+    assert_eq!(note(&stderr), want);
+    unrecorded(&s.path("idx"), &stderr, "");
+}
+
+/// A file away for the walk and back for the second git status, with an
+/// untracked ignore file that names it made at that moment, is missing
+/// from the index: no commit. HEAD's rules, not that file, decide.
+#[test]
+fn an_ignore_file_created_during_the_build_records_no_commit() {
+    let s = Sandbox::new();
+    let repo = s.repo("repo", &FILES);
+    let body = format!(
+        "if [ \"$3\" = status ]; then\n\
+           if [ -e '{seen}' ]; then\n\
+             mv '{away}' \"$2/dir/b.c\" && printf 'b.c\\n' > \"$2/dir/.ignore\" || exit 1\n\
+             exec \"$real\" \"$@\"\n\
+           fi\n\
+           \"$real\" \"$@\"; code=$?; touch '{seen}'; mv \"$2/dir/b.c\" '{away}'; exit $code\n\
+         fi\n",
+        seen = s.path("seen").display(),
+        away = s.path("away.c").display()
+    );
+    let stderr = index_with(&s, &repo, &wrapped_git(&s, &body));
+    let want =
+        "note: the index records no served commit (dir/b.c of HEAD is missing from the index)";
+    assert_eq!(note(&stderr), want);
+    unrecorded(&s.path("idx"), &stderr, "");
+}
+
+/// Files that HEAD's own rules ignore, tracked by force, are not in the
+/// index and do not stop the commit from being recorded.
+#[test]
+fn files_ignored_by_heads_rules_record_the_commit() {
+    let s = Sandbox::new();
+    let repo = s.repo(
+        "repo",
+        &[&FILES[..], &[(".gitignore", "*.log\nbuild/\n")]].concat(),
+    );
+    s.write(
+        &repo,
+        &[("a.log", "printk log\n"), ("build/x.c", "printk x\n")],
+    );
+    s.git(&repo, &["add", "-f", "a.log", "build/x.c"]);
+    let head = s.commit(&repo, "forced");
+    let (code, stderr) = build(&s, &repo, "idx", &[REQUIRE], None);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        note(&stderr),
+        format!("note: the index holds commit {head}")
+    );
+    let index = s.path("idx").display().to_string();
+    let out = s
+        .fmgrep(&repo)
+        .args(["--index", &index, "-l", "printk"])
+        .output()
+        .unwrap();
+    let mut found: Vec<_> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    found.sort();
+    assert_eq!(found, ["a.c", "dir/b.c", "dir/c.h"]);
+}
+
+/// A tracked `.jj` makes its folder the top of a repository to the walk,
+/// so the root `.gitignore` no longer reaches into it, even inside a
+/// whitelisted `.jj` directory.
+#[test]
+fn a_tracked_jj_folder_ends_the_reach_of_the_root_gitignore() {
+    let s = Sandbox::new();
+    let extra = [
+        (".gitignore", "*.log\n"),
+        (".ignore", "!/.jj/\n"),
+        (".jj/inner/.jj", "jj\n"),
+        (".jj/inner/x.log", "printk inner\n"),
+        ("sub/.jj", "jj\n"),
+        ("sub/x.log", "printk x\n"),
+        ("y.log", "printk y\n"),
+    ];
+    let repo = s.repo("repo", &[&FILES[..], &extra].concat());
+    s.git(
+        &repo,
+        &["add", "-f", ".jj/inner/x.log", "sub/x.log", "y.log"],
+    );
+    let head = s.commit(&repo, "jj");
+    let (code, stderr) = build(&s, &repo, "idx", &[REQUIRE], None);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        note(&stderr),
+        format!("note: the index holds commit {head}")
+    );
+    let index = s.path("idx").display().to_string();
+    let out = s
+        .fmgrep(&repo)
+        .args(["--index", &index, "-l", "printk"])
+        .output()
+        .unwrap();
+    let mut found: Vec<_> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [".jj/inner/x.log", "a.c", "dir/b.c", "dir/c.h", "sub/x.log"]
+    );
+}
+
+/// What the scratch folder of HEAD's ignore files cannot hold (a symlink, a
+/// file that a filter changes on checkout) refuses only where the walk enters
+/// the folder: in a hidden or an ignored folder, the commit is recorded, as
+/// it was before the scratch folder existed.
+#[cfg(unix)]
+#[test]
+fn what_the_scratch_folder_cannot_hold_refuses_only_in_a_folder_the_walk_enters() {
+    let files = [&FILES[..], &[(".gitignore", "out/\n"), ("target", "x\n")]].concat();
+    // (folder, name of the link, what it points to)
+    let links = [
+        (".cfg", ".gitignore", "../.gitignore"),
+        ("out", ".gitignore", "../.gitignore"),
+        ("out", ".jj", "target"),
+        ("dir", ".gitignore", "../.gitignore"),
+    ];
+    for (folder, name, to) in links {
+        let s = Sandbox::new();
+        let repo = s.repo("repo", &files);
+        std::fs::create_dir_all(repo.join(folder)).unwrap();
+        std::os::unix::fs::symlink(to, repo.join(folder).join(name)).unwrap();
+        let rel = format!("{folder}/{name}");
+        s.git(&repo, &["add", "-f", &rel]);
+        s.commit(&repo, "link");
+        let (index, stderr) = s.index(&repo, "idx");
+        if folder == "dir" {
+            let want = format!("the ignore file {rel} is a symlink in HEAD");
+            assert_eq!(reason(&stderr), want, "{rel}");
+            unrecorded(&index, &stderr, &rel);
+        } else {
+            let want = format!("note: the index holds commit {}", s.head(&repo));
+            assert_eq!(note(&stderr), want, "{rel}");
+            assert_eq!(commit_of(&index), Some(s.head(&repo)), "{rel}");
+        }
+    }
+}
+
+/// An ignore file that a filter changes on checkout, in an ignored folder,
+/// is not an input of the walk.
+#[test]
+fn a_converted_ignore_file_in_an_ignored_folder_records_the_commit() {
+    let s = Sandbox::new();
+    let extra = [
+        (".gitignore", "out/\n"),
+        (".gitattributes", "out/.gitignore filter=up\n"),
+    ];
+    let repo = s.repo("repo", &[&FILES[..], &extra].concat());
+    s.git(&repo, &["config", "filter.up.smudge", "tr x h"]);
+    s.git(&repo, &["config", "filter.up.clean", "tr h x"]);
+    s.write(&repo, &[("out/.gitignore", "*.x\n")]);
+    s.git(&repo, &["add", "-f", "out/.gitignore"]);
+    s.commit(&repo, "out");
+    std::fs::remove_file(repo.join("out/.gitignore")).unwrap();
+    s.git(&repo, &["checkout", "--", "out/.gitignore"]);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("out/.gitignore")).unwrap(),
+        "*.h\n"
+    );
+    assert_eq!(s.git(&repo, &["status", "--porcelain"]), "");
+    let (index, stderr) = s.index(&repo, "idx");
+    assert_eq!(commit_of(&index), Some(s.head(&repo)), "{stderr}");
+}
+
+/// The scratch folder is made in the index's folder, not in `TMPDIR`: a
+/// missing one does not stop the commit from being recorded.
+#[test]
+fn an_unusable_tmpdir_still_records_the_commit() {
+    let s = Sandbox::new();
+    let repo = s.repo(
+        "repo",
+        &[&FILES[..], &[("dir/.gitignore", "*.x\n")]].concat(),
+    );
+    let output = s.path("idx").display().to_string();
+    let out = s
+        .fmgrep(&repo)
+        .env("TMPDIR", s.path("no/such/tmp"))
+        .args(["index", "--store-docs", ".", "--output", &output])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(commit_of(&s.path("idx")), Some(s.head(&repo)), "{stderr}");
+}
+
+/// A `.jj` symlink in a folder the walk enters cannot prove where the
+/// `.gitignore` above it stops.
+#[test]
+fn a_jj_symlink_cannot_prove_where_the_gitignore_stops() {
+    let s = Sandbox::new();
+    let repo = s.repo("repo", &[&FILES[..], &[(".gitignore", "*.log\n")]].concat());
+    s.write(&repo, &[("dir/x.log", "printk x\n")]);
+    std::os::unix::fs::symlink("target", repo.join("dir/.jj")).unwrap();
+    s.git(&repo, &["add", "-f", "dir/.jj", "dir/x.log"]);
+    s.commit(&repo, "link");
+
+    // The local untracked target makes the root .gitignore stop applying to
+    // dir, so dir/x.log is indexed even though a clean checkout skips it.
+    std::fs::create_dir(repo.join("dir/target")).unwrap();
+    let (index, stderr) = s.index(&repo, "idx");
+    assert_eq!(
+        reason(&stderr),
+        "the repository marker dir/.jj is a symlink in HEAD"
+    );
+    unrecorded(&index, &stderr, "");
 }
 
 /// Git's replace refs are not followed: a checkout reset to a replaced
@@ -1186,6 +1568,48 @@ fn an_ignore_file_converted_on_checkout_records_no_commit() {
         format!("note: the index records no served commit ({why})")
     );
     unrecorded(&index, &stderr, "");
+}
+
+/// A converted ignore file that is absent while the walk runs cannot prove
+/// HEAD: its blob would hide files that the checkout's rules keep.
+#[test]
+fn a_converted_ignore_file_missing_from_the_walk_cannot_prove_head() {
+    let s = Sandbox::new();
+    let extra = [
+        ("dir/.ignore", "b.c\n"),
+        (".gitattributes", ".ignore filter=up\n"),
+    ];
+    let repo = s.repo("repo", &[&FILES[..], &extra].concat());
+    s.git(&repo, &["config", "filter.up.clean", "tr A-Z a-z"]);
+    s.git(&repo, &["config", "filter.up.smudge", "tr a-z A-Z"]);
+    std::fs::remove_file(repo.join("dir/.ignore")).unwrap();
+    s.git(&repo, &["checkout", "--", "dir/.ignore"]);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("dir/.ignore")).unwrap(),
+        "B.C\n"
+    );
+
+    // Both files are absent while the walk runs. The blob would ignore b.c,
+    // though the checkout's actual rules keep it.
+    let body = format!(
+        "if [ \"$3\" = status ]; then\n\
+           if [ -e '{seen}' ]; then\n\
+             mv '{away}/ignore' \"$2/dir/.ignore\" && mv '{away}/b.c' \"$2/dir/b.c\" || exit 1\n\
+             exec \"$real\" \"$@\"\n\
+           fi\n\
+           \"$real\" \"$@\"; code=$?; touch '{seen}'\n\
+           mv \"$2/dir/.ignore\" '{away}/ignore' && mv \"$2/dir/b.c\" '{away}/b.c' || exit 1\n\
+           exit $code\n\
+         fi\n",
+        seen = s.path("seen").display(),
+        away = s.path("").display(),
+    );
+    let stderr = index_with(&s, &repo, &wrapped_git(&s, &body));
+    assert_eq!(
+        reason(&stderr),
+        "the ignore file dir/.ignore differs from its blob in HEAD"
+    );
+    unrecorded(&s.path("idx"), &stderr, "");
 }
 
 /// An ignore file edited for the walk and restored for git status gave the
