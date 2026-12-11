@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# The CI gate, run locally: formatting, lints, tests.
+# The CI gate, run locally: formatting, lints, doc links, tests.
 #
 #   scripts/check.sh         test the crates this branch changes, and the
 #                            crates that depend on them
-#   scripts/check.sh --all   test every crate (what CI runs)
+#   scripts/check.sh --all   test every crate (what CI runs), and, on a
+#                            host that is not Linux, lint the Linux build
+#                            when its rustup target is installed
 #
 # Format and lints always cover the whole workspace; they take seconds
 # once built. Tests take minutes, so a local run skips the crates that
@@ -100,8 +102,30 @@ EOF
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+# A doc link that does not resolve is a warning. This runs in every mode, and
+# so in CI.
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --locked
+
+# A change can compile here and not on Linux (a libc field whose type
+# differs). CI builds on Linux; this finds it before the push. Clippy only
+# checks, so no Linux linker is needed. A host without the target skips it.
+linux_target=x86_64-unknown-linux-gnu
+cross_clippy() {
+  [ "$(uname -s)" != Linux ] || return 0
+  local installed
+  if ! command -v rustup >/dev/null 2>&1; then
+    echo "check: Linux build not checked: there is no rustup on PATH to hold the target $linux_target"
+  elif ! installed=$(rustup target list --installed 2>&1); then
+    echo "check: Linux build not checked: rustup says: $installed"
+  elif printf '%s\n' "$installed" | grep -qx "$linux_target"; then
+    cargo clippy --workspace --all-targets --locked --target "$linux_target" -- -D warnings
+  else
+    echo "check: Linux build not checked; to check it: rustup target add $linux_target"
+  fi
+}
 
 if [ "$all" = 1 ]; then
+  cross_clippy
   echo "check: testing all crates (--all)"
   cargo test --workspace --locked
   exit 0

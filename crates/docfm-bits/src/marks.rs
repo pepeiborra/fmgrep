@@ -54,7 +54,7 @@ pub fn section_bytes(rows: usize, count: usize) -> usize {
 }
 
 /// Reads a section of marks, in place. Reads clamp to the bytes given, so
-/// any bytes are safe; only [`write`]'s answer correctly.
+/// any bytes are safe; only [`write()`]'s answer correctly.
 #[derive(Clone, Copy)]
 pub struct Marks<'a> {
     bytes: &'a [u8],
@@ -141,7 +141,7 @@ impl<'a> Marks<'a> {
     /// The marks the high bits hold, for checking against the header. It
     /// reads every word of the high bits, so the words before the last are
     /// counted over one slice, a loop the compiler turns into vector code;
-    /// bytes missing from the slice count as zeros, as [`Self::high_word`]
+    /// bytes missing from the slice count as zeros, as `high_word`
     /// reads them.
     #[inline]
     pub fn total(&self) -> usize {
