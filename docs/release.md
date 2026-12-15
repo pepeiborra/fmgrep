@@ -24,7 +24,8 @@ Once, before the first release:
    lists them; `bench` has `publish = false` and needs none), then refresh
    `Cargo.lock` for the workspace crates: `cargo update -p serde` and the
    like when `cargo package` warns that a locked version is yanked. Check
-   `workspace.package.repository`.
+   `workspace.package.repository`. In `CHANGELOG.md`, the release PR turns
+   `## X.Y.Z (unreleased)` into `## X.Y.Z (YYYY-MM-DD)`, the release date.
 
 2. Gates, all clean:
 
