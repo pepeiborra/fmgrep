@@ -10,14 +10,14 @@ An `fmgrep` server answers a query in the Chromium repo in a median 12.7 ms, 39X
 16X faster than [tgrep](https://github.com/microsoft/tgrep), and 4.4X faster than
 [elgrep](https://github.com/eliosai/sngram). With no server, the median query takes 18.5 ms. The index
 takes 39 s to build and is 0.78X the size of the repo (medians over all queries; method and every
-row in [BENCHMARKS.md](BENCHMARKS.md)).
+row in [BENCHMARKS.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/BENCHMARKS.md)).
 
 ## Status
 
 fmgrep is experimental software:  
 * the index format, the serve protocol and the `--json` output can change in any release.
 * the `.fmgrep` directory holds the indexed text unencrypted: treat it as a copy of the source.  
-* `fmgrep serve` has no authentication and listens on 127.0.0.1 by default ([SECURITY.md](SECURITY.md)). 
+* `fmgrep serve` has no authentication and listens on 127.0.0.1 by default ([SECURITY.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/SECURITY.md)). 
 * Linux is the measured platform; macOS works, Windows is unsupported. 
 
 fmgrep is provided as is, under the MIT license, without warranty.
@@ -37,9 +37,9 @@ or, from a checkout, `cargo install --path crates/fmgrep`. It needs Rust
   tree changes since the index was minted. Without `watchman`, `fmgrep` needs
   to stat every file in the tree unless the index was built with `--store-docs`,
   or the server is started with `fmgrep serve --no-watch`.
-  See [docs/watchman.md](docs/watchman.md).
+  See [docs/watchman.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/docs/watchman.md).
 * `git` is used to enable local change tracking in a remote server scenario.
-  Without a git repo, local changes are ignored. See [docs/shared-server.md](docs/shared-server.md).
+  Without a git repo, local changes are ignored. See [docs/shared-server.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/docs/shared-server.md).
 
 ## Usage
 
@@ -82,7 +82,7 @@ compiler/GHC/Driver/Main/Hsc.hs
 * **`index`, `serve`, `status` and `trust` are commands** when they are the first
   word. Put `--` first to search for one of them.
 
-See [docs/usage.md](docs/usage.md) for more details.
+See [docs/usage.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/docs/usage.md) for more details.
 
 To search many times in a row, keep the index loaded in a server.
 
@@ -101,7 +101,7 @@ With `FMGREP_SERVER=127.0.0.1:7777` set, every search that finds no
 does the same for the searches below it, once you have run
 `fmgrep trust HOST` (loopback needs no trust). To share one server of a git
 checkout with a team, index it with `fmgrep index --store-docs`. See
-[docs/shared-server.md](docs/shared-server.md).
+[docs/shared-server.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/docs/shared-server.md).
 
 ## Expressions
 
@@ -139,7 +139,7 @@ longer scanned; this reduces latency and enables remote servers without a checko
 | regex p50 | 8.67 / 115 ms | 31.0 / 491 ms | 13.8 / 1570 ms |
 
 aosp is Android's platform source: 17.4 GB of text in 1.26 M files from
-about a thousand repositories. Method and full tables in [BENCHMARKS.md](BENCHMARKS.md).
+about a thousand repositories. Method and full tables in [BENCHMARKS.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/BENCHMARKS.md).
 
 ## How it works
 
@@ -148,7 +148,7 @@ by n-grams; fmgrep builds an
 [FM-index](https://en.wikipedia.org/wiki/FM-index) instead. This idea was
 originally coined and pursued by Nathan Hawkes (@nhawkes) at Meta. 
 fmgrep keeps the Burrows-Wheeler transform of the tree, with the id of the 
-file at sampled rows ([crates/docfm](crates/docfm/README.md)). The
+file at sampled rows ([crates/docfm](https://github.com/pepeiborra/fmgrep/blob/HEAD/crates/docfm/README.md)). The
 index is mapped from disk and used in place, so a search touches only
 the pages it needs.
 
@@ -184,19 +184,19 @@ holds the literal. That has three consequences:
 
 ## Links
 
-- [AGENTS.md](AGENTS.md): using fmgrep from a coding agent
-- [docs/usage.md](docs/usage.md): how a search differs from rg, and what
+- [AGENTS.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/AGENTS.md): using fmgrep from a coding agent
+- [docs/usage.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/docs/usage.md): how a search differs from rg, and what
   `status` and `serve` do
-- [docs/watchman.md](docs/watchman.md): what fmgrep asks of watchman, and
+- [docs/watchman.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/docs/watchman.md): what fmgrep asks of watchman, and
   what a search costs without it
-- [docs/shared-server.md](docs/shared-server.md): a shared server, searched
+- [docs/shared-server.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/docs/shared-server.md): a shared server, searched
   from each developer's checkout
-- [docs/protocol.md](docs/protocol.md): the serve protocol and `--json`
+- [docs/protocol.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/docs/protocol.md): the serve protocol and `--json`
   report (unstable)
-- [BENCHMARKS.md](BENCHMARKS.md): method and full results
-- [CHANGELOG.md](CHANGELOG.md): what changed in each release
-- [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md)
+- [BENCHMARKS.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/BENCHMARKS.md): method and full results
+- [CHANGELOG.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/CHANGELOG.md): what changed in each release
+- [CONTRIBUTING.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/CONTRIBUTING.md) and [SECURITY.md](https://github.com/pepeiborra/fmgrep/blob/HEAD/SECURITY.md)
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT; see [LICENSE](https://github.com/pepeiborra/fmgrep/blob/HEAD/LICENSE).
