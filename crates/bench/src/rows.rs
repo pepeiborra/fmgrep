@@ -442,11 +442,14 @@ pub fn timed(
     CHILD.store(child.id() as i32, Ordering::Relaxed);
     let sampler = tick.map(|tick| Sampler::start(child.id(), tick));
     let out = child.wait_with_output();
+    // Read before stopping the sampler: that joins a thread asleep for up to
+    // a tick, which would round the latency up to the sampler's next wake.
+    let latency = start.elapsed();
     CHILD.store(0, Ordering::Relaxed);
     let out = out.map_err(|e| e.to_string())?;
     let peak = sampler.and_then(Sampler::stop);
     check_interrupted()?;
-    Ok((out, start.elapsed(), peak))
+    Ok((out, latency, peak))
 }
 
 /// Runs `cmd` to exit with stdout captured; the peak is `ru_maxrss` from
@@ -610,6 +613,21 @@ mod tests {
     fn memory_reads_rss_and_footprint_of_a_live_process() {
         let peak = memory(std::process::id()).unwrap();
         assert!(peak.rss > 0 && peak.footprint > 0);
+    }
+
+    #[test]
+    fn a_latency_does_not_wait_for_the_sampler_to_wake() {
+        let tick = Duration::from_millis(300);
+        let mut best = tick;
+        // A loaded machine may delay one run; one prompt run is enough.
+        for _ in 0..5 {
+            let (_, latency, _) = timed(&mut Command::new("true"), Some(tick)).unwrap();
+            best = best.min(latency);
+            if best < tick / 2 {
+                break;
+            }
+        }
+        assert!(best < tick / 2, "{best:?} for a process that exits at once");
     }
 
     #[test]
